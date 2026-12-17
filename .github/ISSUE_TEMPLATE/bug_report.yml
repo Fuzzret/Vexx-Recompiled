@@ -1,0 +1,78 @@
+name: Bug report
+description: Report a crash, glitch, or build problem
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! **Do not attach or link game files** (XBE, .tre archives, videos, audio, textures) or paste large dumps of original code/data.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Crash / hang
+        - Graphics / rendering
+        - Audio
+        - Video / cutscenes
+        - Input
+        - Gameplay / logic
+        - Build / recompilation pipeline
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: What did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Where in the game does it happen? If it's a build problem, which script (01-04) failed?
+      placeholder: |
+        1. ...
+        2. ...
+    validations:
+      required: true
+  - type: input
+    id: commit
+    attributes:
+      label: Repo commit
+      description: Output of `git rev-parse --short HEAD`
+  - type: input
+    id: os
+    attributes:
+      label: Windows version
+      placeholder: Windows 10 22H2
+    validations:
+      required: true
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU and driver version
+      placeholder: NVIDIA RTX 3060, 566.36
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / stack trace
+      description: Console output or a (symbolized) stack trace.
+      render: text
+  - type: textarea
+    id: extra
+    attributes:
+      label: Screenshots / extra context
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checklist
+      options:
+        - label: I used my own legally obtained copy of the game
+          required: true
+        - label: I haven't attached any game files or asset dumps
+          required: true
