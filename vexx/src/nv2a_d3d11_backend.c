@@ -160,7 +160,10 @@ static void settings_load(void)
     s_set.aspect = !strcmp(buf, "stretch") ? ASPECT_STRETCH : ASPECT_4_3;
     s_smoke_bright  = clampi(GetPrivateProfileIntA("effects", "smoke_brightness", s_smoke_bright, s_ini), 0, 100);
     s_smoke_opacity = clampi(GetPrivateProfileIntA("effects", "smoke_opacity", s_smoke_opacity, s_ini), 0, 100);
-    if (GetPrivateProfileIntA("effects", "smoke_opacity", -1, s_ini) < 0) {   /* older ini: add the keys */
+    /* GetPrivateProfileIntA returns UINT: a missing key comes back as
+     * (UINT)-1, which "< 0" on the unsigned value never caught, so an older
+     * ini never got these keys written. */
+    if ((int)GetPrivateProfileIntA("effects", "smoke_opacity", -1, s_ini) < 0) {   /* older ini: add the keys */
         char v[16];
         snprintf(v, sizeof v, "%d", s_smoke_bright);  WritePrivateProfileStringA("effects", "smoke_brightness", v, s_ini);
         snprintf(v, sizeof v, "%d", s_smoke_opacity); WritePrivateProfileStringA("effects", "smoke_opacity", v, s_ini);
@@ -723,19 +726,41 @@ static uint32_t *s_decode;
 static size_t    s_decode_cap;
 static int       s_texfast = -1;
 
+/* Equality hash for "did these guest bytes change since last frame".
+ *
+ * Every texture a frame samples is hashed once per frame, so this runs over
+ * megabytes per frame. The previous loop fed one accumulator, so each 8-byte
+ * step waited on the previous multiply (about 1.5 GB/s). Four independent
+ * lanes over 32-byte blocks let the multiplies overlap: several times faster
+ * on x86-64, and it matters more on an in-order ARM core. Only ever compared
+ * with itself, so the value changing between builds is harmless. */
 static uint64_t hash_bytes(const uint8_t *p, size_t n)
 {
-    uint64_t h = 1469598103934665603ull;
+    const uint64_t k = 1099511628211ull;
+    uint64_t a = 1469598103934665603ull, b = a ^ 0x9E3779B97F4A7C15ull,
+             c = a ^ 0xC2B2AE3D27D4EB4Full, d = a ^ 0x165667B19E3779F9ull;
     size_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        uint64_t w0, w1, w2, w3;
+        memcpy(&w0, p + i, 8);
+        memcpy(&w1, p + i + 8, 8);
+        memcpy(&w2, p + i + 16, 8);
+        memcpy(&w3, p + i + 24, 8);
+        a = (a ^ w0) * k; a ^= a >> 29;
+        b = (b ^ w1) * k; b ^= b >> 29;
+        c = (c ^ w2) * k; c ^= c >> 29;
+        d = (d ^ w3) * k; d ^= d >> 29;
+    }
+    a = (a ^ (b * 31) ^ (c * 131) ^ (d * 1031)) * k;
     for (; i + 8 <= n; i += 8) {
         uint64_t w;
         memcpy(&w, p + i, 8);
-        h = (h ^ w) * 1099511628211ull;
-        h ^= h >> 29;
+        a = (a ^ w) * k;
+        a ^= a >> 29;
     }
     for (; i < n; i++)
-        h = (h ^ p[i]) * 1099511628211ull;
-    return h ^ n;
+        a = (a ^ p[i]) * k;
+    return a ^ n;
 }
 
 static uint64_t hash64(const uint32_t *p, size_t n)
@@ -973,7 +998,7 @@ static ID3D11ShaderResourceView *texture_for(const Nv2aTexture *t)
     const void *upload;
     TexPlan pl;
     size_t n;
-    uint64_t h;
+    uint64_t h = 0;
     int i;
     double t0;
 
@@ -1615,10 +1640,41 @@ static int win_create(void)
         sd.BufferCount = 2;
         sd.OutputWindow = s_hwnd;
         sd.Windowed = TRUE;
-        sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
-        hr = IDXGIFactory_CreateSwapChain(fac, (IUnknown *)s_dev, &sd, &s_chain);
+        /* Flip model first. The old bit-blt model (DISCARD) makes DWM copy
+         * every frame into its own surface, which adds a frame of latency
+         * and uneven frame times in a window, and keeps borderless
+         * fullscreen from getting a direct flip. FLIP_DISCARD needs Windows
+         * 10, FLIP_SEQUENTIAL Windows 8; Windows 7 falls back to DISCARD.
+         * Each frame clears the whole back buffer, so the undefined contents
+         * flip-model buffers come back with are never shown. */
+        {
+            static const DXGI_SWAP_EFFECT k_fx[] = {
+                (DXGI_SWAP_EFFECT)4 /* FLIP_DISCARD */,
+                (DXGI_SWAP_EFFECT)3 /* FLIP_SEQUENTIAL */,
+                DXGI_SWAP_EFFECT_DISCARD };
+            static const char *const k_fxn[] = { "flip-discard", "flip-sequential", "blt-discard" };
+            int k;
+            for (k = 0; k < 3; k++) {
+                sd.SwapEffect = k_fx[k];
+                hr = IDXGIFactory_CreateSwapChain(fac, (IUnknown *)s_dev, &sd, &s_chain);
+                if (SUCCEEDED(hr)) {
+                    fprintf(stderr, "[GPU11] swap chain: %s\n", k_fxn[k]);
+                    break;
+                }
+            }
+        }
         if (SUCCEEDED(hr))
             IDXGIFactory_MakeWindowAssociation(fac, s_hwnd, DXGI_MWA_NO_ALT_ENTER);
+        /* At most one frame queued ahead of the display: the default of 3
+         * is up to 50 ms of input lag at 60 Hz, and this renderer is never
+         * GPU-bound enough to need the queue. */
+        {
+            IDXGIDevice1 *xd1 = NULL;
+            if (SUCCEEDED(ID3D11Device_QueryInterface(s_dev, &IID_IDXGIDevice1, (void **)&xd1))) {
+                IDXGIDevice1_SetMaximumFrameLatency(xd1, 1);
+                IDXGIDevice1_Release(xd1);
+            }
+        }
     }
     if (fac) IDXGIFactory_Release(fac);
     if (ad) IDXGIAdapter_Release(ad);
@@ -1755,11 +1811,48 @@ static Target *front_target(void)
     return best;
 }
 
+/* Refresh rate of the monitor the window is on, re-read every second so a
+ * window dragged to another monitor is followed. 0 when unknown. */
+static int display_hz(void)
+{
+    static int hz;
+    static ULONGLONG checked;
+    ULONGLONG now = GetTickCount64();
+    if (!checked || now - checked >= 1000) {
+        MONITORINFOEXA mi;
+        DEVMODEA dm;
+        checked = now;
+        memset(&mi, 0, sizeof mi);
+        mi.cbSize = sizeof mi;
+        memset(&dm, 0, sizeof dm);
+        dm.dmSize = sizeof dm;
+        if (s_hwnd && GetMonitorInfoA(MonitorFromWindow(s_hwnd, MONITOR_DEFAULTTONEAREST),
+                                      (MONITORINFO *)&mi)
+            && EnumDisplaySettingsA(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm)
+            && dm.dmDisplayFrequency > 1)
+            hz = (int)dm.dmDisplayFrequency;
+        else
+            hz = 0;
+    }
+    return hz;
+}
+
 static void frame_cap(void)
 {
     LARGE_INTEGER now;
     LONGLONG period;
     if (s_set.fps_cap <= 0) return;
+    /* With VSync on, Present already waits for the display. A software cap
+     * at or above the refresh rate (the default: 60 on a 60 Hz screen) then
+     * runs a second clock against it: the two drift, and every so often
+     * the sleep pushes a frame past a vblank and it is shown twice, which
+     * is visible as a regular stutter. Let VSync alone pace those frames;
+     * a cap below the refresh rate (30 on 60 Hz, 60 on 144 Hz) still
+     * applies. */
+    if (s_set.vsync) {
+        int hz = display_hz();
+        if (hz && s_set.fps_cap >= hz - 1) { s_next_frame.QuadPart = 0; return; }
+    }
     period = s_qpf.QuadPart / s_set.fps_cap;
     QueryPerformanceCounter(&now);
     if (!s_next_frame.QuadPart || now.QuadPart - s_next_frame.QuadPart > period * 4)
@@ -1839,6 +1932,7 @@ static void be_clear(const Nv2aSurface *s, const Nv2aRenderState *r,
 
 static GpuVertex *s_cpu_verts;
 static UINT       s_cpu_cap;
+static UINT       s_vb_pos;          /* next free vertex in s_vb (ring) */
 
 /* NV2A enums: GL_FRONT 0x404, GL_BACK 0x405, GL_FRONT_AND_BACK 0x408;
  * GL_CW 0x900, GL_CCW 0x901. Positions are y-down window pixels, so a
@@ -1924,7 +2018,8 @@ static void be_draw(const Nv2aSurface *s, const Nv2aBatch *b)
         D3D11_BUFFER_DESC bd;
         if (s_vb) ID3D11Buffer_Release(s_vb);
         s_vb = NULL;
-        s_vb_cap = n < 65536 ? 65536 : n + 16384;
+        s_vb_pos = 0;
+        s_vb_cap = n < 262144 ? 262144 : n + 16384;
         memset(&bd, 0, sizeof bd);
         bd.ByteWidth = s_vb_cap * sizeof(GpuVertex);
         bd.Usage = D3D11_USAGE_DYNAMIC;
@@ -1935,12 +2030,23 @@ static void be_draw(const Nv2aSurface *s, const Nv2aBatch *b)
             return;
         }
     }
+    /* Append to the vertex buffer and only discard it when full. A
+     * WRITE_DISCARD on every draw makes the driver hand out a fresh copy of
+     * the whole buffer each time; with hundreds of small draws a frame that
+     * is driver work and memory churn for nothing. NO_OVERWRITE promises
+     * not to touch what earlier draws in flight still read. */
     {
         D3D11_MAPPED_SUBRESOURCE m;
-        if (FAILED(ID3D11DeviceContext_Map(s_ctx, (ID3D11Resource *)s_vb, 0,
-                                           D3D11_MAP_WRITE_DISCARD, 0, &m)))
+        D3D11_MAP mode = D3D11_MAP_WRITE_NO_OVERWRITE;
+        if (s_vb_pos + n > s_vb_cap) {
+            s_vb_pos = 0;
+            mode = D3D11_MAP_WRITE_DISCARD;
+        }
+        if (s_vb_pos == 0)
+            mode = D3D11_MAP_WRITE_DISCARD;
+        if (FAILED(ID3D11DeviceContext_Map(s_ctx, (ID3D11Resource *)s_vb, 0, mode, 0, &m)))
             return;
-        memcpy(m.pData, s_cpu_verts, sizeof(GpuVertex) * n);
+        memcpy((GpuVertex *)m.pData + s_vb_pos, s_cpu_verts, sizeof(GpuVertex) * n);
         ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)s_vb, 0);
     }
 
@@ -1970,7 +2076,8 @@ static void be_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     ID3D11DeviceContext_OMSetBlendState(s_ctx, blend_state(r), bf, 0xFFFFFFFFu);
     ID3D11DeviceContext_OMSetDepthStencilState(s_ctx, depth_state(r, dsv != NULL),
                                                r->stencil_ref & 0xFF);
-    ID3D11DeviceContext_Draw(s_ctx, n, 0);
+    ID3D11DeviceContext_Draw(s_ctx, n, s_vb_pos);
+    s_vb_pos += n;
     t->dirty = 1;
     t->drawn_frame = s_frame;
     s_st.draws++;
@@ -2038,6 +2145,11 @@ void vexx_gpu_backend_install(void)
         fprintf(stderr, "[GPU11] VEXX_GPU=cpu: using the CPU rasteriser\n");
         return;
     }
+    /* frame_cap sleeps in ~1 ms steps; without this Sleep rounds to the
+     * 15.6 ms system tick and a 60 fps cap lands on 32 fps frames. The
+     * toolkit raises it too when RECOMP_VBLANK=paced, but the cap should
+     * not depend on that. */
+    timeBeginPeriod(1);
     settings_load();
     if (GetFileAttributesA(s_ini) == INVALID_FILE_ATTRIBUTES)
         settings_save();                 /* first run: write the defaults where people can find them */
