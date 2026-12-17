@@ -36,3 +36,8 @@ Work in progress.
 ## Legal
 
 This project is not affiliated with or endorsed by the original developers or publishers. Vexx is a trademark of its respective owners.
+
+## Third-party
+
+- [XboxRecomp](https://github.com/sp00nznet/xboxrecomp) is MIT licensed, Copyright (c) 2026 sp00nz. The file in `patches/` contains small modifications to it and is distributed under the same MIT terms.
+
