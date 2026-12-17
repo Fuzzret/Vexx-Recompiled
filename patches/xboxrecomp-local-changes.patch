@@ -1,4 +1,171 @@
-﻿diff --git a/src/kernel/nv2a_backend.h b/src/kernel/nv2a_backend.h
+diff --git a/src/input/xinput_device.c b/src/input/xinput_device.c
+index 5975014..f5d12f6 100644
+--- a/src/input/xinput_device.c
++++ b/src/input/xinput_device.c
+@@ -13,6 +13,8 @@
+ #include "xinput_xbox.h"
+ #include "keyboard.h"
+ #include "mkb_input.h"
++#include "input_map.h"
++#include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+ 
+@@ -48,6 +50,84 @@ static void keyboard_merge(XBOX_INPUT_STATE *pState)
+     pState->dwPacketNumber = kb.dwPacketNumber;
+ }
+ 
++/* RECOMP_PAD_REMAP and RECOMP_PAD_INVERT: a player's own layout for a real
++ * pad, applied before the keyboard is merged in.
++ *
++ *   RECOMP_PAD_REMAP="a=b, b=a"     each Xbox control takes its value from
++ *                                   another; names as input_map.h's
++ *                                   ("dpad_up" .. "right_trigger")
++ *   RECOMP_PAD_INVERT="right_y"     flip a stick axis: left_x, left_y,
++ *                                   right_x, right_y
++ *
++ * Read once, at the first poll. A name that is not known is skipped. */
++#if defined(_MSC_VER)
++#define strtok_r strtok_s
++#endif
++static int     s_remap_ready;
++static int8_t  s_remap_src[INPUT_PAD_CONTROL_COUNT];   /* -1 = itself */
++static int     s_remap_any;
++static uint8_t s_invert;                               /* bit 0 lx, 1 ly, 2 rx, 3 ry */
++
++static void pad_remap_load(void)
++{
++    const char *e;
++    char buf[512], *tok, *save = NULL;
++    int i;
++
++    s_remap_ready = 1;
++    for (i = 0; i < INPUT_PAD_CONTROL_COUNT; i++) s_remap_src[i] = -1;
++    if ((e = getenv("RECOMP_PAD_REMAP")) && *e) {
++        snprintf(buf, sizeof buf, "%s", e);
++        for (tok = strtok_r(buf, ",; ", &save); tok; tok = strtok_r(NULL, ",; ", &save)) {
++            char *eq = strchr(tok, '=');
++            int dst, src;
++            if (!eq) continue;
++            *eq = '\0';
++            dst = xbox_InputMap_ControlFromName(tok);
++            src = xbox_InputMap_ControlFromName(eq + 1);
++            if (dst < 0 || dst >= INPUT_PAD_CONTROL_COUNT
++                || src < 0 || src >= INPUT_PAD_CONTROL_COUNT)
++                continue;
++            s_remap_src[dst] = (int8_t)src;
++            s_remap_any = 1;
++        }
++    }
++    if ((e = getenv("RECOMP_PAD_INVERT")) && *e) {
++        static const char *const axes[4] = { "left_x", "left_y", "right_x", "right_y" };
++        for (i = 0; i < 4; i++)
++            if (strstr(e, axes[i])) s_invert |= (uint8_t)(1u << i);
++    }
++}
++
++/* A control's value as 0-255: wButtons bits for the first eight, the
++ * analog buttons for the rest. */
++static int pad_value(const XBOX_GAMEPAD *g, int c)
++{
++    if (c < 8) return (g->wButtons >> c) & 1 ? 255 : 0;
++    return g->bAnalogButtons[c - 8];
++}
++
++static SHORT flip(SHORT v) { return (SHORT)(-1 - v); }
++
++static void pad_remap(XBOX_GAMEPAD *g)
++{
++    if (!s_remap_ready) pad_remap_load();
++    if (s_remap_any) {
++        XBOX_GAMEPAD in = *g;
++        int c;
++        g->wButtons &= (WORD)~0x00FFu;
++        for (c = 0; c < INPUT_PAD_CONTROL_COUNT; c++) {
++            int v = pad_value(&in, s_remap_src[c] >= 0 ? s_remap_src[c] : c);
++            if (c < 8) { if (v >= 128) g->wButtons |= (WORD)(1u << c); }
++            else g->bAnalogButtons[c - 8] = (BYTE)v;
++        }
++    }
++    if (s_invert & 1) g->sThumbLX = flip(g->sThumbLX);
++    if (s_invert & 2) g->sThumbLY = flip(g->sThumbLY);
++    if (s_invert & 4) g->sThumbRX = flip(g->sThumbRX);
++    if (s_invert & 8) g->sThumbRY = flip(g->sThumbRY);
++}
++
+ /* ======================================================================== */
+ #if defined(_WIN32)
+ /* ====================  XInput backend  ================================== */
+@@ -123,6 +203,7 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
+     pState->Gamepad.sThumbRX = xi_state.Gamepad.sThumbRX;
+     pState->Gamepad.sThumbRY = xi_state.Gamepad.sThumbRY;
+ 
++    pad_remap(&pState->Gamepad);
+     if (dwPort == 0)
+         keyboard_merge(pState);
+ 
+@@ -285,6 +366,7 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
+     pState->Gamepad.sThumbRY =
+         (SHORT)(-1 - SDL_GameControllerGetAxis(c, SDL_CONTROLLER_AXIS_RIGHTY));
+ 
++    pad_remap(&pState->Gamepad);
+     if (dwPort == 0)
+         keyboard_merge(pState);
+     return ERROR_SUCCESS;
+diff --git a/src/kernel/kernel.h b/src/kernel/kernel.h
+index 4a6389d..7499d12 100644
+--- a/src/kernel/kernel.h
++++ b/src/kernel/kernel.h
+@@ -1227,6 +1227,9 @@ NTSTATUS __stdcall xbox_ExSaveNonVolatileSetting(ULONG ValueIndex, ULONG Type, P
+ #define XC_VIDEO_FLAGS_HDTV         0x02
+ #define XC_VIDEO_FLAGS_PAL_I        0x04
+ #define XC_VIDEO_FLAGS_LETTERBOX    0x10
++/* The XC_VIDEO flags the title reads (widescreen and HDTV). RECOMP_WIDESCREEN=0
++ * leaves the widescreen bit out, for a host that shows the picture at 4:3. */
++ULONG xbox_video_flags(void);
+ 
+ /* Unknown ordinals - stub */
+ VOID    __stdcall xbox_Unknown_8(void);
+diff --git a/src/kernel/kernel_xbox.c b/src/kernel/kernel_xbox.c
+index c23a3fe..af230ea 100644
+--- a/src/kernel/kernel_xbox.c
++++ b/src/kernel/kernel_xbox.c
+@@ -12,6 +12,16 @@
+ #include "kernel.h"
+ #include <string.h>
+ #include <time.h>
++#include <stdlib.h>
++
++ULONG xbox_video_flags(void)
++{
++    const char *e = getenv("RECOMP_WIDESCREEN");
++    ULONG v = XC_VIDEO_FLAGS_HDTV;
++    if (!e || !*e || *e != '0')
++        v |= XC_VIDEO_FLAGS_WIDESCREEN;
++    return v;
++}
+ 
+ /* ============================================================================
+  * Exported Data Objects
+@@ -222,7 +232,7 @@ NTSTATUS __stdcall xbox_ExQueryNonVolatileSetting(
+     case XC_VIDEO:
+         /* NTSC with widescreen and HDTV support enabled */
+         if (ValueLength >= sizeof(ULONG)) {
+-            *(PULONG)Value = XC_VIDEO_FLAGS_WIDESCREEN | XC_VIDEO_FLAGS_HDTV;
++            *(PULONG)Value = xbox_video_flags();
+             if (Type) *Type = 4; /* REG_DWORD */
+             if (ResultLength) *ResultLength = sizeof(ULONG);
+         }
+@@ -313,7 +323,7 @@ NTSTATUS __stdcall xbox_ExQueryNonVolatileSetting(
+         memcpy(blk + 0x28, &s_tz.std_bias, 4);
+         memcpy(blk + 0x2C, &s_tz.dlt_bias, 4);
+         { ULONG v = 1; memcpy(blk + 0x30, &v, 4); }                       /* English */
+-        { ULONG v = XC_VIDEO_FLAGS_WIDESCREEN | XC_VIDEO_FLAGS_HDTV; memcpy(blk + 0x34, &v, 4); }
++        { ULONG v = xbox_video_flags(); memcpy(blk + 0x34, &v, 4); }
+         /* 0x58 is MiscFlags (0); DvdRegion is the last field, at 0x5C. */
+         { ULONG v = 1; memcpy(blk + 0x5C, &v, 4); }                       /* DVD region 1 */
+         if (Type) *Type = 3;
+diff --git a/src/kernel/nv2a_backend.h b/src/kernel/nv2a_backend.h
 index 327f01d..9865fde 100644
 --- a/src/kernel/nv2a_backend.h
 +++ b/src/kernel/nv2a_backend.h

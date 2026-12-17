@@ -40,9 +40,9 @@ cmake -S "$ROOT/vexx" -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Release \
 cmake --build "$BUILD"
 
 rm -rf "$OUT"
-mkdir -p "$OUT/vexx/Vexx" "$OUT/vexx/conf"
+mkdir -p "$OUT/vexx/Vexx" "$OUT/vexx/conf" "$OUT/vexx/saves"
 cp "$ROOT/r36s/port/Vexx.sh" "$OUT/"
-cp "$ROOT/r36s/port/vexx/README.md" "$OUT/vexx/"
+cp "$ROOT/r36s/port/vexx/README.md" "$ROOT/r36s/port/vexx/BUILD_THE_PROGRAM.txt" "$OUT/vexx/"
 cp "$ROOT/r36s/port/vexx/Vexx/PUT_GAME_FILES_HERE.txt" "$OUT/vexx/Vexx/"
 cp "$BUILD/Vexx" "$OUT/vexx/vexx"
 chmod +x "$OUT/Vexx.sh" "$OUT/vexx/vexx"

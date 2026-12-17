@@ -23,7 +23,10 @@
  *     and uploaded as RGBA; the shader swaps red and blue. Mali has no
  *     S3TC, so DXT is decoded on the CPU too, once per change.
  *   - No settings overlay: vexx_settings.ini beside the executable holds
- *     resolution scale, filtering, vsync, frame cap, fullscreen and aspect.
+ *     resolution scale, a speed/quality preset, filtering, vsync, frame
+ *     cap, fullscreen, aspect and the pad layout.
+ *   - Holding Select+Start (Back+Start) for a second quits cleanly: the
+ *     save files are flushed to the SD card before the process ends.
  *   - The window and the GL context live on the NV2A poll thread, which
  *     is where every callback arrives; events are pumped there and handed
  *     to the toolkit's SDL input (keyboard table and game controllers).
@@ -44,6 +47,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <limits.h>
+#include <signal.h>
 
 #include "../../xboxrecomp/src/kernel/nv2a_backend.h"
 #include "../../xboxrecomp/src/d3d/d3d8_swizzle.h"
@@ -60,10 +64,16 @@ extern void xbox_InputKeysClear(void);
 /* ---- settings (vexx_settings.ini) -------------------------------------- */
 
 enum { FILT_POINT, FILT_BILINEAR };
-enum { ASPECT_4_3, ASPECT_STRETCH };
+enum { ASPECT_4_3, ASPECT_STRETCH, ASPECT_16_9 };
+/* speed: draw at half resolution (320x240 on the R36S) and upscale, which
+ *        cuts the Mali-G31's pixel work to a quarter;
+ * balanced: draw at resolution_scale (1 = native);
+ * quality: draw at least at 2x and filter down. */
+enum { QUAL_SPEED, QUAL_BALANCED, QUAL_QUALITY };
 
 typedef struct {
     int res_scale;      /* 1..4 */
+    int quality;        /* QUAL_* */
     int filter;         /* FILT_* */
     int vsync;          /* 0/1 */
     int fps_cap;        /* 0 = uncapped */
@@ -74,8 +84,40 @@ typedef struct {
 
 /* Handheld defaults: native 640x480, fullscreen. A desktop can raise the
  * scale in the ini. */
-static Settings s_set = { 1, FILT_BILINEAR, 1, 0, 1, 2, ASPECT_4_3 };
+static Settings s_set = { 1, QUAL_BALANCED, FILT_BILINEAR, 1, 0, 1, 2, ASPECT_4_3 };
 static char     s_ini[PATH_MAX + 32];
+static char     s_pad_remap[256];        /* [controls] remap, "a=b, b=a" */
+static char     s_pad_invert[64];        /* [controls] invert, "right_y" */
+
+static const char *quality_name(int q)
+{
+    return q == QUAL_SPEED ? "speed" : q == QUAL_QUALITY ? "quality" : "balanced";
+}
+
+static int quality_from_name(const char *v)
+{
+    return !strcasecmp(v, "speed") ? QUAL_SPEED : !strcasecmp(v, "quality") ? QUAL_QUALITY : QUAL_BALANCED;
+}
+
+static const char *aspect_name(int a)
+{
+    return a == ASPECT_STRETCH ? "stretch" : a == ASPECT_16_9 ? "16:9" : "4:3";
+}
+
+static int aspect_from_name(const char *v)
+{
+    return !strcmp(v, "stretch") ? ASPECT_STRETCH : !strcmp(v, "16:9") ? ASPECT_16_9 : ASPECT_4_3;
+}
+
+/* Render scale in halves: 1 = half size, 2 = native, 4 = 2x. */
+static uint32_t scale_halves(void)
+{
+    switch (s_set.quality) {
+    case QUAL_SPEED:   return 1;
+    case QUAL_QUALITY: return (uint32_t)(s_set.res_scale < 2 ? 2 : s_set.res_scale) * 2;
+    default:           return (uint32_t)s_set.res_scale * 2;
+    }
+}
 static int      s_smoke_bright  = 55;
 static int      s_smoke_opacity = 35;
 
@@ -135,19 +177,36 @@ static void settings_load(void)
                                             || end[-1] == ' '); ) *--end = '\0';
         if (!strcmp(sect, "graphics")) {
             if (!strcmp(k, "resolution_scale")) s_set.res_scale = clampi(atoi(v), 1, 4);
+            else if (!strcmp(k, "quality")) s_set.quality = quality_from_name(v);
             else if (!strcmp(k, "texture_filter")) s_set.filter = !strcmp(v, "point") ? FILT_POINT : FILT_BILINEAR;
             else if (!strcmp(k, "vsync")) s_set.vsync = atoi(v) ? 1 : 0;
             else if (!strcmp(k, "fps_cap")) s_set.fps_cap = clampi(atoi(v), 0, 1000);
         } else if (!strcmp(sect, "display")) {
             if (!strcmp(k, "fullscreen")) s_set.fullscreen = atoi(v) ? 1 : 0;
             else if (!strcmp(k, "window_scale")) s_set.window_scale = clampi(atoi(v), 1, 4);
-            else if (!strcmp(k, "aspect")) s_set.aspect = !strcmp(v, "stretch") ? ASPECT_STRETCH : ASPECT_4_3;
+            else if (!strcmp(k, "aspect")) s_set.aspect = aspect_from_name(v);
         } else if (!strcmp(sect, "effects")) {
             if (!strcmp(k, "smoke_brightness")) s_smoke_bright = clampi(atoi(v), 0, 100);
             else if (!strcmp(k, "smoke_opacity")) s_smoke_opacity = clampi(atoi(v), 0, 100);
+        } else if (!strcmp(sect, "controls")) {
+            if (!strcmp(k, "remap")) snprintf(s_pad_remap, sizeof s_pad_remap, "%s", v);
+            else if (!strcmp(k, "invert")) snprintf(s_pad_invert, sizeof s_pad_invert, "%s", v);
         }
     }
     fclose(f);
+}
+
+/* Hand the settings that live outside this file to the toolkit, through the
+ * environment it reads. Anything already set (Vexx.sh, a shell) wins. */
+static void settings_apply_env(void)
+{
+    const char *q = getenv("VEXX_QUALITY");
+    if (q && *q) s_set.quality = quality_from_name(q);
+    if (s_pad_remap[0])  setenv("RECOMP_PAD_REMAP", s_pad_remap, 0);
+    if (s_pad_invert[0]) setenv("RECOMP_PAD_INVERT", s_pad_invert, 0);
+    /* A 4:3 picture should not be drawn for a 16:9 screen: tell the game
+     * the TV is widescreen only when it will be shown that way. */
+    setenv("RECOMP_WIDESCREEN", s_set.aspect == ASPECT_4_3 ? "0" : "1", 0);
 }
 
 static void settings_save(void)
@@ -157,6 +216,8 @@ static void settings_save(void)
     f = fopen(s_ini, "w");
     if (!f) return;
     fprintf(f, "[graphics]\n");
+    fprintf(f, "; quality: speed (half resolution, fastest), balanced, quality (2x)\n");
+    fprintf(f, "quality=%s\n", quality_name(s_set.quality));
     fprintf(f, "resolution_scale=%d\n", s_set.res_scale);
     fprintf(f, "texture_filter=%s\n", s_set.filter == FILT_POINT ? "point" : "bilinear");
     fprintf(f, "vsync=%d\n", s_set.vsync);
@@ -164,10 +225,18 @@ static void settings_save(void)
     fprintf(f, "[display]\n");
     fprintf(f, "fullscreen=%d\n", s_set.fullscreen);
     fprintf(f, "window_scale=%d\n", s_set.window_scale);
-    fprintf(f, "aspect=%s\n", s_set.aspect == ASPECT_STRETCH ? "stretch" : "4:3");
+    fprintf(f, "; aspect: 4:3, 16:9 (the game is told the screen is widescreen), stretch\n");
+    fprintf(f, "aspect=%s\n", aspect_name(s_set.aspect));
     fprintf(f, "[effects]\n");
     fprintf(f, "smoke_brightness=%d\n", s_smoke_bright);
     fprintf(f, "smoke_opacity=%d\n", s_smoke_opacity);
+    fprintf(f, "[controls]\n");
+    fprintf(f, "; remap: target=source pairs, e.g. a=b, b=a. Names: a b x y black white\n");
+    fprintf(f, ";   left_trigger right_trigger start back dpad_up dpad_down dpad_left\n");
+    fprintf(f, ";   dpad_right left_thumb right_thumb\n");
+    fprintf(f, "remap=%s\n", s_pad_remap);
+    fprintf(f, "; invert: any of left_x left_y right_x right_y\n");
+    fprintf(f, "invert=%s\n", s_pad_invert);
     fclose(f);
 }
 
@@ -438,8 +507,10 @@ static int device_setup(void)
     xbox_InputSetMainPump(1);
     s_st.last_report = now_ms();
     s_ready = 1;
-    fprintf(stderr, "[GLES] ready (%dx scale, %s, vsync %s, cap %d, settings: %s)\n",
-            s_set.res_scale, s_is_fullscreen ? "fullscreen" : "windowed",
+    fprintf(stderr, "[GLES] ready (quality %s, %s%ux scale, %s, aspect %s, vsync %s, cap %d, settings: %s)\n",
+            quality_name(s_set.quality), scale_halves() == 1 ? "0." : "",
+            scale_halves() == 1 ? 5u : scale_halves() / 2,
+            s_is_fullscreen ? "fullscreen" : "windowed", aspect_name(s_set.aspect),
             s_set.vsync ? "on" : "off", s_set.fps_cap, s_ini);
     return 1;
 }
@@ -463,9 +534,9 @@ static int device_init(void)
 
 typedef struct {
     uint32_t va, w, h, pitch, bpp;
-    uint32_t rw, rh, scale;
+    uint32_t rw, rh, scale;       /* scale in halves: 2 = guest size */
     GLuint   tex, fbo;            /* rw x rh, guest row order */
-    GLuint   rtex, rfbo;          /* w x h resolve when scale > 1 */
+    GLuint   rtex, rfbo;          /* w x h resolve when scale != 2 */
     GLuint   attached_depth;      /* renderbuffer currently on fbo */
     int      dirty;
     uint64_t last_used, drawn_frame;
@@ -567,7 +638,7 @@ static void target_seed(Target *t)
             dst[x] = (p & 0xFF00FF00u) | ((p & 0xFF) << 16) | ((p >> 16) & 0xFF);   /* -> R,G,B,A bytes */
         }
     }
-    if (t->scale == 1) {
+    if (t->scale == 2) {
         glBindTexture(GL_TEXTURE_2D, t->tex);
         glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, t->w, t->h, GL_RGBA, GL_UNSIGNED_BYTE, px);
         return;
@@ -615,7 +686,7 @@ static GLuint make_fbo(GLuint tex)
 
 static Target *target_for(const Nv2aSurface *s)
 {
-    uint32_t w, h = s->height, bpp = s->bytes_per_pixel, sc = (uint32_t)s_set.res_scale;
+    uint32_t w, h = s->height, bpp = s->bytes_per_pixel, sc = scale_halves();
     Target *t, *victim = NULL;
     int i;
 
@@ -623,7 +694,7 @@ static Target *target_for(const Nv2aSurface *s)
     w = s->pitch / bpp;
     if (w > 4096) w = 4096;
     if (h > 4096) h = 4096;
-    while (sc > 1 && (w * sc > 4096 || h * sc > 4096)) sc--;
+    while (sc > 2 && (w * sc / 2 > 4096 || h * sc / 2 > 4096)) sc -= 2;
     for (i = 0; i < MAX_TARGETS; i++) {
         t = &s_tg[i];
         if (t->tex && t->va == s->color_va && t->w == w && t->h == h && t->bpp == bpp
@@ -644,11 +715,12 @@ static Target *target_for(const Nv2aSurface *s)
     }
     victim->va = s->color_va; victim->w = w; victim->h = h;
     victim->pitch = s->pitch; victim->bpp = bpp;
-    victim->scale = sc; victim->rw = w * sc; victim->rh = h * sc;
+    victim->scale = sc;
+    victim->rw = (w * sc + 1) / 2; victim->rh = (h * sc + 1) / 2;
     victim->tex = make_color_tex(victim->rw, victim->rh);
     victim->fbo = make_fbo(victim->tex);
     if (!victim->fbo) { target_release(victim); return NULL; }
-    if (sc > 1) {
+    if (sc != 2) {
         victim->rtex = make_color_tex(w, h);
         victim->rfbo = make_fbo(victim->rtex);
         if (!victim->rfbo) { target_release(victim); return NULL; }
@@ -1104,16 +1176,49 @@ static void set_fullscreen(int on)
     s_is_fullscreen = on;
 }
 
+/* Leave without losing a save: the game writes its saves through ordinary
+ * file calls, and on a handheld those can still sit in the page cache when
+ * the power switch is used. sync() puts them on the SD card first. */
+void vexx_quit_clean(const char *why)
+{
+    fprintf(stderr, "[GLES] %s: saving and exiting\n", why);
+    fflush(stdout);
+    fflush(stderr);
+    sync();
+    _exit(0);
+}
+
+/* Select+Start (Back+Start on an Xbox layout) held for a second quits. Both
+ * are game buttons, so a quick press of either still reaches the game. */
+#define QUIT_HOLD_MS 1000.0
+static int    s_back_down, s_start_down;
+static double s_combo_since;
+
+static void quit_combo_event(const SDL_Event *ev)
+{
+    int down;
+    if (ev->type != SDL_CONTROLLERBUTTONDOWN && ev->type != SDL_CONTROLLERBUTTONUP) return;
+    down = ev->type == SDL_CONTROLLERBUTTONDOWN;
+    if (ev->cbutton.button == SDL_CONTROLLER_BUTTON_BACK) s_back_down = down;
+    else if (ev->cbutton.button == SDL_CONTROLLER_BUTTON_START) s_start_down = down;
+    else return;
+    s_combo_since = (s_back_down && s_start_down) ? now_ms() : 0.0;
+}
+
+static void quit_combo_check(void)
+{
+    if (s_combo_since > 0.0 && now_ms() - s_combo_since >= QUIT_HOLD_MS)
+        vexx_quit_clean("Select+Start held");
+}
+
 static void pump(void)
 {
     SDL_Event ev;
     while (SDL_PollEvent(&ev)) {
+        quit_combo_event(&ev);
         switch (ev.type) {
         case SDL_QUIT:
-            fprintf(stderr, "[GLES] window closed: exiting\n");
-            fflush(stdout);
-            fflush(stderr);
-            _exit(0);
+            vexx_quit_clean("window closed");
         case SDL_WINDOWEVENT:
             if (ev.window.event == SDL_WINDOWEVENT_FOCUS_LOST)
                 xbox_InputKeysClear();
@@ -1135,6 +1240,7 @@ static void pump(void)
             break;
         }
     }
+    quit_combo_check();
 }
 
 static void pump_maybe(void)
@@ -1194,9 +1300,11 @@ static void present(void)
     SDL_GL_GetDrawableSize(s_win, &dw, &dh);
     if (dw <= 0 || dh <= 0) return;
     w = (float)dw; h = (float)dh;
-    if (s_set.aspect == ASPECT_4_3) {
-        if (w * 3.0f > h * 4.0f) { float nw = h * 4.0f / 3.0f; x = (w - nw) * 0.5f; w = nw; }
-        else { float nh = w * 3.0f / 4.0f; y = (h - nh) * 0.5f; h = nh; }
+    if (s_set.aspect != ASPECT_STRETCH) {
+        float ax = s_set.aspect == ASPECT_16_9 ? 16.0f : 4.0f;
+        float ay = s_set.aspect == ASPECT_16_9 ? 9.0f : 3.0f;
+        if (w * ay > h * ax) { float nw = h * ax / ay; x = (w - nw) * 0.5f; w = nw; }
+        else { float nh = w * ay / ax; y = (h - nh) * 0.5f; h = nh; }
     }
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glDisable(GL_BLEND);
@@ -1424,6 +1532,7 @@ void vexx_gpu_backend_install(void)
     settings_path();
     if (access(s_ini, F_OK) != 0)
         settings_save();                 /* first run: write the defaults */
+    settings_apply_env();
     nv2a_backend_register(&k_backend);
     fprintf(stderr, "[GLES] OpenGL ES 3.0 back end registered (VEXX_GPU=cpu to disable)\n");
 }

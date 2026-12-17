@@ -1,0 +1,13 @@
+The vexx program is not included, because it is made from code generated
+from the game itself. You build it once from your own copy of Vexx:
+
+1. On a PC, follow the repository README up to and including
+   "02 disassembly and recompilation.ps1" (or the same Python steps on
+   Linux), pointed at your own default.xbe.
+2. On Linux or WSL with Docker, run r36s/build.sh from the repository.
+   It writes a complete PortMaster folder to r36s/dist/.
+3. Copy r36s/dist/vexx/vexx into this folder (ports/vexx/), next to this
+   file, or copy all of r36s/dist/ over this kit.
+4. Copy the files from your own disc into ports/vexx/Vexx/.
+
+Then start Vexx from the Ports menu. Hold Select+Start for a second to quit.

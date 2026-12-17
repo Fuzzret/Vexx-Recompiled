@@ -33,6 +33,8 @@
 #include <pthread.h>
 #include <sys/stat.h>
 #include <sys/resource.h>
+#include <sys/statfs.h>
+#include <errno.h>
 #include <time.h>
 #include <sys/utsname.h>
 #include <SDL.h>
@@ -267,6 +269,96 @@ static void install_fault_handler(void)
     sigaction(SIGBUS, &sa, &s_prev_bus);
 }
 
+/* A shutdown asked for from outside (the firmware's power menu, PortMaster
+ * stopping the port, Ctrl+C): put pending save writes on disk before going.
+ * Only async-signal-safe calls in here. */
+static void quit_handler(int sig)
+{
+    static const char msg[] = "\n[BOOT] asked to stop: saving and exiting\n";
+    ssize_t r = write(STDERR_FILENO, msg, sizeof msg - 1);
+    (void)r;
+    (void)sig;
+    sync();
+    _exit(0);
+}
+
+static void install_quit_handler(void)
+{
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = quit_handler;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGHUP, &sa, NULL);
+}
+
+/* ---- Save locations ------------------------------------------------------- */
+
+/* The kernel keeps two kinds of files:
+ *   - the title's saves (UDATA, TDATA, its cache): small files, which go to
+ *     RECOMP_SAVE_DIR when it is set (the launcher points it at the SD card);
+ *   - the Xbox hard disk partition images (Partition0-5.img): sparse files
+ *     several GB long that stay almost empty. On FAT or exFAT a sparse file
+ *     is written out in full, so those belong on a Linux file system.
+ * VEXX_SYSTEM_DIR picks the folder for the second kind; unset, the kernel
+ * uses $XDG_DATA_HOME/xboxrecomp (or ~/.local/share/xboxrecomp). */
+static bool mkdir_p(const char *path)
+{
+    char buf[PATH_MAX];
+    size_t n = strlen(path);
+    if (n == 0 || n >= sizeof buf) return false;
+    memcpy(buf, path, n + 1);
+    for (char *p = buf + 1; *p; p++) {
+        if (*p != '/') continue;
+        *p = 0;
+        if (mkdir(buf, 0755) != 0 && errno != EEXIST) return false;
+        *p = '/';
+    }
+    return mkdir(buf, 0755) == 0 || errno == EEXIST;
+}
+
+static const char *fs_name(const char *path)
+{
+    struct statfs st;
+    if (statfs(path, &st) != 0) return NULL;
+    switch ((unsigned long)st.f_type) {
+    case 0x4d44UL:     return "FAT";
+    case 0x2011BAB0UL: return "exFAT";
+    case 0x65735546UL: return "FUSE (exFAT or NTFS)";
+    case 0x5346544eUL: return "NTFS";
+    default:           return NULL;
+    }
+}
+
+static const char *system_dir(void)
+{
+    const char *dir = getenv("VEXX_SYSTEM_DIR");
+    const char *fs;
+    if (!dir || !*dir) return NULL;
+    if (!mkdir_p(dir)) {
+        fprintf(stderr, "[BOOT] could not create VEXX_SYSTEM_DIR %s; "
+                        "using the default folder\n", dir);
+        return NULL;
+    }
+    fs = fs_name(dir);
+    if (fs)
+        fprintf(stderr, "[BOOT] warning: VEXX_SYSTEM_DIR %s is on %s, which cannot "
+                        "hold the partition images sparsely; they may take several "
+                        "GB. Point it at the Linux partition instead.\n", dir, fs);
+    return dir;
+}
+
+static void log_save_dirs(void)
+{
+    const char *saves = getenv("RECOMP_SAVE_DIR");
+    if (saves && *saves) {
+        if (!mkdir_p(saves))
+            fprintf(stderr, "[BOOT] could not create RECOMP_SAVE_DIR %s\n", saves);
+        printf("Save dir: %s\n", saves);
+    }
+}
+
 /* ---- XBE ---------------------------------------------------------------- */
 
 static bool load_xbe(const char *path, void **out_data, size_t *out_size)
@@ -352,6 +444,7 @@ int main(int argc, char **argv)
     printf("Game dir: %s\n", s_game_dir);
 
     install_fault_handler();
+    install_quit_handler();
 
     if (!load_xbe(s_xbe_path, &xbe_data, &xbe_size)) {
         fprintf(stderr, "Found default.xbe but could not read it.\n");
@@ -381,7 +474,10 @@ int main(int argc, char **argv)
     xbox_kernel_init();
     {
         extern void xbox_path_init(const char *game_dir, const char *save_dir);
-        xbox_path_init(s_game_dir, NULL);
+        const char *sys = system_dir();
+        log_save_dirs();
+        xbox_path_init(s_game_dir, sys);
+        if (sys) printf("System dir: %s\n", sys);
     }
     xbox_kernel_bridge_init();
     g_esp = XBOX_STACK_TOP;

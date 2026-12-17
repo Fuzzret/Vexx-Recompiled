@@ -24,6 +24,14 @@ cd "$GAMEDIR"
 
 > "$GAMEDIR/log.txt" && exec > >(tee "$GAMEDIR/log.txt") 2>&1
 
+if [ ! -x "$GAMEDIR/vexx" ]; then
+  echo "The vexx program is missing. Build it from your own disc with r36s/build.sh and copy it into $GAMEDIR/"
+  pm_message "Build the vexx program with r36s/build.sh and copy it into ports/vexx/ first." 2>/dev/null
+  sleep 5
+  pm_finish 2>/dev/null
+  exit 1
+fi
+
 if [ ! -f "$GAMEDIR/Vexx/default.xbe" ]; then
   echo "Vexx game files not found. Copy your own disc's files into $GAMEDIR/Vexx/"
   pm_message "Copy your Vexx game files into ports/vexx/Vexx/ first." 2>/dev/null
@@ -39,12 +47,20 @@ export LD_LIBRARY_PATH="$GAMEDIR/libs.aarch64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PAT
 export VEXX_GAME_DIR="$GAMEDIR/Vexx"
 export VEXX_CONFIG_DIR="$CONFDIR"
 export VEXX_LOG_STDERR=1
-# gptokeyb turns pad presses into key presses for its hotkeys; keep the
-# keyboard from also driving the game, or every press would arrive twice.
+# Saves (the game's UDATA and TDATA folders) stay with the port on the SD
+# card, so they travel with it and survive a firmware reflash.
+export RECOMP_SAVE_DIR="$GAMEDIR/saves"
+mkdir -p "$RECOMP_SAVE_DIR"
+# The Xbox hard disk images are sparse files of several GB that stay almost
+# empty. The ports partition is usually FAT or exFAT, where they would be
+# written out in full, so they live on the Linux partition instead.
+export VEXX_SYSTEM_DIR="$HOME/.local/share/vexx-recompiled"
+# The game reads the pad itself through SDL, so no keyboard input.
 export RECOMP_KEYBOARD=0
 
-# Hotkey exit (Select+Start) through gptokeyb; the pad itself goes to SDL.
-$GPTOKEYB "vexx" &
+# No gptokeyb: its Select+Start hotkey kills the game, which can cut a save
+# short. The game handles Select+Start itself (hold it for a second) and
+# writes everything to the card before it exits.
 pm_platform_helper "$GAMEDIR/vexx" 2>/dev/null
 ./vexx
 
