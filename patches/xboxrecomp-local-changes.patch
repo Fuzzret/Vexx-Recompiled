@@ -1,0 +1,134 @@
+﻿diff --git a/src/kernel/nv2a_backend.h b/src/kernel/nv2a_backend.h
+index 327f01d..9865fde 100644
+--- a/src/kernel/nv2a_backend.h
++++ b/src/kernel/nv2a_backend.h
+@@ -51,6 +51,11 @@ typedef struct {
+      * a linear texture) and the raw SET_TEXTURE_FILTER word (MIN in bits
+      * 16-23). A back end that ignores them samples level 0. */
+     uint32_t levels, filter;
++    /* Guest address of the 256-entry A8R8G8B8 palette for the palettised
++     * format (0x0B, SZ_I8_A8R8G8B8), else 0. Without it a back end cannot
++     * decode P8 at all -- Vexx's smoke and particle sprites drew as flat
++     * white triangles. */
++    uint32_t palette;
+ } Nv2aTexture;
+ 
+ typedef struct {
+diff --git a/src/kernel/nv2a_pb_exec.c b/src/kernel/nv2a_pb_exec.c
+index a513bc7..888f15f 100644
+--- a/src/kernel/nv2a_pb_exec.c
++++ b/src/kernel/nv2a_pb_exec.c
+@@ -844,7 +844,7 @@ int nv2a_backend_decode_texture(const Nv2aTexture *tex, uint32_t *argb_out)
+     s_gpu.texs[0].color  = tex->color;
+     s_gpu.texs[0].addr_u = 3;
+     s_gpu.texs[0].addr_v = 3;
+-    s_gpu.texs[0].palette = 0;          /* ponytail: no palettised formats */
++    s_gpu.texs[0].palette = tex->palette; /* P8: the CLUT the back end was handed */
+     s_gpu.texs[0].levels = 1;
+     s_gpu.texs[0].filter = 0;
+     s_gpu.texs[0].cube   = 0;
+@@ -2051,6 +2051,7 @@ static void backend_flush(int textured)
+         tex.addr_v = s_gpu.texs[0].addr_v;
+         tex.levels = s_gpu.texs[0].pitch ? 1 : s_gpu.texs[0].levels;
+         tex.filter = s_gpu.texs[0].filter;
++        tex.palette = s_gpu.texs[0].palette;
+         batch.texture = &tex;
+     }
+     s_backend->draw(&surf, &batch);
+diff --git a/src/kernel/nv2a_pb_scan.c b/src/kernel/nv2a_pb_scan.c
+index e3a16e2..750787d 100644
+--- a/src/kernel/nv2a_pb_scan.c
++++ b/src/kernel/nv2a_pb_scan.c
+@@ -466,12 +466,41 @@ int nv2a_pb_dma_walk(void)
+ static int s_in_call;
+ int nv2a_pb_scan_in_call(void) { return s_in_call; }
+ 
++/* The contiguous window is only XBOX_CONTIG_SIZE long. A CALL or JUMP is
++ * masked to 28 bits, so a stale or misread word could send the walk up to
++ * 0x8FFFFFFF -- unmapped host memory. Vexx hit exactly that in its first
++ * level (read at 0x8F810000 inside this function). Keep every read inside
++ * the window, and drop a target that lands outside it. */
++#define PB_WIN_LO 0x80000000u
++#define PB_WIN_HI (0x80000000u + PB_RAM_BYTES)
++static uint32_t pb_clamp_end(uint32_t va, uint32_t end_va)
++{
++    if (va >= PB_WIN_LO && end_va > PB_WIN_HI)
++        end_va = PB_WIN_HI;
++    return end_va;
++}
++static int pb_va_bad(uint32_t va)
++{
++    static unsigned n;
++    if (va < PB_WIN_LO || va + 4 <= PB_WIN_HI)
++        return 0;
++    if (++n <= 8 || n % 1000 == 0) {
++        fprintf(stderr, "  [PB] segment walk left guest RAM at 0x%08X (#%u); stopped\n",
++                va, n);
++        fflush(stderr);
++    }
++    return 1;
++}
++
+ static uint32_t pb_walk_segment(uint32_t va, uint32_t end_va, int in_call,
+                                 uint32_t *jumps, uint32_t *unknown)
+ {
+     const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
+     uint32_t words = 0;
+ 
++    if (pb_va_bad(va))
++        return 0;
++    end_va = pb_clamp_end(va, end_va);
+     while (va < end_va && words < 0x100000u) {
+         uint32_t w = *(const uint32_t *)(mem + va);
+         va += 4;
+@@ -484,7 +513,9 @@ static uint32_t pb_walk_segment(uint32_t va, uint32_t end_va, int in_call,
+             if (!in_call)
+                 break;                        /* the ring: a jump ends it */
+             va = 0x80000000u | (target & 0x0FFFFFFFu);
+-            end_va = va + 0x400000u;
++            if (pb_va_bad(va))
++                break;
++            end_va = pb_clamp_end(va, va + 0x400000u);
+             continue;
+         }
+         if ((w & 0xFFFF0003u) == 0x00020000u) {  /* RETURN */
+@@ -495,6 +526,8 @@ static uint32_t pb_walk_segment(uint32_t va, uint32_t end_va, int in_call,
+         if ((w & 3u) == 2u) {                    /* CALL */
+             if (!in_call) {
+                 uint32_t sub = 0x80000000u | ((w & 0xFFFFFFFCu) & 0x0FFFFFFFu);
++                if (pb_va_bad(sub))
++                    continue;                 /* a misread word, not a CALL */
+                 s_tot_calls++;
+                 s_in_call = 1;
+                 words += pb_walk_segment(sub, sub + 0x400000u, 1, jumps, unknown);
+diff --git a/tools/recomp/translator.py b/tools/recomp/translator.py
+index 7adc663..4f0242c 100644
+--- a/tools/recomp/translator.py
++++ b/tools/recomp/translator.py
+@@ -3145,11 +3145,25 @@ class FunctionTranslator:
+             goto_match = re.search(r'goto (loc_[0-9A-Fa-f]+);', line)
+             if goto_match:
+                 goto_lines.append((idx, goto_match.group(1)))
++        # A goto whose label is not in this function is a jump *out* of it --
++        # a tail call (MSVC ends a switch arm with `pop ...; jmp other_func`).
++        # It used to become (void)0, so control fell through into whatever
++        # block came next: Vexx's camera switch at 0x00097F9D restored its
++        # registers, skipped its `jmp 0x00098030`, and ran the next arm's
++        # `call 0x00098170` with the caller's esi (a float) as `this`. Emit the
++        # tail call instead, the way the jump-table fallback does. A target
++        # that is not a translated function then fails visibly (ICALL log)
++        # rather than running the wrong code; one that never executes (data
++        # decoded as code) costs nothing.
++        _has_ebp = any(re.match(r'^\s*uint32_t ebp\b', ln) for ln in lines)
++        _seh = "g_seh_ebp = ebp; " if _has_ebp else ""
+         for idx, target in goto_lines:
+             if target not in defined_labels:
++                _va = int(target[4:], 16)
+                 lines[idx] = lines[idx].replace(
+                     f"goto {target};",
+-                    f"(void)0; /* goto {target} - dead code, label not in function */")
++                    f"{{ {_seh}RECOMP_ITAIL(0x{_va:08X}u); return; }}"
++                    f" /* jmp 0x{_va:08X}: leaves the function (tail call) */")
+ 
+         # Ensure labels at end of function have a statement after them.
+         # In C, a label must be followed by a statement; a comment alone is not

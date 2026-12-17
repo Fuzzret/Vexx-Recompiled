@@ -1,0 +1,5 @@
+xboxrecomp/
+*.orig
+build/
+.vs/
+__pycache__/
