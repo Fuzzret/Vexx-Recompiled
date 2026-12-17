@@ -111,7 +111,7 @@ static double now_ms(void)
 /* ---- settings (vexx_settings.ini) -------------------------------------- */
 
 enum { FILT_POINT, FILT_BILINEAR, FILT_ANISO4, FILT_ANISO16, FILT_COUNT };
-enum { ASPECT_4_3, ASPECT_STRETCH, ASPECT_COUNT };
+enum { ASPECT_4_3, ASPECT_STRETCH, ASPECT_16_9, ASPECT_COUNT };
 
 typedef struct {
     int res_scale;      /* 1..4: internal resolution multiplier */
@@ -125,6 +125,18 @@ typedef struct {
 
 static Settings s_set = { 2, FILT_BILINEAR, 1, 60, 0, 2, ASPECT_4_3 };
 static char     s_ini[MAX_PATH];
+static char     s_pad_remap[256];   /* [controls] remap, handed to the input layer */
+static char     s_pad_invert[64];   /* [controls] invert */
+
+static const char *aspect_name(int a)
+{
+    return a == ASPECT_STRETCH ? "stretch" : a == ASPECT_16_9 ? "16:9" : "4:3";
+}
+
+static int aspect_from_name(const char *s)
+{
+    return !strcmp(s, "stretch") ? ASPECT_STRETCH : !strcmp(s, "16:9") ? ASPECT_16_9 : ASPECT_4_3;
+}
 
 /* Smoke and particle textures (format G8B8). The real look comes from the
  * Xbox register combiners, which this back end does not model, so these two
@@ -157,14 +169,40 @@ static void settings_load(void)
     s_set.fullscreen   = GetPrivateProfileIntA("display", "fullscreen", s_set.fullscreen, s_ini) ? 1 : 0;
     s_set.window_scale = clampi(GetPrivateProfileIntA("display", "window_scale", s_set.window_scale, s_ini), 1, 4);
     GetPrivateProfileStringA("display", "aspect", "4:3", buf, sizeof buf, s_ini);
-    s_set.aspect = !strcmp(buf, "stretch") ? ASPECT_STRETCH : ASPECT_4_3;
+    s_set.aspect = aspect_from_name(buf);
+    GetPrivateProfileStringA("controls", "remap", "", s_pad_remap, sizeof s_pad_remap, s_ini);
+    GetPrivateProfileStringA("controls", "invert", "", s_pad_invert, sizeof s_pad_invert, s_ini);
     s_smoke_bright  = clampi(GetPrivateProfileIntA("effects", "smoke_brightness", s_smoke_bright, s_ini), 0, 100);
     s_smoke_opacity = clampi(GetPrivateProfileIntA("effects", "smoke_opacity", s_smoke_opacity, s_ini), 0, 100);
-    if (GetPrivateProfileIntA("effects", "smoke_opacity", -1, s_ini) < 0) {   /* older ini: add the keys */
+    /* GetPrivateProfileIntA returns UINT: a missing key comes back as
+     * (UINT)-1, which "< 0" on the unsigned value never caught, so an older
+     * ini never got these keys written. */
+    if ((int)GetPrivateProfileIntA("effects", "smoke_opacity", -1, s_ini) < 0) {   /* older ini: add the keys */
         char v[16];
         snprintf(v, sizeof v, "%d", s_smoke_bright);  WritePrivateProfileStringA("effects", "smoke_brightness", v, s_ini);
         snprintf(v, sizeof v, "%d", s_smoke_opacity); WritePrivateProfileStringA("effects", "smoke_opacity", v, s_ini);
     }
+    {   /* older ini: add the [controls] keys, empty, so people can find them */
+        char probe[8];
+        if (GetPrivateProfileStringA("controls", "remap", "\x01", probe, sizeof probe, s_ini) == 1 && probe[0] == 1) {
+            WritePrivateProfileStringA("controls", "remap", s_pad_remap, s_ini);
+            WritePrivateProfileStringA("controls", "invert", s_pad_invert, s_ini);
+        }
+    }
+}
+
+/* Hand the settings that live outside this file to the rest of the runtime.
+ * An environment variable that is already set wins, so a launch script can
+ * still override the ini. */
+static void settings_apply_env(void)
+{
+    if (s_pad_remap[0] && !getenv("RECOMP_PAD_REMAP"))   _putenv_s("RECOMP_PAD_REMAP", s_pad_remap);
+    if (s_pad_invert[0] && !getenv("RECOMP_PAD_INVERT")) _putenv_s("RECOMP_PAD_INVERT", s_pad_invert);
+    /* The game asks the kernel whether the TV is widescreen. Say yes only
+     * when the picture is shown wider than 4:3, or a game that honours the
+     * flag would draw 16:9 into a 4:3 box and look squeezed. */
+    if (!getenv("RECOMP_WIDESCREEN"))
+        _putenv_s("RECOMP_WIDESCREEN", s_set.aspect == ASPECT_4_3 ? "0" : "1");
 }
 
 static void settings_save(void)
@@ -178,9 +216,15 @@ static void settings_save(void)
     snprintf(v, sizeof v, "%d", s_set.fps_cap);      WritePrivateProfileStringA("graphics", "fps_cap", v, s_ini);
     snprintf(v, sizeof v, "%d", s_set.fullscreen);   WritePrivateProfileStringA("display", "fullscreen", v, s_ini);
     snprintf(v, sizeof v, "%d", s_set.window_scale); WritePrivateProfileStringA("display", "window_scale", v, s_ini);
-    WritePrivateProfileStringA("display", "aspect", s_set.aspect == ASPECT_STRETCH ? "stretch" : "4:3", s_ini);
+    WritePrivateProfileStringA("display", "aspect", aspect_name(s_set.aspect), s_ini);
     snprintf(v, sizeof v, "%d", s_smoke_bright);  WritePrivateProfileStringA("effects", "smoke_brightness", v, s_ini);
     snprintf(v, sizeof v, "%d", s_smoke_opacity); WritePrivateProfileStringA("effects", "smoke_opacity", v, s_ini);
+    /* remap: target=source pairs, e.g. "a=b,b=a" swaps A and B. Names: a b x y
+     * black white left_trigger right_trigger start back left_thumb
+     * right_thumb dpad_up dpad_down dpad_left dpad_right.
+     * invert: any of left_x left_y right_x right_y. Read at start. */
+    WritePrivateProfileStringA("controls", "remap", s_pad_remap, s_ini);
+    WritePrivateProfileStringA("controls", "invert", s_pad_invert, s_ini);
 }
 
 static int s_port_window;   /* the back end owns the window (else the toolkit's) */
@@ -723,119 +767,7 @@ static uint32_t *s_decode;
 static size_t    s_decode_cap;
 static int       s_texfast = -1;
 
-static uint64_t hash_bytes(const uint8_t *p, size_t n)
-{
-    uint64_t h = 1469598103934665603ull;
-    size_t i = 0;
-    for (; i + 8 <= n; i += 8) {
-        uint64_t w;
-        memcpy(&w, p + i, 8);
-        h = (h ^ w) * 1099511628211ull;
-        h ^= h >> 29;
-    }
-    for (; i < n; i++)
-        h = (h ^ p[i]) * 1099511628211ull;
-    return h ^ n;
-}
-
-static uint64_t hash64(const uint32_t *p, size_t n)
-{
-    return hash_bytes((const uint8_t *)p, n * 4);
-}
-
-/* The linear format a swizzled one stores texels as (pb_exec's linear_twin). */
-static uint32_t lin_twin(uint32_t f)
-{
-    switch (f) {
-    case 0x00: return 0x13; case 0x02: return 0x10; case 0x03: return 0x1C;
-    case 0x04: return 0x1D; case 0x05: return 0x11; case 0x06: return 0x12;
-    case 0x07: return 0x1E; case 0x19: return 0x1F;
-    case 0x28: return 0x17; case 0x29: return 0x16;   /* G8B8, R8B8 */
-    default:   return f;
-    }
-}
-
-/* Bits per texel of a linear format this path converts, else 0. */
-static uint32_t lin_bits(uint32_t lf)
-{
-    switch (lf) {
-    case 0x12: case 0x1E: case 0x3F: case 0x40: case 0x41: return 32;
-    case 0x10: case 0x1C: case 0x11: case 0x1D: case 0x24: case 0x25:
-    case 0x16: case 0x17: return 16;
-    case 0x13: case 0x1F: return 8;
-    default: return 0;
-    }
-}
-
-/* Same channel expansion as the toolkit's sampler, so both paths agree. */
-static inline uint32_t x5(uint32_t v) { return d3d8_expand_channel(v, 5); }
-static inline uint32_t x6(uint32_t v) { return d3d8_expand_channel(v, 6); }
-static inline uint32_t x4(uint32_t v) { return d3d8_expand_channel(v, 4); }
-
-static inline uint32_t yuv_px(int y, int u, int v)
-{
-    int c = y - 16, d = u - 128, e = v - 128;
-    int r = (298 * c + 409 * e + 128) >> 8;
-    int g = (298 * c - 100 * d - 208 * e + 128) >> 8;
-    int b = (298 * c + 516 * d + 128) >> 8;
-    r = r < 0 ? 0 : r > 255 ? 255 : r;
-    g = g < 0 ? 0 : g > 255 ? 255 : g;
-    b = b < 0 ? 0 : b > 255 ? 255 : b;
-    return 0xFF000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
-}
-
-/* Texel i of a row/image `p` in linear format lf -> 0xAARRGGBB. */
-static inline uint32_t texel(uint32_t lf, const uint8_t *p, uint32_t i)
-{
-    uint32_t t;
-    switch (lf) {
-    case 0x12: return ((const uint32_t *)p)[i];
-    case 0x1E: return ((const uint32_t *)p)[i] | 0xFF000000u;
-    case 0x3F: t = ((const uint32_t *)p)[i];
-               return (t & 0xFF00FF00u) | ((t & 0xFF) << 16) | ((t >> 16) & 0xFF);
-    case 0x40: t = ((const uint32_t *)p)[i];
-               return ((t & 0xFF) << 24) | (((t >> 8) & 0xFF) << 16)
-                    | (((t >> 16) & 0xFF) << 8) | (t >> 24);
-    case 0x41: t = ((const uint32_t *)p)[i];
-               return ((t & 0xFF) << 24) | (t >> 8);
-    case 0x10: t = ((const uint16_t *)p)[i];
-               return ((t & 0x8000) ? 0xFF000000u : 0) | (x5((t >> 10) & 31) << 16)
-                    | (x5((t >> 5) & 31) << 8) | x5(t & 31);
-    case 0x1C: t = ((const uint16_t *)p)[i];
-               return 0xFF000000u | (x5((t >> 10) & 31) << 16)
-                    | (x5((t >> 5) & 31) << 8) | x5(t & 31);
-    case 0x11: t = ((const uint16_t *)p)[i];
-               return 0xFF000000u | (x5((t >> 11) & 31) << 16)
-                    | (x6((t >> 5) & 63) << 8) | x5(t & 31);
-    case 0x1D: t = ((const uint16_t *)p)[i];
-               return (x4((t >> 12) & 15) << 24) | (x4((t >> 8) & 15) << 16)
-                    | (x4((t >> 4) & 15) << 8) | x4(t & 15);
-    /* Two-channel formats. G8B8 is the title's smoke and particles: a soft
-     * mask, drawn untextured it was a white square. Taken literally (xemu's
-     * R=1, A=G) it came out far too bright and opaque, because the combiners
-     * that dim it are not modelled; so it is grey, with alpha from G*B,
-     * scaled by [effects] smoke_brightness / smoke_opacity.
-     * R8B8 gives R and B, with G and alpha from R. */
-    case 0x17: {                         /* G8B8: grey smoke, alpha from both */
-        uint32_t g, b, c, a;
-        t = ((const uint16_t *)p)[i];
-        g = t >> 8; b = t & 0xFF;
-        c = (g + b) / 2 * (uint32_t)s_smoke_bright / 100;
-        a = g * b / 255 * (uint32_t)s_smoke_opacity / 100;
-        return (a << 24) | (c << 16) | (c << 8) | c;
-    }
-    case 0x16: t = ((const uint16_t *)p)[i];
-               return ((t >> 8) << 24) | ((t >> 8) << 16) | ((t >> 8) << 8) | (t & 0xFF);
-    case 0x13: t = p[i]; return 0xFF000000u | (t << 16) | (t << 8) | t;
-    case 0x1F: return ((uint32_t)p[i] << 24) | 0x00FFFFFFu;
-    case 0x24: case 0x25: {
-        uint32_t yo = (lf == 0x24) ? 0u : 1u;
-        const uint8_t *g = p + (size_t)(i & ~1u) * 2;
-        return yuv_px(g[(i & 1u) ? 2 + yo : yo], g[1 - yo], g[3 - yo]);
-    }
-    default: return 0xFFFF00FFu;
-    }
-}
+#include "nv2a_texel.h"
 
 typedef struct {
     int      known;        /* raw size and fast decode available */
@@ -973,7 +905,7 @@ static ID3D11ShaderResourceView *texture_for(const Nv2aTexture *t)
     const void *upload;
     TexPlan pl;
     size_t n;
-    uint64_t h;
+    uint64_t h = 0;
     int i;
     double t0;
 
@@ -1351,13 +1283,17 @@ static int                     s_pending_targets, s_pending_tex;
 enum { M_RES, M_FILTER, M_VSYNC, M_FPS, M_FULL, M_WSIZE, M_ASPECT, M_CLOSE, M_COUNT };
 static int s_menu_open, s_menu_sel, s_menu_dirty = 1;
 
+/* Window width for one step of window_scale: 640 for 4:3, 853 for 16:9. */
+static int window_unit_w(void) { return s_set.aspect == ASPECT_16_9 ? 853 : 640; }
+
 static void client_for_scale(int ws, int *cw, int *ch)
 {
     RECT wa;
-    *cw = 640 * ws; *ch = 480 * ws;
+    int uw = window_unit_w();
+    *cw = uw * ws; *ch = 480 * ws;
     if (SystemParametersInfoA(SPI_GETWORKAREA, 0, &wa, 0)) {
         int maxw = (wa.right - wa.left) - 40, maxh = (wa.bottom - wa.top) - 80;
-        while ((*cw > maxw || *ch > maxh) && ws > 1) { ws--; *cw = 640 * ws; *ch = 480 * ws; }
+        while ((*cw > maxw || *ch > maxh) && ws > 1) { ws--; *cw = uw * ws; *ch = 480 * ws; }
     }
 }
 
@@ -1429,6 +1365,7 @@ static void menu_change(int item, int dir)
         break;
     case M_ASPECT:
         s_set.aspect = (s_set.aspect + ASPECT_COUNT + dir) % ASPECT_COUNT;
+        if (!s_set.fullscreen) win_apply_size();   /* 16:9 widens the window */
         break;
     default:
         return;
@@ -1452,8 +1389,9 @@ static void menu_line(int item, char *buf, size_t n)
         snprintf(buf, n, "Frame rate cap     < %s >", cap); break;
     case M_FULL:   snprintf(buf, n, "Display mode       < %s >", s_set.fullscreen ? "Fullscreen" : "Windowed"); break;
     case M_WSIZE:  snprintf(buf, n, "Window size        < %dx  (%dx%d) >", s_set.window_scale,
-                            640 * s_set.window_scale, 480 * s_set.window_scale); break;
-    case M_ASPECT: snprintf(buf, n, "Aspect ratio       < %s >", s_set.aspect == ASPECT_STRETCH ? "Stretch to window" : "4:3"); break;
+                            window_unit_w() * s_set.window_scale, 480 * s_set.window_scale); break;
+    case M_ASPECT: snprintf(buf, n, "Aspect ratio       < %s >", s_set.aspect == ASPECT_STRETCH ? "Stretch to window"
+                                     : s_set.aspect == ASPECT_16_9 ? "16:9 (next start)" : "4:3"); break;
     default:       snprintf(buf, n, "Close"); break;
     }
 }
@@ -1615,10 +1553,41 @@ static int win_create(void)
         sd.BufferCount = 2;
         sd.OutputWindow = s_hwnd;
         sd.Windowed = TRUE;
-        sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
-        hr = IDXGIFactory_CreateSwapChain(fac, (IUnknown *)s_dev, &sd, &s_chain);
+        /* Flip model first. The old bit-blt model (DISCARD) makes DWM copy
+         * every frame into its own surface, which adds a frame of latency
+         * and uneven frame times in a window, and keeps borderless
+         * fullscreen from getting a direct flip. FLIP_DISCARD needs Windows
+         * 10, FLIP_SEQUENTIAL Windows 8; Windows 7 falls back to DISCARD.
+         * Each frame clears the whole back buffer, so the undefined contents
+         * flip-model buffers come back with are never shown. */
+        {
+            static const DXGI_SWAP_EFFECT k_fx[] = {
+                (DXGI_SWAP_EFFECT)4 /* FLIP_DISCARD */,
+                (DXGI_SWAP_EFFECT)3 /* FLIP_SEQUENTIAL */,
+                DXGI_SWAP_EFFECT_DISCARD };
+            static const char *const k_fxn[] = { "flip-discard", "flip-sequential", "blt-discard" };
+            int k;
+            for (k = 0; k < 3; k++) {
+                sd.SwapEffect = k_fx[k];
+                hr = IDXGIFactory_CreateSwapChain(fac, (IUnknown *)s_dev, &sd, &s_chain);
+                if (SUCCEEDED(hr)) {
+                    fprintf(stderr, "[GPU11] swap chain: %s\n", k_fxn[k]);
+                    break;
+                }
+            }
+        }
         if (SUCCEEDED(hr))
             IDXGIFactory_MakeWindowAssociation(fac, s_hwnd, DXGI_MWA_NO_ALT_ENTER);
+        /* At most one frame queued ahead of the display: the default of 3
+         * is up to 50 ms of input lag at 60 Hz, and this renderer is never
+         * GPU-bound enough to need the queue. */
+        {
+            IDXGIDevice1 *xd1 = NULL;
+            if (SUCCEEDED(ID3D11Device_QueryInterface(s_dev, &IID_IDXGIDevice1, (void **)&xd1))) {
+                IDXGIDevice1_SetMaximumFrameLatency(xd1, 1);
+                IDXGIDevice1_Release(xd1);
+            }
+        }
     }
     if (fac) IDXGIFactory_Release(fac);
     if (ad) IDXGIAdapter_Release(ad);
@@ -1755,11 +1724,48 @@ static Target *front_target(void)
     return best;
 }
 
+/* Refresh rate of the monitor the window is on, re-read every second so a
+ * window dragged to another monitor is followed. 0 when unknown. */
+static int display_hz(void)
+{
+    static int hz;
+    static ULONGLONG checked;
+    ULONGLONG now = GetTickCount64();
+    if (!checked || now - checked >= 1000) {
+        MONITORINFOEXA mi;
+        DEVMODEA dm;
+        checked = now;
+        memset(&mi, 0, sizeof mi);
+        mi.cbSize = sizeof mi;
+        memset(&dm, 0, sizeof dm);
+        dm.dmSize = sizeof dm;
+        if (s_hwnd && GetMonitorInfoA(MonitorFromWindow(s_hwnd, MONITOR_DEFAULTTONEAREST),
+                                      (MONITORINFO *)&mi)
+            && EnumDisplaySettingsA(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm)
+            && dm.dmDisplayFrequency > 1)
+            hz = (int)dm.dmDisplayFrequency;
+        else
+            hz = 0;
+    }
+    return hz;
+}
+
 static void frame_cap(void)
 {
     LARGE_INTEGER now;
     LONGLONG period;
     if (s_set.fps_cap <= 0) return;
+    /* With VSync on, Present already waits for the display. A software cap
+     * at or above the refresh rate (the default: 60 on a 60 Hz screen) then
+     * runs a second clock against it: the two drift, and every so often
+     * the sleep pushes a frame past a vblank and it is shown twice, which
+     * is visible as a regular stutter. Let VSync alone pace those frames;
+     * a cap below the refresh rate (30 on 60 Hz, 60 on 144 Hz) still
+     * applies. */
+    if (s_set.vsync) {
+        int hz = display_hz();
+        if (hz && s_set.fps_cap >= hz - 1) { s_next_frame.QuadPart = 0; return; }
+    }
     period = s_qpf.QuadPart / s_set.fps_cap;
     QueryPerformanceCounter(&now);
     if (!s_next_frame.QuadPart || now.QuadPart - s_next_frame.QuadPart > period * 4)
@@ -1786,9 +1792,10 @@ static void present(void)
     if (s_resize_pending) swap_resize();
     if (!s_bb_rtv) return;
     w = (float)s_bbw; h = (float)s_bbh;
-    if (s_set.aspect == ASPECT_4_3) {            /* letterbox / pillarbox to 4:3 */
-        if (w * 3.0f > h * 4.0f) { float nw = h * 4.0f / 3.0f; x = (w - nw) * 0.5f; w = nw; }
-        else { float nh = w * 3.0f / 4.0f; y = (h - nh) * 0.5f; h = nh; }
+    if (s_set.aspect != ASPECT_STRETCH) {        /* letterbox / pillarbox to 4:3 or 16:9 */
+        float aw = s_set.aspect == ASPECT_16_9 ? 16.0f : 4.0f, ah = s_set.aspect == ASPECT_16_9 ? 9.0f : 3.0f;
+        if (w * ah > h * aw) { float nw = h * aw / ah; x = (w - nw) * 0.5f; w = nw; }
+        else { float nh = w * ah / aw; y = (h - nh) * 0.5f; h = nh; }
     }
     ID3D11DeviceContext_ClearRenderTargetView(s_ctx, s_bb_rtv, black);
     t = front_target();
@@ -1839,6 +1846,7 @@ static void be_clear(const Nv2aSurface *s, const Nv2aRenderState *r,
 
 static GpuVertex *s_cpu_verts;
 static UINT       s_cpu_cap;
+static UINT       s_vb_pos;          /* next free vertex in s_vb (ring) */
 
 /* NV2A enums: GL_FRONT 0x404, GL_BACK 0x405, GL_FRONT_AND_BACK 0x408;
  * GL_CW 0x900, GL_CCW 0x901. Positions are y-down window pixels, so a
@@ -1924,7 +1932,8 @@ static void be_draw(const Nv2aSurface *s, const Nv2aBatch *b)
         D3D11_BUFFER_DESC bd;
         if (s_vb) ID3D11Buffer_Release(s_vb);
         s_vb = NULL;
-        s_vb_cap = n < 65536 ? 65536 : n + 16384;
+        s_vb_pos = 0;
+        s_vb_cap = n < 262144 ? 262144 : n + 16384;
         memset(&bd, 0, sizeof bd);
         bd.ByteWidth = s_vb_cap * sizeof(GpuVertex);
         bd.Usage = D3D11_USAGE_DYNAMIC;
@@ -1935,12 +1944,23 @@ static void be_draw(const Nv2aSurface *s, const Nv2aBatch *b)
             return;
         }
     }
+    /* Append to the vertex buffer and only discard it when full. A
+     * WRITE_DISCARD on every draw makes the driver hand out a fresh copy of
+     * the whole buffer each time; with hundreds of small draws a frame that
+     * is driver work and memory churn for nothing. NO_OVERWRITE promises
+     * not to touch what earlier draws in flight still read. */
     {
         D3D11_MAPPED_SUBRESOURCE m;
-        if (FAILED(ID3D11DeviceContext_Map(s_ctx, (ID3D11Resource *)s_vb, 0,
-                                           D3D11_MAP_WRITE_DISCARD, 0, &m)))
+        D3D11_MAP mode = D3D11_MAP_WRITE_NO_OVERWRITE;
+        if (s_vb_pos + n > s_vb_cap) {
+            s_vb_pos = 0;
+            mode = D3D11_MAP_WRITE_DISCARD;
+        }
+        if (s_vb_pos == 0)
+            mode = D3D11_MAP_WRITE_DISCARD;
+        if (FAILED(ID3D11DeviceContext_Map(s_ctx, (ID3D11Resource *)s_vb, 0, mode, 0, &m)))
             return;
-        memcpy(m.pData, s_cpu_verts, sizeof(GpuVertex) * n);
+        memcpy((GpuVertex *)m.pData + s_vb_pos, s_cpu_verts, sizeof(GpuVertex) * n);
         ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)s_vb, 0);
     }
 
@@ -1970,7 +1990,8 @@ static void be_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     ID3D11DeviceContext_OMSetBlendState(s_ctx, blend_state(r), bf, 0xFFFFFFFFu);
     ID3D11DeviceContext_OMSetDepthStencilState(s_ctx, depth_state(r, dsv != NULL),
                                                r->stencil_ref & 0xFF);
-    ID3D11DeviceContext_Draw(s_ctx, n, 0);
+    ID3D11DeviceContext_Draw(s_ctx, n, s_vb_pos);
+    s_vb_pos += n;
     t->dirty = 1;
     t->drawn_frame = s_frame;
     s_st.draws++;
@@ -2038,9 +2059,15 @@ void vexx_gpu_backend_install(void)
         fprintf(stderr, "[GPU11] VEXX_GPU=cpu: using the CPU rasteriser\n");
         return;
     }
+    /* frame_cap sleeps in ~1 ms steps; without this Sleep rounds to the
+     * 15.6 ms system tick and a 60 fps cap lands on 32 fps frames. The
+     * toolkit raises it too when RECOMP_VBLANK=paced, but the cap should
+     * not depend on that. */
+    timeBeginPeriod(1);
     settings_load();
     if (GetFileAttributesA(s_ini) == INVALID_FILE_ATTRIBUTES)
         settings_save();                 /* first run: write the defaults where people can find them */
+    settings_apply_env();
     e = getenv("VEXX_WINDOW");
     s_port_window = !(e && !strcmp(e, "toolkit"));
     nv2a_backend_register(&k_backend);
