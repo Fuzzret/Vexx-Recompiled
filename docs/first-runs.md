@@ -23,12 +23,16 @@ use your own copy.
 If it stutters, try `fps_cap=0` and then `vsync=0` in
 `vexx_settings.ini`, and note which felt smoother.
 
+Widescreen: set `aspect=16:9`, start the game again and look at a round
+object such as Vexx's head or a ring. If it looks squashed or stretched,
+Vexx ignores the widescreen flag; say which, and go back to `4:3`.
+
 ## R36S (PortMaster)
 
 1. Build with `r36s/build.sh` (needs the generated code and Docker).
 2. Copy `r36s/dist/Vexx.sh` and `r36s/dist/vexx/` into `ports/` on the SD
    card, and your own game files into `ports/vexx/Vexx/`.
-3. Start Vexx from Ports. Select+Start quits.
+3. Start Vexx from Ports. Hold Select+Start for a second to quit.
 4. Keep `ports/vexx/log.txt`. The useful lines:
    - `[SYS] ...` - kernel, memory, CPUs, SDL version, settings in effect.
    - `[GLES] Mali-G31 ...` - the GPU driver and GLES version. A failure
@@ -37,7 +41,13 @@ If it stutters, try `fps_cap=0` and then `vsync=0` in
    - `[GLES] display 640x480 ...` and `[INPUT] ...` - the screen, and
      whether the built-in pad is recognised as a game controller (only
      game controllers reach the game).
+   - `[GLES] ready (quality ...)` - the settings in effect.
    - `[GLES] ... flips/s ... rss N MB` every 10 s - frame rate and memory.
+     If the frame rate is low, set `quality=speed` in
+     `ports/vexx/conf/vexx_settings.ini` and compare.
+   - `Save dir:` should be `.../ports/vexx/saves`. After saving in the game
+     and quitting with Select+Start, that folder should hold a `UDATA`
+     folder.
 5. Note which firmware is on the device (ArkOS, dArkOS, ROCKNIX, other).
 
 If the face buttons feel swapped, say so: the mapping comes from

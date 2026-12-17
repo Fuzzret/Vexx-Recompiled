@@ -1,0 +1,116 @@
+name: Release kits
+
+# Builds what can be shared without the game and, for a version tag, puts it
+# on a DRAFT release. Nothing becomes public until someone publishes the
+# draft on GitHub.
+#
+# What a release can hold: the R36S PortMaster folder (launcher, readme,
+# settings folder, the libraries some firmware lacks) and the notes for
+# building the game part. What it never holds: game files, or the vexx
+# program itself. The program contains code generated from default.xbe, so
+# each player builds it from their own disc (r36s/build.sh, or the numbered
+# PowerShell scripts on Windows).
+#
+# Run it by hand (Actions > Release kits > Run workflow) to get the kit as a
+# workflow artifact without making a release.
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  r36s-kit:
+    name: R36S PortMaster kit
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Clone XboxRecomp at the pinned commit and apply the patch
+        run: |
+          pin=$(grep -oE 'f0f8a461496a4f23d9b0aeaa284b8d70ba7ab82b' README.md | head -1)
+          git clone https://github.com/sp00nznet/xboxrecomp.git xboxrecomp
+          git -C xboxrecomp checkout "$pin"
+          git -C xboxrecomp apply --ignore-whitespace ../patches/xboxrecomp-local-changes.patch
+      - name: Build the image
+        run: docker build -t vexx-r36s-build r36s
+      - name: Check that the runtime cross-compiles
+        run: |
+          docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/src" vexx-r36s-build sh -c '
+            cmake -S vexx -B vexx/build-r36s -G Ninja -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_TOOLCHAIN_FILE=/src/vexx/cmake/aarch64-linux-gnu.cmake &&
+            cmake --build vexx/build-r36s --target vexx_glue xbox_kernel xbox_d3d8 \
+              xbox_dsound xbox_input xbox_usb xbox_apu xbox_nv2a xbox_video'
+      - name: Lay out the kit
+        run: |
+          KIT=kit/ports
+          mkdir -p "$KIT/vexx/Vexx" "$KIT/vexx/conf" "$KIT/vexx/saves" "$KIT/vexx/libs.aarch64"
+          cp r36s/port/Vexx.sh "$KIT/"
+          cp r36s/port/vexx/README.md "$KIT/vexx/"
+          cp r36s/port/vexx/Vexx/PUT_GAME_FILES_HERE.txt "$KIT/vexx/Vexx/"
+          cp r36s/port/vexx/BUILD_THE_PROGRAM.txt "$KIT/vexx/"
+          chmod +x "$KIT/Vexx.sh"
+          # libepoxy from the same Debian release the program is built
+          # against; not every firmware ships it. MIT licensed: its
+          # copyright file goes with it.
+          docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/src" vexx-r36s-build sh -c '
+            cp -L /usr/lib/aarch64-linux-gnu/libepoxy.so.0 kit/ports/vexx/libs.aarch64/ &&
+            cp /usr/share/doc/libepoxy0/copyright kit/ports/vexx/libs.aarch64/libepoxy.copyright'
+          touch "$KIT/vexx/conf/.keep" "$KIT/vexx/saves/.keep"
+          find kit -type f | sort
+      - name: Refuse game files and generated code
+        run: |
+          bad=$(find kit -type f | grep -i -E '\.(xbe|xbx|xmv|tre|iso|xiso|c|h|cpp|o|obj)$|/gen/|/vexx/vexx$' || true)
+          if [ -n "$bad" ]; then
+            echo "::error::The kit must not contain game files, generated code or the program:"
+            echo "$bad"
+            exit 1
+          fi
+          # The only binary allowed is the bundled library.
+          for f in $(find kit -type f); do
+            if head -c 4 "$f" | grep -q 'ELF'; then
+              case "$f" in */libs.aarch64/*.so*) ;; *) echo "::error::unexpected binary $f"; exit 1 ;; esac
+            fi
+          done
+          echo "OK: launcher, readmes and libraries only."
+      - name: Zip
+        run: cd kit && zip -r ../Vexx-R36S-PortMaster-kit.zip ports
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Vexx-R36S-PortMaster-kit
+          path: Vexx-R36S-PortMaster-kit.zip
+
+  draft-release:
+    name: Draft release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: r36s-kit
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: Vexx-R36S-PortMaster-kit
+      - name: Create the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cat > notes.md <<'EOF'
+          No game files and no game program are included. Vexx - Recompiled turns
+          your own copy of the game into a native program on your own machine.
+
+          **Windows:** use the source code below and run the numbered PowerShell
+          scripts in order, as the README describes.
+
+          **R36S and other arm64 handhelds (PortMaster):** unzip
+          Vexx-R36S-PortMaster-kit.zip onto the card's ports folder, build the
+          vexx program with r36s/build.sh from your own disc, copy it into
+          ports/vexx/, and copy your disc's files into ports/vexx/Vexx/.
+          ports/vexx/BUILD_THE_PROGRAM.txt has the steps.
+          EOF
+          gh release create "$TAG" Vexx-R36S-PortMaster-kit.zip \
+            --draft --title "Vexx - Recompiled $TAG" --notes-file notes.md
