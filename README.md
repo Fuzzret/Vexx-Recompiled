@@ -41,3 +41,8 @@ This project is not affiliated with or endorsed by the original developers or pu
 
 - [XboxRecomp](https://github.com/sp00nznet/xboxrecomp) is MIT licensed, Copyright (c) 2026 sp00nz. The file in `patches/` contains small modifications to it and is distributed under the same MIT terms.
 
+
+## License
+
+MIT, see [LICENSE](LICENSE). This covers the code in this repository only, not the game or its assets.
+
