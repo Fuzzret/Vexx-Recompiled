@@ -3,3 +3,5 @@ xboxrecomp/
 build/
 .vs/
 __pycache__/
+build-*/
+r36s/dist/

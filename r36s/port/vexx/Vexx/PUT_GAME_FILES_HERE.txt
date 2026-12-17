@@ -1,0 +1,2 @@
+Copy the files from your own copy of Vexx here, so that this folder holds
+default.xbe next to the game's data files. No game files come with this port.

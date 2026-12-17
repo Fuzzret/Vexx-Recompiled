@@ -48,15 +48,22 @@ add_subdirectory(${XBOXRECOMP_DIR} ${CMAKE_BINARY_DIR}/xboxrecomp)
 # is silently left out of the build and shows up as unresolved externals.
 file(GLOB RECOMP_GEN_SOURCES CONFIGURE_DEPENDS "src/recomp/gen/*.c")
 
-# Core game sources
+# Core game sources. Windows renders through Direct3D 11; Linux (desktop and
+# the R36S handheld) through OpenGL ES 3.0 on SDL2.
 set(GAME_SOURCES
-    src/main.c
     src/recomp_manual.c
-    src/nv2a_d3d11_backend.c   # Direct3D 11 back end for the NV2A executor
-    # Add game-specific sources here, e.g.:
-    # src/asset_loader.c
-    # src/custom_renderer.c
 )
+if(WIN32)
+    list(APPEND GAME_SOURCES
+        src/main.c
+        src/nv2a_d3d11_backend.c   # Direct3D 11 back end for the NV2A executor
+    )
+else()
+    list(APPEND GAME_SOURCES
+        src/main_posix.c
+        src/nv2a_gles_backend.c    # OpenGL ES 3.0 back end for the NV2A executor
+    )
+endif()
 
 # The recomp pipeline also generates a dispatch header and function declarations.
 # These are included by the generated .c files:
@@ -64,7 +71,12 @@ set(GAME_SOURCES
 #   src/recomp/recomp_dispatch.h     - binary search dispatch table
 #   src/recomp/recomp_types.h        - register model, ICALL macros, MEM helpers
 
-add_executable(${PROJECT_NAME} WIN32
+if(WIN32)
+    set(VEXX_EXE_KIND WIN32)
+else()
+    set(VEXX_EXE_KIND "")
+endif()
+add_executable(${PROJECT_NAME} ${VEXX_EXE_KIND}
     ${GAME_SOURCES}
     ${RECOMP_GEN_SOURCES}
 )
@@ -79,18 +91,35 @@ target_include_directories(${PROJECT_NAME} PRIVATE
     ${XBOXRECOMP_DIR}/include
 )
 
-# Windows SDK libraries needed at link time
-target_link_libraries(${PROJECT_NAME} PRIVATE
-    d3d11
-    dxgi
-    dxguid
-    d3dcompiler   # nv2a_d3d11_backend.c compiles its shaders at startup
-    $<IF:$<BOOL:${MINGW}>,xinput1_4,xinput>   # see src/input/CMakeLists.txt
-    winmm
-    # Lets the fault handler resolve the host RIP back to the generated
-    # function's symbol, i.e. to the guest function that faulted.
-    dbghelp
-)
+if(WIN32)
+    # Windows SDK libraries needed at link time
+    target_link_libraries(${PROJECT_NAME} PRIVATE
+        d3d11
+        dxgi
+        dxguid
+        d3dcompiler   # nv2a_d3d11_backend.c compiles its shaders at startup
+        $<IF:$<BOOL:${MINGW}>,xinput1_4,xinput>   # see src/input/CMakeLists.txt
+        winmm
+        # Lets the fault handler resolve the host RIP back to the generated
+        # function's symbol, i.e. to the guest function that faulted.
+        dbghelp
+    )
+else()
+    # SDL2 for the window, events and controllers; GLESv2 carries the
+    # OpenGL ES 3.0 entry points on Mesa and on the Mali blob alike.
+    find_package(SDL2 REQUIRED)
+    find_package(Threads REQUIRED)
+    find_library(VEXX_GLES_LIB NAMES GLESv2 REQUIRED)
+    target_link_libraries(${PROJECT_NAME} PRIVATE
+        SDL2::SDL2 ${VEXX_GLES_LIB} Threads::Threads m)
+    # Keep symbol names in the binary so a crash address can be turned back
+    # into the generated function (sub_XXXXXXXX) with addr2line.
+    target_compile_options(${PROJECT_NAME} PRIVATE -g1)
+    # The generated code is huge; -O2 builds of it take a very long time and
+    # a lot of memory on small machines. VEXX_GEN_OPT lets a cross build pick.
+    set(VEXX_GEN_OPT "-O2" CACHE STRING "Optimisation flags for the generated code")
+    set_source_files_properties(${RECOMP_GEN_SOURCES} PROPERTIES COMPILE_OPTIONS "${VEXX_GEN_OPT}")
+endif()
 
 # MSVC-specific: large address aware, increase section limit for big generated files
 if(MSVC)

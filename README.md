@@ -8,7 +8,8 @@ A static recompilation port of the original Xbox game **Vexx** (Acclaim, 2003), 
 
 | Path | Purpose |
 |------|---------|
-| `vexx/` | The game project: CMake build, `main.c`, hand-written recompiled functions (`recomp_manual.c`), NV2A D3D11 backend |
+| `vexx/` | The game project: CMake build, `main.c` (Windows) and `main_posix.c` (Linux), hand-written recompiled functions (`recomp_manual.c`), NV2A renderers for Direct3D 11 (Windows) and OpenGL ES 3.0 (Linux) |
+| `r36s/` | R36S / PortMaster build: Docker cross-build image, build script, launcher |
 | `patches/` | Local changes to XboxRecomp (apply to the upstream commit noted below) |
 | `01`–`04 *.ps1` | Setup, disassemble/recompile, build, and run scripts |
 | `xboxrecomp/` | *Not tracked.* Cloned by script 01 |
@@ -28,6 +29,31 @@ A static recompilation port of the original Xbox game **Vexx** (Acclaim, 2003), 
 4. Run `02 disassembly and recompilation.ps1`, then `03 build the exe.ps1`, then `04 run the game.ps1`.
 
 Requirements: Python 3, CMake, Visual Studio (MSVC) on Windows.
+
+The game starts with the settings it needs (GPU command execution, paced
+vblank, sound, USB pad, keyboard) even without script 04, so it can be
+launched by double-clicking. Anything set in the environment still wins, and
+`VEXX_NO_DEFAULTS=1` turns the defaults off.
+
+## Linux and the R36S (work in progress)
+
+The same generated code builds for Linux, rendering through OpenGL ES 3.0 on
+SDL2 (`vexx/src/nv2a_gles_backend.c`). On a Linux PC:
+
+```
+cmake -S vexx -B vexx/build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build vexx/build-linux
+```
+
+Needs SDL2, libepoxy, OpenGL ES and OpenSSL development packages.
+
+For the R36S (RK3326, arm64), `r36s/build.sh` cross-compiles in a Docker
+image and lays out a PortMaster folder in `r36s/dist/`. Copy `Vexx.sh` and
+`vexx/` into `ports/`, then copy your own game files into
+`ports/vexx/Vexx/`. Settings are in `ports/vexx/conf/vexx_settings.ini`.
+
+This has not run on a device yet. How fast the recompiled code runs on the
+R36S's Cortex-A35 cores is not known until it is tried.
 
 ## Screenshots
 
