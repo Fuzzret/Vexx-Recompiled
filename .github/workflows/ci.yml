@@ -106,4 +106,5 @@ jobs:
               -DCMAKE_TOOLCHAIN_FILE=/src/vexx/cmake/aarch64-linux-gnu.cmake &&
             cmake --build vexx/build-r36s --target vexx_glue xbox_kernel xbox_d3d8 \
               xbox_dsound xbox_input xbox_usb xbox_apu xbox_nv2a xbox_video &&
-            file vexx/build-r36s/CMakeFiles/vexx_glue.dir/src/main_posix.c.o'
+            aarch64-linux-gnu-readelf -h vexx/build-r36s/CMakeFiles/vexx_glue.dir/src/main_posix.c.o |
+              grep -q "Machine:.*AArch64" && echo "main_posix.c.o is AArch64"'
