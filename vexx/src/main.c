@@ -410,6 +410,10 @@ static void set_default_env(void)
         { "RECOMP_AC97_READY", "1" },      /* emulated MCPX sound chip */
         { "RECOMP_USB",        "1" },      /* emulated USB host with a pad on port 1 */
         { "RECOMP_KEYBOARD",   "1" },      /* keyboard drives that pad; XInput works too */
+        /* The executor's status report: hundreds of lines, written on the
+         * thread that draws. Every 10 s by default, which is a regular
+         * hitch in play; hourly here. Set it lower to debug. */
+        { "RECOMP_PB_REPORT_MS", "3600000" },
     };
     size_t i;
 
