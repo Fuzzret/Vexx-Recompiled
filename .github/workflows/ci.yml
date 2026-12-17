@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  no-game-files:
+    name: Check for game files and generated code
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fail if forbidden files are tracked
+        run: |
+          bad=$(git ls-files | grep -i -E '\.(xbe|tre|xmv|xiso|iso|xbx|exe|dll|obj|pdb)$|(^|/)src/recomp/gen/|(^|/)game_files/' || true)
+          if [ -n "$bad" ]; then
+            echo "::error::Game files, binaries or generated code must not be committed:"
+            echo "$bad"
+            exit 1
+          fi
+          echo "OK: no forbidden files tracked."
+
+  patch-applies:
+    name: XboxRecomp patch applies to pinned commit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Clone XboxRecomp at the pinned commit
+        run: |
+          pin=$(grep -oE 'f0f8a461496a4f23d9b0aeaa284b8d70ba7ab82b' README.md | head -1)
+          test -n "$pin"
+          git clone https://github.com/sp00nznet/xboxrecomp.git xboxrecomp
+          git -C xboxrecomp checkout "$pin"
+      - name: Apply patch
+        run: git -C xboxrecomp apply --check --ignore-whitespace ../patches/xboxrecomp-local-changes.patch
