@@ -32,6 +32,10 @@ If you change XboxRecomp, regenerate the patch against the commit pinned in the 
 git -C xboxrecomp diff > patches/xboxrecomp-local-changes.patch
 ```
 
+## Code of conduct
+
+Participation is governed by the [Code of Conduct](CODE_OF_CONDUCT.md).
+
 ## Reporting bugs
 
 Open an issue with:
