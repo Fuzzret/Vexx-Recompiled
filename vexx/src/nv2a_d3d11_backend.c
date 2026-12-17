@@ -111,7 +111,7 @@ static double now_ms(void)
 /* ---- settings (vexx_settings.ini) -------------------------------------- */
 
 enum { FILT_POINT, FILT_BILINEAR, FILT_ANISO4, FILT_ANISO16, FILT_COUNT };
-enum { ASPECT_4_3, ASPECT_STRETCH, ASPECT_COUNT };
+enum { ASPECT_4_3, ASPECT_STRETCH, ASPECT_16_9, ASPECT_COUNT };
 
 typedef struct {
     int res_scale;      /* 1..4: internal resolution multiplier */
@@ -125,6 +125,18 @@ typedef struct {
 
 static Settings s_set = { 2, FILT_BILINEAR, 1, 60, 0, 2, ASPECT_4_3 };
 static char     s_ini[MAX_PATH];
+static char     s_pad_remap[256];   /* [controls] remap, handed to the input layer */
+static char     s_pad_invert[64];   /* [controls] invert */
+
+static const char *aspect_name(int a)
+{
+    return a == ASPECT_STRETCH ? "stretch" : a == ASPECT_16_9 ? "16:9" : "4:3";
+}
+
+static int aspect_from_name(const char *s)
+{
+    return !strcmp(s, "stretch") ? ASPECT_STRETCH : !strcmp(s, "16:9") ? ASPECT_16_9 : ASPECT_4_3;
+}
 
 /* Smoke and particle textures (format G8B8). The real look comes from the
  * Xbox register combiners, which this back end does not model, so these two
@@ -157,7 +169,9 @@ static void settings_load(void)
     s_set.fullscreen   = GetPrivateProfileIntA("display", "fullscreen", s_set.fullscreen, s_ini) ? 1 : 0;
     s_set.window_scale = clampi(GetPrivateProfileIntA("display", "window_scale", s_set.window_scale, s_ini), 1, 4);
     GetPrivateProfileStringA("display", "aspect", "4:3", buf, sizeof buf, s_ini);
-    s_set.aspect = !strcmp(buf, "stretch") ? ASPECT_STRETCH : ASPECT_4_3;
+    s_set.aspect = aspect_from_name(buf);
+    GetPrivateProfileStringA("controls", "remap", "", s_pad_remap, sizeof s_pad_remap, s_ini);
+    GetPrivateProfileStringA("controls", "invert", "", s_pad_invert, sizeof s_pad_invert, s_ini);
     s_smoke_bright  = clampi(GetPrivateProfileIntA("effects", "smoke_brightness", s_smoke_bright, s_ini), 0, 100);
     s_smoke_opacity = clampi(GetPrivateProfileIntA("effects", "smoke_opacity", s_smoke_opacity, s_ini), 0, 100);
     /* GetPrivateProfileIntA returns UINT: a missing key comes back as
@@ -168,6 +182,27 @@ static void settings_load(void)
         snprintf(v, sizeof v, "%d", s_smoke_bright);  WritePrivateProfileStringA("effects", "smoke_brightness", v, s_ini);
         snprintf(v, sizeof v, "%d", s_smoke_opacity); WritePrivateProfileStringA("effects", "smoke_opacity", v, s_ini);
     }
+    {   /* older ini: add the [controls] keys, empty, so people can find them */
+        char probe[8];
+        if (GetPrivateProfileStringA("controls", "remap", "\x01", probe, sizeof probe, s_ini) == 1 && probe[0] == 1) {
+            WritePrivateProfileStringA("controls", "remap", s_pad_remap, s_ini);
+            WritePrivateProfileStringA("controls", "invert", s_pad_invert, s_ini);
+        }
+    }
+}
+
+/* Hand the settings that live outside this file to the rest of the runtime.
+ * An environment variable that is already set wins, so a launch script can
+ * still override the ini. */
+static void settings_apply_env(void)
+{
+    if (s_pad_remap[0] && !getenv("RECOMP_PAD_REMAP"))   _putenv_s("RECOMP_PAD_REMAP", s_pad_remap);
+    if (s_pad_invert[0] && !getenv("RECOMP_PAD_INVERT")) _putenv_s("RECOMP_PAD_INVERT", s_pad_invert);
+    /* The game asks the kernel whether the TV is widescreen. Say yes only
+     * when the picture is shown wider than 4:3, or a game that honours the
+     * flag would draw 16:9 into a 4:3 box and look squeezed. */
+    if (!getenv("RECOMP_WIDESCREEN"))
+        _putenv_s("RECOMP_WIDESCREEN", s_set.aspect == ASPECT_4_3 ? "0" : "1");
 }
 
 static void settings_save(void)
@@ -181,9 +216,15 @@ static void settings_save(void)
     snprintf(v, sizeof v, "%d", s_set.fps_cap);      WritePrivateProfileStringA("graphics", "fps_cap", v, s_ini);
     snprintf(v, sizeof v, "%d", s_set.fullscreen);   WritePrivateProfileStringA("display", "fullscreen", v, s_ini);
     snprintf(v, sizeof v, "%d", s_set.window_scale); WritePrivateProfileStringA("display", "window_scale", v, s_ini);
-    WritePrivateProfileStringA("display", "aspect", s_set.aspect == ASPECT_STRETCH ? "stretch" : "4:3", s_ini);
+    WritePrivateProfileStringA("display", "aspect", aspect_name(s_set.aspect), s_ini);
     snprintf(v, sizeof v, "%d", s_smoke_bright);  WritePrivateProfileStringA("effects", "smoke_brightness", v, s_ini);
     snprintf(v, sizeof v, "%d", s_smoke_opacity); WritePrivateProfileStringA("effects", "smoke_opacity", v, s_ini);
+    /* remap: target=source pairs, e.g. "a=b,b=a" swaps A and B. Names: a b x y
+     * black white left_trigger right_trigger start back left_thumb
+     * right_thumb dpad_up dpad_down dpad_left dpad_right.
+     * invert: any of left_x left_y right_x right_y. Read at start. */
+    WritePrivateProfileStringA("controls", "remap", s_pad_remap, s_ini);
+    WritePrivateProfileStringA("controls", "invert", s_pad_invert, s_ini);
 }
 
 static int s_port_window;   /* the back end owns the window (else the toolkit's) */
@@ -1242,13 +1283,17 @@ static int                     s_pending_targets, s_pending_tex;
 enum { M_RES, M_FILTER, M_VSYNC, M_FPS, M_FULL, M_WSIZE, M_ASPECT, M_CLOSE, M_COUNT };
 static int s_menu_open, s_menu_sel, s_menu_dirty = 1;
 
+/* Window width for one step of window_scale: 640 for 4:3, 853 for 16:9. */
+static int window_unit_w(void) { return s_set.aspect == ASPECT_16_9 ? 853 : 640; }
+
 static void client_for_scale(int ws, int *cw, int *ch)
 {
     RECT wa;
-    *cw = 640 * ws; *ch = 480 * ws;
+    int uw = window_unit_w();
+    *cw = uw * ws; *ch = 480 * ws;
     if (SystemParametersInfoA(SPI_GETWORKAREA, 0, &wa, 0)) {
         int maxw = (wa.right - wa.left) - 40, maxh = (wa.bottom - wa.top) - 80;
-        while ((*cw > maxw || *ch > maxh) && ws > 1) { ws--; *cw = 640 * ws; *ch = 480 * ws; }
+        while ((*cw > maxw || *ch > maxh) && ws > 1) { ws--; *cw = uw * ws; *ch = 480 * ws; }
     }
 }
 
@@ -1320,6 +1365,7 @@ static void menu_change(int item, int dir)
         break;
     case M_ASPECT:
         s_set.aspect = (s_set.aspect + ASPECT_COUNT + dir) % ASPECT_COUNT;
+        if (!s_set.fullscreen) win_apply_size();   /* 16:9 widens the window */
         break;
     default:
         return;
@@ -1343,8 +1389,9 @@ static void menu_line(int item, char *buf, size_t n)
         snprintf(buf, n, "Frame rate cap     < %s >", cap); break;
     case M_FULL:   snprintf(buf, n, "Display mode       < %s >", s_set.fullscreen ? "Fullscreen" : "Windowed"); break;
     case M_WSIZE:  snprintf(buf, n, "Window size        < %dx  (%dx%d) >", s_set.window_scale,
-                            640 * s_set.window_scale, 480 * s_set.window_scale); break;
-    case M_ASPECT: snprintf(buf, n, "Aspect ratio       < %s >", s_set.aspect == ASPECT_STRETCH ? "Stretch to window" : "4:3"); break;
+                            window_unit_w() * s_set.window_scale, 480 * s_set.window_scale); break;
+    case M_ASPECT: snprintf(buf, n, "Aspect ratio       < %s >", s_set.aspect == ASPECT_STRETCH ? "Stretch to window"
+                                     : s_set.aspect == ASPECT_16_9 ? "16:9 (next start)" : "4:3"); break;
     default:       snprintf(buf, n, "Close"); break;
     }
 }
@@ -1745,9 +1792,10 @@ static void present(void)
     if (s_resize_pending) swap_resize();
     if (!s_bb_rtv) return;
     w = (float)s_bbw; h = (float)s_bbh;
-    if (s_set.aspect == ASPECT_4_3) {            /* letterbox / pillarbox to 4:3 */
-        if (w * 3.0f > h * 4.0f) { float nw = h * 4.0f / 3.0f; x = (w - nw) * 0.5f; w = nw; }
-        else { float nh = w * 3.0f / 4.0f; y = (h - nh) * 0.5f; h = nh; }
+    if (s_set.aspect != ASPECT_STRETCH) {        /* letterbox / pillarbox to 4:3 or 16:9 */
+        float aw = s_set.aspect == ASPECT_16_9 ? 16.0f : 4.0f, ah = s_set.aspect == ASPECT_16_9 ? 9.0f : 3.0f;
+        if (w * ah > h * aw) { float nw = h * aw / ah; x = (w - nw) * 0.5f; w = nw; }
+        else { float nh = w * ah / aw; y = (h - nh) * 0.5f; h = nh; }
     }
     ID3D11DeviceContext_ClearRenderTargetView(s_ctx, s_bb_rtv, black);
     t = front_target();
@@ -2019,6 +2067,7 @@ void vexx_gpu_backend_install(void)
     settings_load();
     if (GetFileAttributesA(s_ini) == INVALID_FILE_ATTRIBUTES)
         settings_save();                 /* first run: write the defaults where people can find them */
+    settings_apply_env();
     e = getenv("VEXX_WINDOW");
     s_port_window = !(e && !strcmp(e, "toolkit"));
     nv2a_backend_register(&k_backend);
