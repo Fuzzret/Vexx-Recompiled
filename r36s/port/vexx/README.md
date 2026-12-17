@@ -8,3 +8,6 @@
 Settings live in `ports/vexx/conf/vexx_settings.ini` (written on first run):
 resolution scale, texture filtering, vsync, frame cap and aspect.
 The log of the last run is `ports/vexx/log.txt`.
+
+If something goes wrong, `docs/first-runs.md` in the repository says what
+the log lines mean.

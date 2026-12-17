@@ -18,4 +18,8 @@ RUN dpkg --add-architecture arm64 \
 # Bullseye's CMake is 3.18; the project needs 3.20+.
 RUN pip3 install --no-cache-dir "cmake>=3.20,<4"
 
+# pkg-config looks only at the arm64 .pc files, so libepoxy and friends
+# resolve to the target's copies.
+ENV PKG_CONFIG_LIBDIR=/usr/lib/aarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig
+
 WORKDIR /src

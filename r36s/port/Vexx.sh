@@ -37,6 +37,9 @@ export SDL_GAMECONTROLLERCONFIG="$sdl_controllerconfig"
 export VEXX_GAME_DIR="$GAMEDIR/Vexx"
 export VEXX_CONFIG_DIR="$CONFDIR"
 export VEXX_LOG_STDERR=1
+# gptokeyb turns pad presses into key presses for its hotkeys; keep the
+# keyboard from also driving the game, or every press would arrive twice.
+export RECOMP_KEYBOARD=0
 
 # Hotkey exit (Select+Start) through gptokeyb; the pad itself goes to SDL.
 $GPTOKEYB "vexx" &

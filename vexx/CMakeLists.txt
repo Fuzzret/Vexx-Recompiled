@@ -71,13 +71,24 @@ endif()
 #   src/recomp/recomp_dispatch.h     - binary search dispatch table
 #   src/recomp/recomp_types.h        - register model, ICALL macros, MEM helpers
 
+# The hand-written sources are an object library of their own, so CI (and
+# anyone without the game) can compile them and the toolkit without the
+# generated code: cmake --build <dir> --target vexx_glue
+add_library(vexx_glue OBJECT ${GAME_SOURCES})
+target_link_libraries(vexx_glue PRIVATE xboxrecomp)
+target_include_directories(vexx_glue PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/recomp
+    ${XBOXRECOMP_DIR}/include
+)
+
 if(WIN32)
     set(VEXX_EXE_KIND WIN32)
 else()
     set(VEXX_EXE_KIND "")
 endif()
 add_executable(${PROJECT_NAME} ${VEXX_EXE_KIND}
-    ${GAME_SOURCES}
+    $<TARGET_OBJECTS:vexx_glue>
     ${RECOMP_GEN_SOURCES}
 )
 
@@ -112,9 +123,11 @@ else()
     find_library(VEXX_GLES_LIB NAMES GLESv2 REQUIRED)
     target_link_libraries(${PROJECT_NAME} PRIVATE
         SDL2::SDL2 ${VEXX_GLES_LIB} Threads::Threads m)
+    target_link_libraries(vexx_glue PRIVATE SDL2::SDL2)
     # Keep symbol names in the binary so a crash address can be turned back
     # into the generated function (sub_XXXXXXXX) with addr2line.
     target_compile_options(${PROJECT_NAME} PRIVATE -g1)
+    target_compile_options(vexx_glue PRIVATE -g1)
     # The generated code is huge; -O2 builds of it take a very long time and
     # a lot of memory on small machines. VEXX_GEN_OPT lets a cross build pick.
     set(VEXX_GEN_OPT "-O2" CACHE STRING "Optimisation flags for the generated code")
@@ -133,6 +146,7 @@ if(MSVC)
     )
     # The generated code files can be very large. Increase object file section limit.
     target_compile_options(${PROJECT_NAME} PRIVATE /bigobj)
+    target_compile_options(vexx_glue PRIVATE /bigobj)
 endif()
 
 # ── Game-specific additions ─────────────────────────────────────

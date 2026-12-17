@@ -188,6 +188,17 @@ static struct {
 
 static uint64_t s_frame = 1;
 
+/* Resident memory in MB, for the 1 GB handheld. */
+static long rss_mb(void)
+{
+    long pages = 0, rss = 0;
+    FILE *f = fopen("/proc/self/statm", "r");
+    if (!f) return -1;
+    if (fscanf(f, "%ld %ld", &pages, &rss) != 2) rss = -1;
+    fclose(f);
+    return rss < 0 ? -1 : rss * (sysconf(_SC_PAGESIZE) / 1024) / 1024;
+}
+
 /* ---- window and context ------------------------------------------------ */
 
 static SDL_Window   *s_win;
@@ -354,6 +365,27 @@ static int device_setup(void)
     SDL_ShowCursor(s_is_fullscreen ? SDL_DISABLE : SDL_ENABLE);
     fprintf(stderr, "[GLES] %s | %s | %s\n", (const char *)glGetString(GL_VENDOR),
             (const char *)glGetString(GL_RENDERER), (const char *)glGetString(GL_VERSION));
+
+    {
+        SDL_DisplayMode dm;
+        int dw = 0, dh = 0, i, n;
+        if (SDL_GetCurrentDisplayMode(0, &dm) == 0)
+            fprintf(stderr, "[GLES] display %dx%d @ %d Hz, video driver %s\n",
+                    dm.w, dm.h, dm.refresh_rate, SDL_GetCurrentVideoDriver());
+        SDL_GL_GetDrawableSize(s_win, &dw, &dh);
+        fprintf(stderr, "[GLES] drawable %dx%d\n", dw, dh);
+        /* The pad has to be an SDL game controller to reach the game. */
+        if (SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER) == 0) {
+            n = SDL_NumJoysticks();
+            fprintf(stderr, "[INPUT] %d joystick(s)\n", n);
+            for (i = 0; i < n; i++)
+                fprintf(stderr, "[INPUT]   %d: \"%s\" %s\n", i,
+                        SDL_JoystickNameForIndex(i) ? SDL_JoystickNameForIndex(i) : "?",
+                        SDL_IsGameController(i) ? "(game controller: used)"
+                                                : "(no controller mapping: ignored)");
+            SDL_QuitSubSystem(SDL_INIT_GAMECONTROLLER);
+        }
+    }
 
     s_prog = link_program(k_vs, k_fs);
     s_blit_prog = link_program(k_blit_vs, k_blit_fs);
@@ -1336,13 +1368,14 @@ static void be_flip(void)
     if (now - s_st.last_report >= 10000.0) {
         double secs = (now - s_st.last_report) / 1000.0;
         fprintf(stderr, "[GLES] %.1f flips/s | draws %llu tris %llu clears %llu | "
-                        "tex decodes %llu (%.1f ms) uploads %llu | readbacks %llu (%.1f ms) | rt-direct %llu\n",
+                        "tex decodes %llu (%.1f ms) uploads %llu | readbacks %llu (%.1f ms) | rt-direct %llu | "
+                        "rss %ld MB\n",
                 s_st.flips / secs, (unsigned long long)s_st.draws,
                 (unsigned long long)s_st.tris, (unsigned long long)s_st.clears,
                 (unsigned long long)s_st.decodes, s_st.decode_ms,
                 (unsigned long long)s_st.uploads,
                 (unsigned long long)s_st.readbacks, s_st.readback_ms,
-                (unsigned long long)s_st.rt_direct);
+                (unsigned long long)s_st.rt_direct, rss_mb());
         memset(&s_st, 0, sizeof s_st);
         s_st.last_report = now;
     }

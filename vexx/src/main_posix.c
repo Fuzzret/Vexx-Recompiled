@@ -34,6 +34,8 @@
 #include <sys/stat.h>
 #include <sys/resource.h>
 #include <time.h>
+#include <sys/utsname.h>
+#include <SDL.h>
 
 #include <xbox/xboxrecomp.h>
 
@@ -140,6 +142,46 @@ static void *log_flush_thread(void *unused)
         fflush(stderr);
     }
     return NULL;
+}
+
+/* What the first run on a new device needs to tell us: the system, how much
+ * memory is free, the CPU count, the SDL in use and the settings in effect. */
+static void log_system(void)
+{
+    static const char *const k_vars[] = {
+        "RECOMP_PB_EXEC", "RECOMP_VBLANK", "RECOMP_AC97_READY", "RECOMP_USB",
+        "RECOMP_KEYBOARD", "VEXX_GPU", "VEXX_GAME_DIR", "VEXX_CONFIG_DIR",
+        "SDL_VIDEODRIVER", "SDL_GAMECONTROLLERCONFIG",
+    };
+    struct utsname u;
+    SDL_version linked;
+    char line[256];
+    long mem_total = -1, mem_avail = -1;
+    FILE *f;
+    size_t i;
+
+    if (uname(&u) == 0)
+        printf("[SYS] %s %s %s\n", u.sysname, u.release, u.machine);
+    f = fopen("/proc/meminfo", "r");
+    if (f) {
+        while (fgets(line, sizeof line, f)) {
+            sscanf(line, "MemTotal: %ld kB", &mem_total);
+            sscanf(line, "MemAvailable: %ld kB", &mem_avail);
+        }
+        fclose(f);
+    }
+    printf("[SYS] memory %ld MB total, %ld MB available; %ld CPUs online\n",
+           mem_total / 1024, mem_avail / 1024, sysconf(_SC_NPROCESSORS_ONLN));
+    SDL_GetVersion(&linked);
+    printf("[SYS] SDL %d.%d.%d\n", linked.major, linked.minor, linked.patch);
+    for (i = 0; i < sizeof k_vars / sizeof k_vars[0]; i++) {
+        const char *v = getenv(k_vars[i]);
+        if (!v) continue;
+        if (!strcmp(k_vars[i], "SDL_GAMECONTROLLERCONFIG"))
+            printf("[SYS] %s is set (%zu characters)\n", k_vars[i], strlen(v));
+        else
+            printf("[SYS] %s=%s\n", k_vars[i], v);
+    }
 }
 
 /* ---- crash handler -------------------------------------------------------- */
@@ -288,6 +330,7 @@ int main(int argc, char **argv)
 
     printf("=== Vexx - Static Recompilation (Linux) ===\n");
     printf("Exe dir: %s\n", s_exe_dir);
+    log_system();
     if (chdir(s_exe_dir) != 0)
         fprintf(stderr, "[BOOT] could not change to %s\n", s_exe_dir);
     raise_file_limit();

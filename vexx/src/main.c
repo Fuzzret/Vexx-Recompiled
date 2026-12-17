@@ -663,6 +663,17 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
 
     printf("=== Vexx - Static Recompilation ===\n");
     printf("Exe dir: %s\n", s_exe_dir);
+    {   /* What a first run on a new machine needs to tell us. */
+        MEMORYSTATUSEX ms;
+        SYSTEM_INFO si;
+        ms.dwLength = sizeof(ms);
+        GetSystemInfo(&si);
+        if (GlobalMemoryStatusEx(&ms))
+            printf("[SYS] memory %llu MB total, %llu MB available; %lu CPUs\n",
+                   (unsigned long long)(ms.ullTotalPhys >> 20),
+                   (unsigned long long)(ms.ullAvailPhys >> 20),
+                   (unsigned long)si.dwNumberOfProcessors);
+    }
 
     /* Run with the exe's folder as the working directory so anything the
      * runtime resolves relative to the CWD lands in a predictable place. */

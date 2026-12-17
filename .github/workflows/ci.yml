@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, windows-perf-r36s]
   pull_request:
 
 permissions:
@@ -37,3 +37,73 @@ jobs:
           git -C xboxrecomp checkout "$pin"
       - name: Apply patch
         run: git -C xboxrecomp apply --check --ignore-whitespace ../patches/xboxrecomp-local-changes.patch
+
+  # Compile the toolkit and Vexx's own sources on every platform the port
+  # targets. The generated code needs the game, so it is not built here:
+  # these jobs catch breakage in main.c / main_posix.c / recomp_manual.c, the
+  # two renderers and the toolkit, not in the recompiled game itself.
+  build:
+    name: Build (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows MSVC
+            os: windows-latest
+          - name: Linux x86-64
+            os: ubuntu-24.04
+          - name: Linux arm64 (R36S CPU)
+            os: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Clone XboxRecomp at the pinned commit and apply the patch
+        shell: bash
+        run: |
+          pin=$(grep -oE 'f0f8a461496a4f23d9b0aeaa284b8d70ba7ab82b' README.md | head -1)
+          git clone https://github.com/sp00nznet/xboxrecomp.git xboxrecomp
+          git -C xboxrecomp checkout "$pin"
+          git -C xboxrecomp apply --ignore-whitespace ../patches/xboxrecomp-local-changes.patch
+      - name: Install Linux packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build libsdl2-dev libepoxy-dev libgles-dev libegl-dev libssl-dev
+      - name: Configure
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            cmake -S vexx -B vexx/build -A x64
+          else
+            cmake -S vexx -B vexx/build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          fi
+      - name: Build the toolkit and Vexx's sources
+        shell: bash
+        run: |
+          cmake --build vexx/build --config Release --target \
+            vexx_glue xbox_kernel xbox_d3d8 xbox_dsound xbox_input xbox_usb \
+            xbox_apu xbox_nv2a xbox_video
+
+  # The R36S build image: builds r36s/Dockerfile and cross-compiles the same
+  # targets in it, so the image and the cross toolchain file stay working.
+  r36s-image:
+    name: R36S cross-build image
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Clone XboxRecomp at the pinned commit and apply the patch
+        run: |
+          pin=$(grep -oE 'f0f8a461496a4f23d9b0aeaa284b8d70ba7ab82b' README.md | head -1)
+          git clone https://github.com/sp00nznet/xboxrecomp.git xboxrecomp
+          git -C xboxrecomp checkout "$pin"
+          git -C xboxrecomp apply --ignore-whitespace ../patches/xboxrecomp-local-changes.patch
+      - name: Build the image
+        run: docker build -t vexx-r36s-build r36s
+      - name: Cross-compile in the image
+        run: |
+          docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/src" vexx-r36s-build sh -c '
+            cmake -S vexx -B vexx/build-r36s -G Ninja -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_TOOLCHAIN_FILE=/src/vexx/cmake/aarch64-linux-gnu.cmake &&
+            cmake --build vexx/build-r36s --target vexx_glue xbox_kernel xbox_d3d8 \
+              xbox_dsound xbox_input xbox_usb xbox_apu xbox_nv2a xbox_video &&
+            file vexx/build-r36s/CMakeFiles/vexx_glue.dir/src/main_posix.c.o'
