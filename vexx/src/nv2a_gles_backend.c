@@ -181,7 +181,7 @@ static double now_ms(void)
 }
 
 static struct {
-    uint64_t draws, tris, clears, flips, uploads, decodes, readbacks, rt_direct;
+    uint64_t draws, tris, clears, flips, uploads, decodes, readbacks, rt_direct, evictions;
     double   decode_ms, readback_ms;
     double   last_report;
 } s_st;
@@ -702,6 +702,10 @@ typedef struct {
 
 #define MAX_TEXTURES 512
 static TexEntry  s_tx[MAX_TEXTURES];
+/* The R36S's GPU shares the 1 GB of system RAM, so cached textures are
+ * held to a byte budget as well as a count (VEXX_TEX_BUDGET_MB, default
+ * 96 MB); the least recently used go first. */
+static size_t    s_tex_bytes, s_tex_budget;
 static uint32_t *s_decode;
 static size_t    s_decode_cap;
 
@@ -874,15 +878,38 @@ static GLuint texture_for(const Nv2aTexture *t)
     s_st.decode_ms += now_ms() - t0;
 
     if (!e) {
+        size_t need = (size_t)t->width * t->height * 4;
+        if (!s_tex_budget) {
+            const char *b = getenv("VEXX_TEX_BUDGET_MB");
+            long mb = b ? atol(b) : 96;
+            s_tex_budget = (size_t)(mb < 16 ? 16 : mb) << 20;
+        }
+        /* Over budget: drop the least recently used, but never one used
+         * this frame (the draw that is about to happen may need it). */
+        while (s_tex_bytes + need > s_tex_budget) {
+            TexEntry *old = NULL;
+            for (i = 0; i < MAX_TEXTURES; i++) {
+                TexEntry *c = &s_tx[i];
+                if (c->tex && c->checked_frame != s_frame
+                    && (!old || c->last_used < old->last_used)) old = c;
+            }
+            if (!old) break;
+            s_tex_bytes -= (size_t)old->w * old->h * 4;
+            glDeleteTextures(1, &old->tex);
+            memset(old, 0, sizeof *old);
+            s_st.evictions++;
+        }
         for (i = 0; i < MAX_TEXTURES; i++) {
             TexEntry *c = &s_tx[i];
             if (!c->tex) { victim = c; break; }
             if (!victim || c->last_used < victim->last_used) victim = c;
         }
         if (victim->tex) {
+            s_tex_bytes -= (size_t)victim->w * victim->h * 4;
             glDeleteTextures(1, &victim->tex);
             memset(victim, 0, sizeof *victim);
         }
+        s_tex_bytes += need;
         glGenTextures(1, &victim->tex);
         glBindTexture(GL_TEXTURE_2D, victim->tex);
         glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, t->width, t->height);
@@ -907,6 +934,7 @@ static void textures_flush(void)
     int i;
     for (i = 0; i < MAX_TEXTURES; i++)
         if (s_tx[i].tex) { glDeleteTextures(1, &s_tx[i].tex); memset(&s_tx[i], 0, sizeof s_tx[i]); }
+    s_tex_bytes = 0;
 }
 
 /* ---- samplers ------------------------------------------------------------ */
@@ -1369,13 +1397,14 @@ static void be_flip(void)
         double secs = (now - s_st.last_report) / 1000.0;
         fprintf(stderr, "[GLES] %.1f flips/s | draws %llu tris %llu clears %llu | "
                         "tex decodes %llu (%.1f ms) uploads %llu | readbacks %llu (%.1f ms) | rt-direct %llu | "
-                        "rss %ld MB\n",
+                        "textures %zu MB (%llu evicted) | rss %ld MB\n",
                 s_st.flips / secs, (unsigned long long)s_st.draws,
                 (unsigned long long)s_st.tris, (unsigned long long)s_st.clears,
                 (unsigned long long)s_st.decodes, s_st.decode_ms,
                 (unsigned long long)s_st.uploads,
                 (unsigned long long)s_st.readbacks, s_st.readback_ms,
-                (unsigned long long)s_st.rt_direct, rss_mb());
+                (unsigned long long)s_st.rt_direct, s_tex_bytes >> 20,
+                (unsigned long long)s_st.evictions, rss_mb());
         memset(&s_st, 0, sizeof s_st);
         s_st.last_report = now;
     }
