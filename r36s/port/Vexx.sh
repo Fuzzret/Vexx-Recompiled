@@ -34,6 +34,8 @@ fi
 
 # The game reads the pad through SDL's game controller API.
 export SDL_GAMECONTROLLERCONFIG="$sdl_controllerconfig"
+# Libraries the firmware may lack ship next to the binary.
+export LD_LIBRARY_PATH="$GAMEDIR/libs.aarch64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export VEXX_GAME_DIR="$GAMEDIR/Vexx"
 export VEXX_CONFIG_DIR="$CONFDIR"
 export VEXX_LOG_STDERR=1

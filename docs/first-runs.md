@@ -43,6 +43,24 @@ If it stutters, try `fps_cap=0` and then `vsync=0` in
 If the face buttons feel swapped, say so: the mapping comes from
 PortMaster's controller database and can be overridden in `Vexx.sh`.
 
+### Which firmware
+
+The build is a PortMaster port, so one package serves ArkOS, dArkOS and
+ROCKNIX. It is built on Debian 11 so its needs stay old:
+
+- **glibc:** 2.27 or newer for the toolkit and Vexx's own code (checked by
+  linking them for arm64). ArkOS (Ubuntu 19.10, glibc 2.30) and dArkOS
+  (Debian 12) both have more than that. `r36s/build.sh` prints the newest
+  version the finished binary asks for.
+- **SDL2:** 2.0.9 or newer (game controller rumble). Every current R36S
+  firmware ships newer.
+- **GLES 3.0:** from the firmware's Mali driver (ArkOS) or Mesa (dArkOS).
+- **libepoxy:** used by the toolkit's GL code and not on every firmware, so
+  `build.sh` copies it into `vexx/libs.aarch64/` when the binary needs it.
+
+dArkOS is the better first test: it is still maintained and its Mesa driver
+gives clearer GLES errors than the Mali blob.
+
 ### Things that can stop it on the device
 
 - **"version `GLIBC_2.xx' not found"** in the log: the firmware is older

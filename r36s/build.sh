@@ -46,4 +46,30 @@ cp "$ROOT/r36s/port/vexx/README.md" "$OUT/vexx/"
 cp "$ROOT/r36s/port/vexx/Vexx/PUT_GAME_FILES_HERE.txt" "$OUT/vexx/Vexx/"
 cp "$BUILD/Vexx" "$OUT/vexx/vexx"
 chmod +x "$OUT/Vexx.sh" "$OUT/vexx/vexx"
+
+# Libraries that not every handheld firmware ships go in libs.aarch64/,
+# which Vexx.sh puts on LD_LIBRARY_PATH. Only the ones the binary asks for
+# are copied.
+if [ "${VEXX_IN_DOCKER:-}" = "1" ]; then
+    READELF=aarch64-linux-gnu-readelf
+    OBJDUMP=aarch64-linux-gnu-objdump
+    LIBDIR=/usr/lib/aarch64-linux-gnu
+else
+    READELF=readelf
+    OBJDUMP=objdump
+    LIBDIR=$(dirname "$(ldconfig -p | awk '/libc.so.6/ {print $NF; exit}')")
+fi
+NEEDED=$($READELF -d "$OUT/vexx/vexx" | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p')
+for lib in libepoxy.so.0 libcrypto.so.1.1; do
+    if echo "$NEEDED" | grep -qx "$lib" && [ -e "$LIBDIR/$lib" ]; then
+        mkdir -p "$OUT/vexx/libs.aarch64"
+        cp -L "$LIBDIR/$lib" "$OUT/vexx/libs.aarch64/"
+    fi
+done
+
+# What the firmware has to provide, so a "will it start" question can be
+# answered before copying anything to the device.
+echo "Shared libraries the binary needs:"
+echo "$NEEDED" | sed 's/^/  /'
+echo "Newest glibc version it needs: $($OBJDUMP -T "$OUT/vexx/vexx" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -n 1)"
 echo "PortMaster folder ready in $OUT (copy Vexx.sh and vexx/ into ports/)."

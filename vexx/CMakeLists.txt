@@ -124,6 +124,10 @@ else()
     target_link_libraries(${PROJECT_NAME} PRIVATE
         SDL2::SDL2 ${VEXX_GLES_LIB} Threads::Threads m)
     target_link_libraries(vexx_glue PRIVATE SDL2::SDL2)
+    # Record only the shared libraries the binary really calls. The toolkit's
+    # kernel links libcrypto without using it; without this, a Debian 11
+    # build would ask for libcrypto.so.1.1, which newer firmware lacks.
+    target_link_options(${PROJECT_NAME} PRIVATE "LINKER:--as-needed")
     # Keep symbol names in the binary so a crash address can be turned back
     # into the generated function (sub_XXXXXXXX) with addr2line.
     target_compile_options(${PROJECT_NAME} PRIVATE -g1)
