@@ -1,0 +1,26 @@
+# Normalize line endings: LF in the repo, native in the working tree
+* text=auto
+
+# Sources and docs
+*.c      text diff=cpp
+*.h      text diff=cpp
+*.py     text diff=python
+*.md     text diff=markdown
+*.yml    text
+*.json   text
+*.cmake  text
+CMakeLists.txt text
+
+# Scripts
+*.ps1    text eol=crlf
+*.sh     text eol=lf
+
+# Patches must stay LF so they keep applying to upstream
+*.patch  text eol=lf
+
+# Binaries / game data (should never be committed, see CONTRIBUTING.md)
+*.xbe    binary
+*.tre    binary
+*.xmv    binary
+*.png    binary
+*.jpg    binary
