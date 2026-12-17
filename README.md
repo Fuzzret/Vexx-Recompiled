@@ -29,6 +29,15 @@ A static recompilation port of the original Xbox game **Vexx** (Acclaim, 2003), 
 
 Requirements: Python 3, CMake, Visual Studio (MSVC) on Windows.
 
+## Screenshots
+
+_Screenshots coming soon._
+
+<!-- Add images to docs/screenshots/ and reference them like this:
+![Title screen](docs/screenshots/title.png)
+![Gameplay](docs/screenshots/gameplay.png)
+-->
+
 ## Status
 
 Work in progress.
