@@ -56,6 +56,10 @@ and a `[controls]` section for remapping buttons. Saves go to
 `ports/vexx/saves/` on the card. Hold Select+Start for a second to quit; the
 game writes its saves to the card before it exits.
 
+Ideas for making it faster on the device are in
+[docs/r36s-optimization.md](docs/r36s-optimization.md). Open problems and where to
+resume are in [docs/status.md](docs/status.md).
+
 ### Releases
 
 Tagging a version (`v0.1.0`) builds a draft release with the R36S
