@@ -5,37 +5,52 @@ Notes from the graphics and performance work on the Windows build
 
 ## Next step
 
-Find out why some draws are missing from most frames in Timberdale's starting
-room: the fire, the skylight, parts of the UI and the water blink on and off.
+Find out why, in Timberdale's starting room, the fire, skylight, parts of the
+UI and the water blink on and off. **The original game does not flicker**, so
+this is an emulation fault, not the game's own behaviour.
 
-What a frame trace (`RECOMP_FRAME_TRACE`, see below) showed:
+What traces of consecutive frames showed (`RECOMP_FRAME_TRACE_RUN=60`, with
+`RECOMP_FRAME_TRACE` and optionally `RECOMP_FRAME_TRACE_METHODS`):
 
-- A group of draws is missing from most frames: the 1024x512 render-to-texture
-  pass and what samples it, quads on 128x128 textures, and the additive
-  particle quads. Draw counts per frame run from about 60 to 90.
-- The commands are **not in the method stream** of the bad frames
-  (`RECOMP_FRAME_TRACE_METHODS`). Every `BEGIN`/`END` pair that is issued is
-  executed. Comparing a bad and a good frame, the commands are identical up to
-  a point, then the good frame sets up state and draws more. So the game does
-  not issue those draws; the reader and back end are not dropping them.
-- The vertex buffer address differs between the two frames at that point
-  (`024E4000` against `024E0000`), a place to start reading the game's code.
+- It is a **strict alternation, every other frame**. Odd frames are full
+  (79-86 draws: the 1024x512 render-to-texture pass and what samples it, quads
+  on 128x128 textures, the additive particle quads, the UI). Even frames are
+  reduced (64-76 draws) without those. Each frame has one `FLIP_STALL` and one
+  kick. A bare frame now and then shifts the phase.
+- The missing draws are **not in the method stream** of the reduced frames:
+  every `BEGIN`/`END` pair issued is executed. The game does not issue them,
+  so the reader and back end are not dropping them.
+- The two frame kinds use alternate dynamic vertex buffer slots
+  (`024E0000` and `024E4000`).
+- No fence or semaphore methods (`0x01A4`, `0x1D6C`, `0x1D70`) appear in any
+  traced frame, and no occlusion-query methods (`0x17C8`, `0x17CC`, `0x17D0`).
 
 Ruled out (each tried, the flicker stayed):
 
 - Reader errors: no `[PBDIAG]`, no desync, no mid-range JUMP (a change to
   follow forward jumps never fired), stored-buffer CALLs are rare and valid.
 - Depth precision: scaling the depth offset 8x changed nothing.
-- Frame time: `fps_cap=30` gives a steady 30 flips/s and the flicker is the same.
+- Frame time: `fps_cap=30` (steady 30 flips/s), `resolution_scale=1` (about
+  57 flips/s, still short of 60, so CPU-bound) and a 40 Hz guest vblank
+  (`RECOMP_VBLANK_HZ=40`) all left the flicker the same.
 - Core count: restricting the game to 2 cores changed nothing. 1 core froze the
   game on the title screen.
 - Clock resolution: guest time is the host performance counter scaled to
   733 MHz, not a coarse tick.
+- Flip pacing: `RECOMP_FLIP_PACING` is off by default.
 
-Not yet tried: read what the game tests before the divergent draws (its
-visibility or update code), or whether game threads race: a guest crash in
-`sub_001B1A20` (a list walk through a garbage pointer, `0xFE000198`) hit 2 of 5
-runs and may share a cause.
+Not yet tried:
+
+- The display field state. D3D's vblank ISR stores a field value that the game
+  reads (`GetDisplayFieldStatus`); the emulated field pin follows the parity of
+  the vblank count (see `xbox_PortIn` in `kernel_hal.c`). An odd/even
+  alternation could come from there. Find where the game reads it and whether
+  it ties to the alternation.
+- What else the game reads before choosing what to draw: input, memory the
+  runtime fills in, other kernel calls.
+- Game threads racing. A guest crash in `sub_001B1A20` (a list walk through the
+  garbage pointer `0xFE000198`, reached from `0x001B572F`) hit 2 of 5 runs and
+  may share a cause.
 
 ## Other open items
 
@@ -93,6 +108,9 @@ git diff > ../patches/xboxrecomp-local-changes.patch
 | `RECOMP_VSH_THREADS=1` | Transform vertices on one thread |
 | `RECOMP_PB_REPORT_MS=10000` | Toolkit status report every 10 s |
 | `RECOMP_FRAME_TRACE=<file>` | Log one frame's batches once that file exists |
+| `RECOMP_FRAME_TRACE_RUN=N` | Trace N frames in a row each time the file appears |
+| `RECOMP_FRAME_TRACE_METHODS=1` | Also log every method of a traced frame |
+| `RECOMP_VBLANK_HZ=N` | Guest vblank rate, default 60 (experiment only) |
 
 Log lines worth looking for: `[PBDIAG]` and `segment walk left guest RAM`
 mean the command reader lost its place. `[PB] ring wrap` is normal.

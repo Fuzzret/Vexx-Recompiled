@@ -126,6 +126,30 @@ index 4a6389d..7499d12 100644
  
  /* Unknown ordinals - stub */
  VOID    __stdcall xbox_Unknown_8(void);
+diff --git a/src/kernel/kernel_bridge.c b/src/kernel/kernel_bridge.c
+index 10d00f4..5ea769d 100644
+--- a/src/kernel/kernel_bridge.c
++++ b/src/kernel/kernel_bridge.c
+@@ -3226,7 +3226,18 @@ static void kernel_vblank_raise(void)
+ 
+ static uint64_t vblank_due(uint64_t t0_ns, uint64_t n)
+ {
+-    return t0_ns + n * 1000000000ull / 60u;
++    /* RECOMP_VBLANK_HZ: an experiment, not a setting. A slower guest vblank
++     * gives a game that sheds work when a frame runs past one vblank more
++     * time per frame. */
++    static unsigned hz;
++    if (!hz) {
++        const char *e = getenv("RECOMP_VBLANK_HZ");
++        int v = e ? atoi(e) : 60;
++        hz = (v >= 10 && v <= 240) ? (unsigned)v : 60u;
++        if (hz != 60u)
++            fprintf(stderr, "  [VBLANK] guest vblank at %u Hz (RECOMP_VBLANK_HZ)\n", hz);
++    }
++    return t0_ns + n * 1000000000ull / hz;
+ }
+ 
+ static int kernel_vblank_tick_ns(uint64_t now_ns, uint64_t *next_due_ns)
 diff --git a/src/kernel/kernel_xbox.c b/src/kernel/kernel_xbox.c
 index c23a3fe..af230ea 100644
 --- a/src/kernel/kernel_xbox.c
@@ -255,7 +279,7 @@ index 327f01d..ec93a16 100644
  
  typedef struct {
 diff --git a/src/kernel/nv2a_pb_exec.c b/src/kernel/nv2a_pb_exec.c
-index a513bc7..634c4da 100644
+index a513bc7..debebdb 100644
 --- a/src/kernel/nv2a_pb_exec.c
 +++ b/src/kernel/nv2a_pb_exec.c
 @@ -827,6 +827,17 @@ static void current_render_state(Nv2aRenderState *r)
@@ -383,7 +407,15 @@ index a513bc7..634c4da 100644
          }
          s_bcount += 3;
          return;
-@@ -2927,15 +2975,157 @@ static void xf_set_viewport(void)
+@@ -2125,6 +2173,7 @@ static void raster_indexed(uint32_t i0, uint32_t i1, uint32_t i2, uint32_t argb)
+ #define NV_ZBUF_W 1280   /* 640x480 at 2x2 anti-aliasing */
+ #define NV_ZBUF_H 1024
+ static struct { uint32_t offset; float *z; } s_zbufs[4];
++static int s_ftrace_run;       /* frames left in this arming */
+ static int s_ftrace;            /* frame trace: 0 idle, 2 tracing, 3 done */
+ static int s_zbuf_next;
+ 
+@@ -2927,15 +2976,157 @@ static void xf_set_viewport(void)
      s_xf_o[2] = of[2];
  }
  
@@ -544,7 +576,7 @@ index a513bc7..634c4da 100644
      xf_set_viewport();
      {
          const VertexAttr *tc = texcoord_attr();
-@@ -3065,8 +3255,12 @@ static void raster_batch_program(void)
+@@ -3065,8 +3256,12 @@ static void raster_batch_program(void)
      }
      /* The batch's triangles, all at once (see xf_queue_push). */
      xf_queue_flush();
@@ -559,7 +591,7 @@ index a513bc7..634c4da 100644
  }
  
  static void raster_batch(void)
-@@ -3144,7 +3338,7 @@ static void raster_batch(void)
+@@ -3144,7 +3339,7 @@ static void raster_batch(void)
          break;                             /* points and lines: not yet */
      }
      if (backend_draws())
@@ -568,7 +600,32 @@ index a513bc7..634c4da 100644
  
      if (s_gpu.tris_drawn && (s_gpu.tris_drawn % 500) == 0)
          fprintf(stderr, "  [GPU] %u triangles rasterised\n", s_gpu.tris_drawn);
-@@ -3284,7 +3478,10 @@ static void draw_primitive(void)
+@@ -3190,15 +3385,23 @@ static void frame_trace_flip(void)
+         return;
+     }
+     if (s_ftrace == 2) {
+-        s_ftrace = 3;
++        /* RECOMP_FRAME_TRACE_RUN=N: trace N frames in a row per arming. */
+         fprintf(stderr, "[FTRACE] end of frame\n");
++        if (--s_ftrace_run > 0) {
++            fprintf(stderr, "[FTRACE] frame begins (flip %u)\n", s_gpu.flips);
++            return;
++        }
++        s_ftrace = 3;
+         return;
+     }
+     if (s_ftrace == 0) {
+         FILE *f = fopen(flag, "rb");
++        const char *run = getenv("RECOMP_FRAME_TRACE_RUN");
+         if (!f)
+             return;
+         fclose(f);
++        s_ftrace_run = run ? atoi(run) : 1;
++        if (s_ftrace_run < 1) s_ftrace_run = 1;
+         s_ftrace = 2;
+         fprintf(stderr, "[FTRACE] frame begins (flip %u)\n", s_gpu.flips);
+     }
+@@ -3284,7 +3487,10 @@ static void draw_primitive(void)
          }
      }
  
