@@ -5,58 +5,27 @@ Notes from the graphics and performance work on the Windows build
 
 ## Next step
 
-Find out why, in Timberdale's starting room, the fire, skylight, parts of the
-UI and the water blink on and off. **The original game does not flicker**, so
-this is an emulation fault, not the game's own behaviour.
+Take the next open item below.
 
-What traces of consecutive frames showed (`RECOMP_FRAME_TRACE_RUN=60`, with
-`RECOMP_FRAME_TRACE` and optionally `RECOMP_FRAME_TRACE_METHODS`):
+The flicker in Timberdale's starting room (fire, skylight, water, parts of the
+UI) is fixed, confirmed by play on 2026-12-19. The cause was in our push buffer reader, not the game. Recording every guest
+call for 24 frames (the `RECOMP_CALL_PROFILE` hook) showed the game issuing the
+same draws each frame while the executor ran 60 to 89 of them. The earlier
+conclusion here, that the game skipped the draws, was wrong: the method trace
+only shows what the reader reads.
 
-- It is a **strict alternation, every other frame**. Odd frames are full
-  (79-86 draws: the 1024x512 render-to-texture pass and what samples it, quads
-  on 128x128 textures, the additive particle quads, the UI). Even frames are
-  reduced (64-76 draws) without those. Each frame has one `FLIP_STALL` and one
-  kick. A bare frame now and then shifts the phase.
-- The missing draws are **not in the method stream** of the reduced frames:
-  every `BEGIN`/`END` pair issued is executed. The game does not issue them,
-  so the reader and back end are not dropping them.
-- The two frame kinds use alternate dynamic vertex buffer slots
-  (`024E0000` and `024E4000`).
-- No fence or semaphore methods (`0x01A4`, `0x1D6C`, `0x1D70`) appear in any
-  traced frame, and no occlusion-query methods (`0x17C8`, `0x17CC`, `0x17D0`).
-
-Ruled out (each tried, the flicker stayed):
-
-- Reader errors: no `[PBDIAG]`, no desync, no mid-range JUMP (a change to
-  follow forward jumps never fired), stored-buffer CALLs are rare and valid.
-- Depth precision: scaling the depth offset 8x changed nothing.
-- Frame time: `fps_cap=30` (steady 30 flips/s), `resolution_scale=1` (about
-  57 flips/s, still short of 60, so CPU-bound) and a 40 Hz guest vblank
-  (`RECOMP_VBLANK_HZ=40`) all left the flicker the same.
-- Core count: restricting the game to 2 cores changed nothing. 1 core froze the
-  game on the title screen.
-- Clock resolution: guest time is the host performance counter scaled to
-  733 MHz, not a coarse tick.
-- Flip pacing: `RECOMP_FLIP_PACING` is off by default.
-
-Not yet tried:
-
-- The display field state. D3D's vblank ISR stores a field value that the game
-  reads (`GetDisplayFieldStatus`); the emulated field pin follows the parity of
-  the vblank count (see `xbox_PortIn` in `kernel_hal.c`). An odd/even
-  alternation could come from there. Find where the game reads it and whether
-  it ties to the alternation.
-- What else the game reads before choosing what to draw: input, memory the
-  runtime fills in, other kernel calls.
-- Game threads racing. A guest crash in `sub_001B1A20` (a list walk through the
-  garbage pointer `0xFE000198`, reached from `0x001B572F`) hit 2 of 5 runs and
-  may share a cause.
+D3D's `RunPushBuffer` (`sub_00191460`) starts a stored push buffer in two ways:
+a CALL with a record while the GPU may still be using it, and otherwise a plain
+JUMP to it, with the buffer's last word patched to JUMP back
+(`sub_00194EE0`). The reader took that JUMP for the end of the segment and
+dropped everything up to the next kick. `pb_jump_back` in `nv2a_pb_scan.c`
+follows it now; `tests/nv2a_pb_walk` covers both ways and the ring wrap.
 
 ## Other open items
 
-- **Paintings and fire flickering** (starting room of Timberdale). Depth
-  offset was added afterwards and the game does use it (factor -0.25, units
-  -1). Not yet confirmed by play.
+- **Painting depth fighting** (starting room of Timberdale). Depth offset was
+  added and the game does use it (factor -0.25, units -1). Not yet confirmed by
+  play.
 - **60 fps is not reached.** Heavy scenes near the start of the tutorial ran
   at about 37-40 flips/s (from about 10), lighter ones at 55-60. Likely next
   steps: run vertex programs on the graphics card, and let the game run ahead
@@ -82,6 +51,7 @@ Not yet tried:
 | Slow gameplay | Vertex programs interpreted on one core | Compiled to x86-64, each distinct vertex once, spread over threads |
 | Objects, textures or the screen blinking out | The push buffer ring wrap was guessed from past write positions | Follow the ring's own jump (`nv2a_pb_scan_wrap`) |
 | Same, mostly in Timberdale; a freeze | The record after a stored push buffer's CALL was read as commands | `pb_call_record` |
+| Fire, skylight, water and UI flickering | A stored push buffer entered by a JUMP was read as the end of the segment | `pb_jump_back` |
 | Possible lost parameters | A method split across two kicks | Carry it into the next segment |
 | Crash | Render surface at a garbage address | `guest_range_ok` |
 | Hitch every 10 s | Toolkit status report on the drawing thread | Hourly by default (`RECOMP_PB_REPORT_MS`) |
