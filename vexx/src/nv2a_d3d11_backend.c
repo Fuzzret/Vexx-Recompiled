@@ -26,8 +26,7 @@
  *   - Transformed batches run through their register combiners with all four
  *     texture stages (see "register combiners" below). Pre-transformed ones
  *     are stage 0 * diffuse. Not modelled: bump-env and dot-product texture
- *     modes, cube maps (sampled as 2D), depth textures (read as white) and,
- *     by default, stage 3 (see s_rc_stage3).
+ *     modes, cube maps (sampled as 2D) and depth textures (read as white).
  *
  * All callbacks arrive on the NV2A poll thread, one at a time, so nothing
  * here locks. Off with VEXX_GPU=cpu (the CPU rasteriser comes back).
@@ -83,7 +82,7 @@ static int                    s_ready;           /* device, shaders and states a
 static int                    s_cull;            /* VEXX_GPU_CULL */
 static int                    s_point;           /* VEXX_GPU_FILTER=point */
 static const char            *s_vs_target, *s_ps_target;   /* shader models */
-/* Stage 3 reads as white unless VEXX_GPU_RC_T3=1. Sampled, it turns the level
+/* Stage 3 is sampled unless VEXX_GPU_RC_T3=0 (F9 toggles). Formerly it read as white. Sampled, it turns the level
  * geometry black in the first level (the world programs scale their lighting
  * by it); why is not known yet -- it may be a light or shadow buffer whose
  * contents this back end gets wrong. White means unshadowed. */
@@ -1269,6 +1268,10 @@ static ID3D11SamplerState *sampler(uint32_t au, uint32_t av)
     sd.AddressV = addr_mode(av);
     sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
     sd.ComparisonFunc = D3D11_COMPARISON_NEVER;
+    /* The game's border colour is not tracked. Its stage 3 dummy is a 4x4 white
+     * texture addressed with BORDER at far-out coordinates; a black border
+     * zeroes the lighting term, so use white. */
+    sd.BorderColor[0] = sd.BorderColor[1] = sd.BorderColor[2] = sd.BorderColor[3] = 1.0f;
     sd.MaxLOD = D3D11_FLOAT32_MAX;
     ID3D11Device_CreateSamplerState(s_dev, &sd, &s_samp[au][av]);
     return s_samp[au][av];
@@ -2154,7 +2157,7 @@ static int rc_init(void)
 
     s_rc_state = -1;
     if (e && e[0] == '0') return 0;
-    s_rc_stage3 = (e = getenv("VEXX_GPU_RC_T3")) && e[0] == '1';
+    s_rc_stage3 = !((e = getenv("VEXX_GPU_RC_T3")) && e[0] == '0');
     vsb = compile_src(k_rc_prelude, sizeof(k_rc_prelude) - 1, "vs_rc", s_vs_target);
     if (!vsb) return 0;
     ID3D11Device_CreateVertexShader(s_dev, ID3D10Blob_GetBufferPointer(vsb),
