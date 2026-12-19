@@ -35,6 +35,53 @@ vblank, sound, USB pad, keyboard) even without script 04, so it can be
 launched by double-clicking. Anything set in the environment still wins, and
 `VEXX_NO_DEFAULTS=1` turns the defaults off.
 
+## PC controls
+
+The keyboard plays as an Xbox pad on port 1, and a real pad works at the same
+time. Defaults: Enter = Start, Backspace = Back, Z/X/C/V = A/B/X/Y, Q/E =
+White/Black, 1/3 = triggers, WASD = left stick, IJKL = right stick, arrows =
+D-pad, Shift/Ctrl = stick clicks. F10 opens the graphics menu, F11 or Alt+Enter
+toggles fullscreen.
+
+Everything is in `vexx_settings.ini` beside `Vexx.exe` (written with the
+defaults on first run, and added to an older file at the next start):
+
+```
+; Up to four keys or mouse buttons per control, comma separated; "none" unbinds.
+; A comment must be on its own line.
+[keys]
+a=Z, Space
+start=Enter
+left_stick_up=W, Up
+right_trigger=Mouse1
+left_thumb=none
+; round: two stick keys at once is no faster than one. full: the old behaviour.
+diagonal=round
+
+[mouse]
+; look=1 makes the mouse move the camera (right stick); toggle frees / grabs it.
+look=1
+sensitivity=100
+invert_y=0
+toggle=F7
+
+; For a real pad:
+[controls]
+remap=a=b,b=a
+invert=right_y
+```
+
+Controls: `dpad_up dpad_down dpad_left dpad_right start back left_thumb
+right_thumb a b x y black white left_trigger right_trigger left_stick_up/down/
+left/right right_stick_up/down/left/right`. Keys: `A`-`Z`, `0`-`9`, `F1`-`F12`,
+`Numpad0`-`9`, `Space`, `Enter`, `Backspace`, `Tab`, `Escape`, `Up`/`Down`/
+`Left`/`Right`, `Shift`/`LShift`/`RShift` (also Ctrl, Alt), punctuation names
+such as `Comma` or `Semicolon`, and `Mouse1`-`Mouse5`. A name the game does
+not understand is reported in `vexx_stderr.txt`. The window must have focus;
+the mouse is only captured while it does. The same bindings can be set with
+environment variables, e.g. `RECOMP_KEY_A="Space"`, which win over the ini.
+(Windows only for now: the Linux build still uses its fixed keys.)
+
 ## Linux and the R36S (work in progress)
 
 The same generated code builds for Linux, rendering through OpenGL ES 3.0 on

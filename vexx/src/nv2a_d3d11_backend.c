@@ -60,6 +60,7 @@
 #pragma comment(lib, "winmm.lib")
 
 #include "../../xboxrecomp/src/kernel/nv2a_backend.h"
+#include "../../xboxrecomp/src/input/input_map.h"       /* control names, binding text */
 #include "../../xboxrecomp/src/d3d/d3d8_swizzle.h"   /* xbox_swizzle_masks, swizzle_deposit, DXT sizes */
 
 extern ptrdiff_t xbox_GetMemoryOffset(void);
@@ -138,6 +139,16 @@ static char     s_ini[MAX_PATH];
 static char     s_pad_remap[256];   /* [controls] remap, handed to the input layer */
 static char     s_pad_invert[64];   /* [controls] invert */
 
+/* [keys]: the keyboard and mouse buttons for each Xbox control, as binding
+ * text ("Z", "Space, Mouse1", "none"); [mouse]: mouse camera. Both are handed
+ * to the input layer as RECOMP_KEY_* / RECOMP_MKB_* at start. */
+static char s_keys[INPUT_CONTROL_COUNT][64];
+static char s_key_diag[16] = "round";     /* [keys] diagonal: round | full */
+static int  s_mouse_look;                  /* [mouse] look */
+static int  s_mouse_sens = 100;            /* [mouse] sensitivity, percent */
+static int  s_mouse_invert_y;              /* [mouse] invert_y */
+static char s_mouse_toggle[16] = "F7";     /* [mouse] toggle: key that grabs / frees the mouse */
+
 static const char *aspect_name(int a)
 {
     return a == ASPECT_STRETCH ? "stretch" : a == ASPECT_16_9 ? "16:9" : "4:3";
@@ -166,6 +177,48 @@ static void settings_path(void)
     else strcpy(s_ini, "vexx_settings.ini");
 }
 
+/* The map the keyboard has when nothing is set: what the ini starts with. */
+static void keys_defaults(char out[INPUT_CONTROL_COUNT][64])
+{
+    InputBindings b;
+    int c;
+    xbox_InputKeyboardBindings(&b);
+    for (c = 0; c < INPUT_CONTROL_COUNT; c++) {
+        if (!xbox_InputMap_BindingsFormat(&b, c, out[c], 64)) out[c][0] = 0;
+        if (!out[c][0]) snprintf(out[c], 64, "none");
+    }
+}
+
+static void keys_load(void)
+{
+    char def[INPUT_CONTROL_COUNT][64], probe[8];
+    int c;
+    keys_defaults(def);
+    for (c = 0; c < INPUT_CONTROL_COUNT; c++) {
+        const char *name = xbox_InputMap_ControlName(c);
+        GetPrivateProfileStringA("keys", name, "", s_keys[c], sizeof s_keys[c], s_ini);
+        if (!s_keys[c][0]) {   /* missing (or blank): the default, written back so people can find it */
+            snprintf(s_keys[c], sizeof s_keys[c], "%s", def[c]);
+            WritePrivateProfileStringA("keys", name, s_keys[c], s_ini);
+        }
+    }
+    GetPrivateProfileStringA("keys", "diagonal", "round", s_key_diag, sizeof s_key_diag, s_ini);
+    if (GetPrivateProfileStringA("keys", "diagonal", "\x01", probe, sizeof probe, s_ini) == 1 && probe[0] == 1)
+        WritePrivateProfileStringA("keys", "diagonal", s_key_diag, s_ini);
+    s_mouse_look     = GetPrivateProfileIntA("mouse", "look", 0, s_ini) ? 1 : 0;
+    s_mouse_sens     = clampi(GetPrivateProfileIntA("mouse", "sensitivity", 100, s_ini), 5, 1000);
+    s_mouse_invert_y = GetPrivateProfileIntA("mouse", "invert_y", 0, s_ini) ? 1 : 0;
+    GetPrivateProfileStringA("mouse", "toggle", "F7", s_mouse_toggle, sizeof s_mouse_toggle, s_ini);
+    if ((int)GetPrivateProfileIntA("mouse", "sensitivity", -1, s_ini) < 0) {   /* older ini */
+        char v[16];
+        WritePrivateProfileStringA("mouse", "look", s_mouse_look ? "1" : "0", s_ini);
+        snprintf(v, sizeof v, "%d", s_mouse_sens);
+        WritePrivateProfileStringA("mouse", "sensitivity", v, s_ini);
+        WritePrivateProfileStringA("mouse", "invert_y", s_mouse_invert_y ? "1" : "0", s_ini);
+        WritePrivateProfileStringA("mouse", "toggle", s_mouse_toggle, s_ini);
+    }
+}
+
 static void settings_load(void)
 {
     char buf[32];
@@ -182,6 +235,7 @@ static void settings_load(void)
     s_set.aspect = aspect_from_name(buf);
     GetPrivateProfileStringA("controls", "remap", "", s_pad_remap, sizeof s_pad_remap, s_ini);
     GetPrivateProfileStringA("controls", "invert", "", s_pad_invert, sizeof s_pad_invert, s_ini);
+    keys_load();
     s_smoke_bright  = clampi(GetPrivateProfileIntA("effects", "smoke_brightness", s_smoke_bright, s_ini), 0, 100);
     s_smoke_opacity = clampi(GetPrivateProfileIntA("effects", "smoke_opacity", s_smoke_opacity, s_ini), 0, 100);
     /* GetPrivateProfileIntA returns UINT: a missing key comes back as
@@ -208,6 +262,27 @@ static void settings_apply_env(void)
 {
     if (s_pad_remap[0] && !getenv("RECOMP_PAD_REMAP"))   _putenv_s("RECOMP_PAD_REMAP", s_pad_remap);
     if (s_pad_invert[0] && !getenv("RECOMP_PAD_INVERT")) _putenv_s("RECOMP_PAD_INVERT", s_pad_invert);
+    {
+        int c;
+        char v[16];
+        for (c = 0; c < INPUT_CONTROL_COUNT; c++) {
+            char var[48] = "RECOMP_KEY_";
+            const char *name = xbox_InputMap_ControlName(c);
+            size_t n = strlen(var), i;
+            for (i = 0; name[i] && n + 1 < sizeof var; i++) var[n++] = (char)(name[i] >= 'a' && name[i] <= 'z' ? name[i] - 32 : name[i]);
+            var[n] = 0;
+            if (s_keys[c][0] && !getenv(var)) _putenv_s(var, s_keys[c]);
+        }
+        if (!getenv("RECOMP_KEY_DIAGONAL")) _putenv_s("RECOMP_KEY_DIAGONAL", s_key_diag);
+        if (s_mouse_look && !getenv("RECOMP_MKB")) {
+            _putenv_s("RECOMP_MKB", "1");
+            _putenv_s("RECOMP_MKB_KEYS", "0");     /* keys and buttons are the [keys] bindings */
+            snprintf(v, sizeof v, "%.2f", s_mouse_sens / 100.0);
+            if (!getenv("RECOMP_MKB_SENS")) _putenv_s("RECOMP_MKB_SENS", v);
+            if (s_mouse_invert_y && !getenv("RECOMP_MKB_INVERT_Y")) _putenv_s("RECOMP_MKB_INVERT_Y", "1");
+            if (!getenv("RECOMP_MKB_TOGGLE")) _putenv_s("RECOMP_MKB_TOGGLE", s_mouse_toggle);
+        }
+    }
     /* The game asks the kernel whether the TV is widescreen. Say yes only
      * when the picture is shown wider than 4:3, or a game that honours the
      * flag would draw 16:9 into a 4:3 box and look squeezed. */

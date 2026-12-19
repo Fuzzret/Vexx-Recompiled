@@ -1,3 +1,216 @@
+diff --git a/src/input/keyboard.c b/src/input/keyboard.c
+index 99ffa12..e2583cf 100644
+--- a/src/input/keyboard.c
++++ b/src/input/keyboard.c
+@@ -18,6 +18,8 @@
+  */
+ #include "keyboard.h"
+ #include "input_map.h"
++#include <ctype.h>
++#include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+ 
+@@ -161,22 +163,62 @@ void xbox_InputKeyboardBindings(InputBindings *b)
+     }
+ }
+ 
++/* A player's own keys. RECOMP_KEY_<CONTROL> replaces the map's keys for one
++ * control, as binding text (input_map.h): RECOMP_KEY_A="Space, Mouse1",
++ * RECOMP_KEY_LEFT_STICK_UP="W, Up", "none" to unbind. The control names are
++ * the ones xbox_InputMap_ControlName gives, upper-cased ("DPAD_UP",
++ * "LEFT_TRIGGER", "LEFT_STICK_LEFT" ...). RECOMP_KEY_DIAGONAL=round makes a
++ * stick built from two keys a unit circle, so a diagonal is no faster than a
++ * straight line. Read once, at the first poll; a control whose variable is
++ * not set keeps the map above. */
++static InputBindings s_bind;
++static volatile int  s_bind_ready;
++
++static void bindings_load(void)
++{
++    const char *e;
++    int c;
++
++    xbox_InputKeyboardBindings(&s_bind);
++    for (c = 0; c < INPUT_CONTROL_COUNT; c++) {
++        const char *name = xbox_InputMap_ControlName(c);
++        char var[48];
++        size_t i, n;
++        if (!name)
++            continue;
++        n = (size_t)snprintf(var, sizeof var, "RECOMP_KEY_");
++        for (i = 0; name[i] && n + 1 < sizeof var; i++)
++            var[n++] = (char)toupper((unsigned char)name[i]);
++        var[n] = 0;
++        e = getenv(var);
++        if (e && *e) {
++            int bad = xbox_InputMap_BindingsParse(&s_bind, c, e);
++            if (bad > 0)
++                fprintf(stderr, "[KEY] %s: %d name(s) not understood in \"%s\"\n", var, bad, e);
++        }
++    }
++    e = getenv("RECOMP_KEY_DIAGONAL");
++    if (e && (e[0] == 'r' || e[0] == 'R'))
++        s_bind.diagonal = INPUT_DIAGONAL_ROUND;
++    s_bind_ready = 1;
++}
++
+ void xbox_InputKeyboardState(XBOX_INPUT_STATE *out)
+ {
+     static DWORD packet;
+-    InputBindings b;
+     uint8_t down[INPUT_KEY_COUNT];
+ 
++    if (!s_bind_ready)
++        bindings_load();
+     /* One snapshot of the table, so a poll sees one set of keys. */
+     for (int vk = 0; vk < INPUT_KEY_COUNT; vk++)
+         down[vk] = s_key_down[vk];
+-    xbox_InputKeyboardBindings(&b);
+ 
+     memset(out, 0, sizeof *out);
+     /* Buttons set their bit, analog keys read 255 (a title that reads
+      * these as a pressure never sees a press if they are 1), stick keys
+      * are full deflection and opposite keys cancel. */
+-    xbox_InputMap_KeysResolve(&b, down, &out->Gamepad);
++    xbox_InputMap_KeysResolve(&s_bind, down, &out->Gamepad);
+ 
+     /* The title's input layer looks for button edges, so the packet number
+      * has to move whenever the state does or a press is never noticed. */
+diff --git a/src/input/mkb_input.c b/src/input/mkb_input.c
+index d6f0042..cd3567e 100644
+--- a/src/input/mkb_input.c
++++ b/src/input/mkb_input.c
+@@ -30,6 +30,7 @@
+ #define _CRT_SECURE_NO_WARNINGS
+ 
+ #include "mkb_input.h"
++#include "input_map.h"
+ 
+ #include <windows.h>
+ #include <stdio.h>
+@@ -46,9 +47,12 @@ typedef struct {
+     long   full;        /* mouse counts for full throw, per poll     */
+     int    invert_y;    /* invert the vertical aim axis              */
+     int    swap_sticks; /* mouse aims with the left stick instead    */
++    int    keys;        /* 0: mouse aim only; keys and buttons are the
++                           keyboard bindings' business (keyboard.c)   */
++    int    toggle_vk;   /* key that captures / releases the mouse     */
+ } MkbConfig;
+ 
+-static MkbConfig s_cfg = { 1.0, 0.18, 1.0, 8, 0, 0 };
++static MkbConfig s_cfg = { 1.0, 0.18, 1.0, 8, 0, 0, 1, VK_F9 };
+ 
+ /* One "key=value" line; returns 1 when the key was recognised. */
+ static int mkb_apply_kv(const char *key, const char *val)
+@@ -68,6 +72,11 @@ static int mkb_apply_kv(const char *key, const char *val)
+         s_cfg.invert_y = atoi(val) != 0;
+     } else if (!strcmp(key, "swap_sticks")) {
+         s_cfg.swap_sticks = atoi(val) != 0;
++    } else if (!strcmp(key, "keys")) {
++        s_cfg.keys = atoi(val) != 0;
++    } else if (!strcmp(key, "toggle")) {
++        int vk = xbox_InputMap_KeyFromName(val);
++        if (vk > 0 && vk < 256) s_cfg.toggle_vk = vk;
+     } else {
+         return 0;
+     }
+@@ -83,6 +92,8 @@ static void mkb_load_config(void)
+         "RECOMP_MKB_FULL", "full",
+         "RECOMP_MKB_INVERT_Y",  "invert_y",
+         "RECOMP_MKB_SWAP_STICKS", "swap_sticks",
++        "RECOMP_MKB_KEYS", "keys",
++        "RECOMP_MKB_TOGGLE", "toggle",
+         NULL
+     };
+     char path[MAX_PATH];
+@@ -141,9 +152,10 @@ static volatile unsigned char s_vk_down[256];
+ static volatile LONG s_active = 1;   /* F9 toggles this               */
+ static volatile LONG s_thread_up;
+ 
+-/* F9 is read on the input thread, so the toggle works even while the
+- * game is stalled on the poll side. */
+-#define MKB_TOGGLE_VK  VK_F9
++/* The toggle key (F9 unless RECOMP_MKB_TOGGLE says otherwise) is read on the
++ * input thread, so the toggle works even while the game is stalled on the
++ * poll side. */
++#define MKB_TOGGLE_VK  ((UINT)s_cfg.toggle_vk)
+ 
+ static void mkb_handle_raw(HRAWINPUT h)
+ {
+@@ -195,7 +207,7 @@ static void mkb_handle_raw(HRAWINPUT h)
+                 LONG now = !s_active;
+                 InterlockedExchange(&s_active, now);
+                 fprintf(stderr, "  [MKB] %s\n", now ? "captured"
+-                                                    : "released (F9)");
++                                                    : "released (toggle key)");
+                 fflush(stderr);
+             }
+         }
+@@ -256,9 +268,10 @@ static DWORD WINAPI mkb_thread(LPVOID unused)
+     }
+ 
+     InterlockedExchange(&s_thread_up, 1);
+-    fprintf(stderr, "  [MKB] mouse+keyboard captured (F9 releases; "
+-            "sens=%.2f dz=%.2f full=%ld)\n",
+-            s_cfg.sens, s_cfg.dz, s_cfg.full);
++    fprintf(stderr, "  [MKB] mouse captured (%s toggles; "
++            "sens=%.2f dz=%.2f full=%ld keys=%d)\n",
++            xbox_InputMap_KeyName(s_cfg.toggle_vk), s_cfg.sens, s_cfg.dz,
++            s_cfg.full, s_cfg.keys);
+     fflush(stderr);
+ 
+     while (GetMessageA(&msg, NULL, 0, 0) > 0) {
+@@ -393,12 +406,12 @@ int mkb_merge(DWORD dwPort, XBOX_INPUT_STATE *pState)
+     memset(analog, 0, sizeof analog);
+ 
+     /* ---- mouse buttons, as the Xbox pad sees them ---- */
+-    if (btn & 0x01) analog[XBOX_BUTTON_RTRIGGER] = 255;  /* fire      */
+-    if (btn & 0x02) analog[XBOX_BUTTON_LTRIGGER] = 255;  /* ADS/aim   */
++    if (s_cfg.keys && (btn & 0x01)) analog[XBOX_BUTTON_RTRIGGER] = 255;  /* fire      */
++    if (s_cfg.keys && (btn & 0x02)) analog[XBOX_BUTTON_LTRIGGER] = 255;  /* ADS/aim   */
+     if (btn & 0x04) b |= 0;                              /* M: below  */
+ 
+     /* ---- keyboard: WASD movement ---- */
+-    {
++    if (s_cfg.keys) {
+         int mx = 0, my = 0;
+         if (MK_VK('W')) my += 1;
+         if (MK_VK('S')) my -= 1;
+@@ -417,6 +430,7 @@ int mkb_merge(DWORD dwPort, XBOX_INPUT_STATE *pState)
+     }
+ 
+     /* ---- keyboard: buttons (Black's layout) ---- */
++    if (s_cfg.keys) {
+     if (MK_VK(VK_SPACE))  analog[XBOX_BUTTON_A]     = 255; /* use/jump */
+     if (MK_VK('R'))       analog[XBOX_BUTTON_X]     = 255; /* reload    */
+     if (MK_VK('E'))       analog[XBOX_BUTTON_B]     = 255; /* alt use   */
+@@ -436,6 +450,7 @@ int mkb_merge(DWORD dwPort, XBOX_INPUT_STATE *pState)
+     /* ---- wheel / middle button: cycle weapon ---- */
+     if (wheel || (btn & 0x04))
+         analog[XBOX_BUTTON_Y] = 255;
++    }
+ 
+     /* ---- merge on top of whatever the host pad produced ---- */
+     if (b)        { pState->Gamepad.wButtons |= b; any = 1; }
+diff --git a/src/input/mkb_input.h b/src/input/mkb_input.h
+index 664efad..6162ab6 100644
+--- a/src/input/mkb_input.h
++++ b/src/input/mkb_input.h
+@@ -18,9 +18,12 @@
+  *   RECOMP_MKB_DZ=f       assumed game deadzone    (default 0.18)
+  *   RECOMP_MKB_ACC=f      aim acceleration         (default 1.0 = off)
+  *   RECOMP_MKB_INVERT_Y=1 invert vertical aim      (default off)
++ *   RECOMP_MKB_KEYS=0|1   0: mouse aim only; keys and mouse buttons are
++ *                         left to the keyboard bindings (default 1)
++ *   RECOMP_MKB_TOGGLE=key capture/release key, a binding key name (default F9)
+  *   RECOMP_MKB_INI=path   config file (same keys, one per line)
+  *
+- * F9 toggles mouse/keyboard capture at runtime. Capture is only
++ * F9 (RECOMP_MKB_TOGGLE) toggles mouse/keyboard capture at runtime. Capture is only
+  * applied while the recompiled game's process has the foreground
+  * window, so the mouse keeps working normally in other apps.
+  */
 diff --git a/src/input/xinput_device.c b/src/input/xinput_device.c
 index 5975014..f5d12f6 100644
 --- a/src/input/xinput_device.c
