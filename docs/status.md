@@ -5,31 +5,52 @@ Notes from the graphics and performance work on the Windows build
 
 ## Next step
 
-Find out why some objects draw black when texture stage 3 is on.
+Find out why, in Timberdale's starting room, the fire, skylight, parts of the
+UI and the water blink on and off. **The original game does not flicker**, so
+this is an emulation fault, not the game's own behaviour.
 
-1. Build, run `04 run the game.ps1`, go to the bright spot near the start of
-   Timberdale.
-2. Press **F9** (stage 3 on). Wait a few seconds and look around so the
-   black objects are on screen.
-3. Close the game and read the `[S3]` lines in
-   `vexx\build\Release\vexx_stderr.txt`. Each launch overwrites that file.
+What traces of consecutive frames showed (`RECOMP_FRAME_TRACE_RUN=60`, with
+`RECOMP_FRAME_TRACE` and optionally `RECOMP_FRAME_TRACE_METHODS`):
 
-The `[S3]` log (`log_stage3` in `vexx/src/nv2a_d3d11_backend.c`) has been
-built but **not yet run**. It records, for each distinct texture and combiner
-program on stage 3: the texture, its wrap mode, whether it is a render
-target, the first vertex's stage 3 coordinates and colours.
+- It is a **strict alternation, every other frame**. Odd frames are full
+  (79-86 draws: the 1024x512 render-to-texture pass and what samples it, quads
+  on 128x128 textures, the additive particle quads, the UI). Even frames are
+  reduced (64-76 draws) without those. Each frame has one `FLIP_STALL` and one
+  kick. A bare frame now and then shifts the phase.
+- The missing draws are **not in the method stream** of the reduced frames:
+  every `BEGIN`/`END` pair issued is executed. The game does not issue them,
+  so the reader and back end are not dropping them.
+- The two frame kinds use alternate dynamic vertex buffer slots
+  (`024E0000` and `024E4000`).
+- No fence or semaphore methods (`0x01A4`, `0x1D6C`, `0x1D70`) appear in any
+  traced frame, and no occlusion-query methods (`0x17C8`, `0x17CC`, `0x17D0`).
 
-What is known:
+Ruled out (each tried, the flicker stayed):
 
-- With stage 3 on, the level looks right: proper shading, orange sky, natural
-  rock. Vexx, the bridge, trees, near floating rocks and lamp posts turn
-  solid black.
-- With stage 3 off (the default, reads as white), everything draws but the
-  level is far too bright.
-- The world programs compute `2 * (t0 * v0 * lerp(1, t3, v1.a) + t1 * t0.a * c0)`,
-  so a black `t3` zeroes the lighting.
-- One `t3` seen in the first level was a 4x4 white texture, so check the wrap
-  mode and coordinates as well as the texture contents.
+- Reader errors: no `[PBDIAG]`, no desync, no mid-range JUMP (a change to
+  follow forward jumps never fired), stored-buffer CALLs are rare and valid.
+- Depth precision: scaling the depth offset 8x changed nothing.
+- Frame time: `fps_cap=30` (steady 30 flips/s), `resolution_scale=1` (about
+  57 flips/s, still short of 60, so CPU-bound) and a 40 Hz guest vblank
+  (`RECOMP_VBLANK_HZ=40`) all left the flicker the same.
+- Core count: restricting the game to 2 cores changed nothing. 1 core froze the
+  game on the title screen.
+- Clock resolution: guest time is the host performance counter scaled to
+  733 MHz, not a coarse tick.
+- Flip pacing: `RECOMP_FLIP_PACING` is off by default.
+
+Not yet tried:
+
+- The display field state. D3D's vblank ISR stores a field value that the game
+  reads (`GetDisplayFieldStatus`); the emulated field pin follows the parity of
+  the vblank count (see `xbox_PortIn` in `kernel_hal.c`). An odd/even
+  alternation could come from there. Find where the game reads it and whether
+  it ties to the alternation.
+- What else the game reads before choosing what to draw: input, memory the
+  runtime fills in, other kernel calls.
+- Game threads racing. A guest crash in `sub_001B1A20` (a list walk through the
+  garbage pointer `0xFE000198`, reached from `0x001B572F`) hit 2 of 5 runs and
+  may share a cause.
 
 ## Other open items
 
@@ -40,6 +61,9 @@ What is known:
   at about 37-40 flips/s (from about 10), lighter ones at 55-60. Likely next
   steps: run vertex programs on the graphics card, and let the game run ahead
   of the renderer.
+- **Intermittent crash** in `sub_001B1A20+0x9B` (guest, reached from a list walk at
+  `0x001B572F`): an AddRef-style call gets `0xFE000198`. About 2 in 5 runs, during
+  loading or the menus.
 - **A freeze with VSync off**, cause unknown, and one crash in the game's
   sound code in the same mode. Keep `vsync=1`.
 - **Not modelled:** bump-env and dot-product texture modes, cube maps
@@ -62,6 +86,7 @@ What is known:
 | Crash | Render surface at a garbage address | `guest_range_ok` |
 | Hitch every 10 s | Toolkit status report on the drawing thread | Hourly by default (`RECOMP_PB_REPORT_MS`) |
 | Flickering decals | Depth offset ignored | `depth_offset` |
+| Level too bright, then objects black | Stage 3 read as white; sampled, its 4x4 white texture used border addressing with a black border | Stage 3 sampled by default; white sampler border |
 
 Toolkit changes live in `patches/xboxrecomp-local-changes.patch`. After
 editing `xboxrecomp/`, regenerate it:
@@ -76,13 +101,16 @@ git diff > ../patches/xboxrecomp-local-changes.patch
 | Switch | Effect |
 |---|---|
 | F8 in game | Combiners off or on (old renderer) |
-| F9 in game | Texture stage 3 on or off |
+| F9 in game | Texture stage 3 on or off (on by default) |
 | `VEXX_GPU_RC=0` | Start with the combiners off |
-| `VEXX_GPU_RC_T3=1` | Start with stage 3 on |
+| `VEXX_GPU_RC_T3=0` | Start with stage 3 off |
 | `RECOMP_VSH_JIT=0` | Interpret vertex programs |
 | `RECOMP_VSH_THREADS=1` | Transform vertices on one thread |
 | `RECOMP_PB_REPORT_MS=10000` | Toolkit status report every 10 s |
 | `RECOMP_FRAME_TRACE=<file>` | Log one frame's batches once that file exists |
+| `RECOMP_FRAME_TRACE_RUN=N` | Trace N frames in a row each time the file appears |
+| `RECOMP_FRAME_TRACE_METHODS=1` | Also log every method of a traced frame |
+| `RECOMP_VBLANK_HZ=N` | Guest vblank rate, default 60 (experiment only) |
 
 Log lines worth looking for: `[PBDIAG]` and `segment walk left guest RAM`
 mean the command reader lost its place. `[PB] ring wrap` is normal.

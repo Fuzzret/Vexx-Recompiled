@@ -85,8 +85,10 @@ Direct3D 11 renderer now runs the register combiners (`be_draw_rc` in
 - Use `mediump` for colour arithmetic. Combiner values stay within -1 to 1
   before output scaling. Keep texture coordinates `highp`.
 - Offer a setting that keeps the current one-texture path for speed.
-- One D3D11 problem is unresolved and would carry over: stage 3 is read as
-  white because sampling it turns some objects black (see `status.md`).
+- Carry over from the D3D11 renderer: stage 3 is a 4x4 white texture addressed
+  with BORDER at coordinates far outside 0-1, so its border colour must be white
+  (the game's own border colour is not tracked). A black border zeroes the
+  world lighting and turns objects black (see `status.md`).
 
 ## Suggested order
 
