@@ -638,10 +638,10 @@ index a513bc7..debebdb 100644
          if (shown++ < 6) {
              fprintf(stderr, "  [GPU] prim %u, %u indices, pos attr:"
 diff --git a/src/kernel/nv2a_pb_scan.c b/src/kernel/nv2a_pb_scan.c
-index e3a16e2..b0b1e57 100644
+index e3a16e2..e968f66 100644
 --- a/src/kernel/nv2a_pb_scan.c
 +++ b/src/kernel/nv2a_pb_scan.c
-@@ -461,19 +461,139 @@ int nv2a_pb_dma_walk(void)
+@@ -461,30 +461,223 @@ int nv2a_pb_dma_walk(void)
   * wrap is handled by the caller, which scans the two pieces separately.
   * Addresses are physical, like PUT's, and reach guest memory through the
   * contiguous window. */
@@ -750,6 +750,66 @@ index e3a16e2..b0b1e57 100644
 +    return r[3];
 +}
 +
++/* The other way Vexx's D3D runs a stored push buffer (RunPushBuffer,
++ * sub_00191460): when the GPU is done with the buffer's last use, it writes a
++ * plain JUMP to it into the ring and patches the buffer's last word with a JUMP
++ * back to the word after (or one NOP later, to stay 8-byte aligned). A CALL
++ * without a record ends the same way. Taking that JUMP for the ring's wrap
++ * dropped everything up to the next kick: fire, skylight, water and UI blinked
++ * on and off with the ring's position.
++ *
++ * `va` is the word after the JUMP or CALL. Reads headers only, up to the first
++ * JUMP. Returns the resume address and the buffer's size without that JUMP, or
++ * 0: the buffer does not come back here. */
++static int pb_is_jump(uint32_t w)
++{
++    return (w & 3u) == 1u || (w & 0xE0000003u) == 0x20000000u;
++}
++static uint32_t pb_jump_target(uint32_t w)
++{
++    return 0x80000000u | (((w & 3u) == 1u ? (w & 0xFFFFFFFCu)
++                                          : (w & 0x1FFFFFFCu)) & 0x0FFFFFFFu);
++}
++static uint32_t pb_jump_back(uint32_t va, uint32_t sub, uint32_t *size)
++{
++    const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
++    uint32_t at = sub, n;
++
++    for (n = 0; n < 0x40000u; n++) {
++        uint32_t w, target, skip;
++
++        if (at < PB_WIN_LO || at + 4 > PB_WIN_HI || at - sub > 0x100000u)
++            return 0;
++        w = *(const uint32_t *)(mem + at);
++        if (pb_is_jump(w) || (w & 3u) == 2u) {
++            uint32_t resume;
++            target = pb_is_jump(w) ? pb_jump_target(w)
++                                   : 0x80000000u | (w & 0x0FFFFFFCu);
++            if (pb_is_jump(w) && (target == va || target == va + 4)) {
++                *size = at - sub;
++                return target;
++            }
++            resume = pb_call_record(at + 4, target, &skip);
++            if (!resume && pb_is_jump(w))
++                return 0;
++            at = resume ? resume : at + 4;
++        } else if ((w & 0xFFFF0003u) == 0x00020000u)
++            return 0;                             /* RETURN: an ordinary CALL */
++        else if ((w & 0x00030003u) == 0u)
++            at += 4 + ((w >> 18) & 0x7FFu) * 4;
++        else
++            return 0;
++    }
++    return 0;
++}
++
++/* A stored push buffer run from the word before `va`, either way. */
++static uint32_t pb_stored_run(uint32_t va, uint32_t sub, uint32_t *size)
++{
++    uint32_t resume = pb_call_record(va, sub, size);
++    return resume ? resume : pb_jump_back(va, sub, size);
++}
++
  static uint32_t pb_walk_segment(uint32_t va, uint32_t end_va, int in_call,
                                  uint32_t *jumps, uint32_t *unknown)
  {
@@ -781,18 +841,37 @@ index e3a16e2..b0b1e57 100644
          va += 4;
          words++;
  
-@@ -484,7 +604,9 @@ static uint32_t pb_walk_segment(uint32_t va, uint32_t end_va, int in_call,
+-        if ((w & 3u) == 1u || (w & 0xE0000003u) == 0x20000000u) {
+-            uint32_t target = (w & 3u) == 1u ? (w & 0xFFFFFFFCu)
+-                                             : (w & 0x1FFFFFFCu);
++        if (pb_is_jump(w)) {
++            uint32_t target = pb_jump_target(w), size;
++            uint32_t resume = pb_stored_run(va, target, &size);
+             (*jumps)++;
++            if (resume) {                     /* a stored buffer, and back */
++                int was = s_in_call;
++                if (in_call < 3) {
++                    s_in_call = 1;
++                    words += pb_walk_segment(target, target + size, in_call + 1,
++                                             jumps, unknown);
++                    s_in_call = was;
++                }
++                va = resume;
++                continue;
++            }
              if (!in_call)
-                 break;                        /* the ring: a jump ends it */
-             va = 0x80000000u | (target & 0x0FFFFFFFu);
+-                break;                        /* the ring: a jump ends it */
+-            va = 0x80000000u | (target & 0x0FFFFFFFu);
 -            end_va = va + 0x400000u;
++                break;                        /* the ring: its wrap ends it */
++            va = target;
 +            if (pb_va_bad(va))
 +                break;
 +            end_va = pb_clamp_end(va, va + 0x400000u);
              continue;
          }
          if ((w & 0xFFFF0003u) == 0x00020000u) {  /* RETURN */
-@@ -493,13 +615,22 @@ static uint32_t pb_walk_segment(uint32_t va, uint32_t end_va, int in_call,
+@@ -493,13 +686,22 @@ static uint32_t pb_walk_segment(uint32_t va, uint32_t end_va, int in_call,
              continue;
          }
          if ((w & 3u) == 2u) {                    /* CALL */
@@ -800,7 +879,7 @@ index e3a16e2..b0b1e57 100644
 -                uint32_t sub = 0x80000000u | ((w & 0xFFFFFFFCu) & 0x0FFFFFFFu);
 +            uint32_t sub = 0x80000000u | ((w & 0xFFFFFFFCu) & 0x0FFFFFFFu);
 +            uint32_t size = 0x400000u;
-+            uint32_t resume = pb_call_record(va, sub, &size);
++            uint32_t resume = pb_stored_run(va, sub, &size);
 +            if (resume ? in_call < 3 : !in_call) {
 +                int was = s_in_call;
 +                if (pb_va_bad(sub)) {
@@ -819,7 +898,7 @@ index e3a16e2..b0b1e57 100644
              continue;
          }
          if ((w & 0x00030003u) == 0u) {
-@@ -508,7 +639,8 @@ static uint32_t pb_walk_segment(uint32_t va, uint32_t end_va, int in_call,
+@@ -508,7 +710,8 @@ static uint32_t pb_walk_segment(uint32_t va, uint32_t end_va, int in_call,
              uint32_t method =  w & 0x1FFCu;
              int noninc = (w & 0xE0000000u) == 0x40000000u;
  
@@ -829,7 +908,7 @@ index e3a16e2..b0b1e57 100644
                  uint32_t m = noninc ? method : method + i * 4;
                  note(subch, m);
                  if (s_exec_enabled)
-@@ -517,13 +649,86 @@ static uint32_t pb_walk_segment(uint32_t va, uint32_t end_va, int in_call,
+@@ -517,13 +720,87 @@ static uint32_t pb_walk_segment(uint32_t va, uint32_t end_va, int in_call,
                  va += 4;
                  words++;
              }
@@ -876,10 +955,15 @@ index e3a16e2..b0b1e57 100644
 +        if (n >= 0x40000u || va + 4 > PB_WIN_HI)
 +            return 0;
 +        w = *(const uint32_t *)(mem + va);
-+        if ((w & 3u) == 1u || (w & 0xE0000003u) == 0x20000000u)
-+            break;
++        if (pb_is_jump(w)) {
++            uint32_t size, resume = pb_stored_run(va + 4, pb_jump_target(w), &size);
++            if (!resume)
++                break;                          /* the wrap */
++            va = resume;                        /* a stored buffer, and back */
++            continue;
++        }
 +        if ((w & 3u) == 2u) {                   /* CALL, maybe with a record */
-+            uint32_t size, resume = pb_call_record(
++            uint32_t size, resume = pb_stored_run(
 +                va + 4, 0x80000000u | (w & 0x0FFFFFFCu), &size);
 +            va = resume ? resume : va + 4;
 +        } else if ((w & 0xFFFF0003u) == 0x00020000u)
@@ -889,11 +973,7 @@ index e3a16e2..b0b1e57 100644
 +        else
 +            return 0;
 +    }
-+    {
-+        uint32_t w = *(const uint32_t *)(mem + va);
-+        target = 0x80000000u | (((w & 3u) == 1u ? (w & 0xFFFFFFFCu)
-+                                                : (w & 0x1FFFFFFCu)) & 0x0FFFFFFFu);
-+    }
++    target = pb_jump_target(*(const uint32_t *)(mem + va));
 +    if (target > put_va || put_va - target > 0x400000u)
 +        return 0;
 +
@@ -916,7 +996,7 @@ index e3a16e2..b0b1e57 100644
  void nv2a_pb_scan_segment(uint32_t start_va, uint32_t end_va)
  {
      uint32_t words, jumps = 0, unknown = 0;
-@@ -537,6 +742,8 @@ void nv2a_pb_scan_segment(uint32_t start_va, uint32_t end_va)
+@@ -537,6 +814,8 @@ void nv2a_pb_scan_segment(uint32_t start_va, uint32_t end_va)
          extern void nv2a_pb_exec_walk_begin(void);
          nv2a_pb_exec_walk_begin();      /* the flip hold's vblank */
      }
@@ -1599,6 +1679,63 @@ index b723a92..dee28b4 100644
                      }
                      /* Periodic, because what the title submits at init is not
                       * what it submits once it is drawing a menu, and the
+diff --git a/tests/nv2a_pb_walk/nv2a_pb_walk_test.c b/tests/nv2a_pb_walk/nv2a_pb_walk_test.c
+index eb502c4..69d81f6 100644
+--- a/tests/nv2a_pb_walk/nv2a_pb_walk_test.c
++++ b/tests/nv2a_pb_walk/nv2a_pb_walk_test.c
+@@ -52,6 +52,8 @@ void nv2a_pb_exec_walk_begin(void) {}       /* the flip hold's vblank sample */
+ 
+ void nv2a_pb_resync(uint32_t get_phys);
+ void nv2a_pb_scan(uint32_t put_phys);
++void nv2a_pb_scan_segment(uint32_t start_va, uint32_t end_va);
++int nv2a_pb_scan_wrap(uint32_t last_va, uint32_t put_va, uint32_t lo_va, uint32_t hi_va);
+ 
+ static int s_fail;
+ #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); s_fail = 1; } } while (0)
+@@ -228,6 +230,43 @@ int main(void)
+         expect(n0, 0x0710, 61);
+     }
+ 
++    /* The segment scan. XDK D3D's RunPushBuffer enters a stored push buffer
++     * with a JUMP (or a CALL without a RETURN) and patches the buffer's last
++     * word with a JUMP back; the stream carries on after it. */
++    {
++        uint32_t word;
++        for (word = 1; word <= 2; word++) {                /* JUMP, CALL */
++            int n0 = s_n;
++            put(0x1000, hdr(1, 0, 0x0800)); put(0x1004, 81);
++            put(0x1008, 0x2000u | word);
++            put(0x100C, 0);                                /* NOP: resume is aligned */
++            put(0x1010, hdr(1, 0, 0x0808)); put(0x1014, 83);
++            put(0x2000, hdr(1, 0, 0x0804)); put(0x2004, 82);
++            put(0x2008, 0x1010u | 1u);                     /* JUMP back */
++            nv2a_pb_scan_segment(0x80001000u, 0x80001018u);
++            CHECK(s_n == n0 + 3);
++            expect(n0, 0x0800, 81);
++            expect(n0 + 1, 0x0804, 82);
++            expect(n0 + 2, 0x0808, 83);
++        }
++    }
++
++    /* The same before the ring's wrap: the first JUMP is not the wrap. */
++    {
++        int n0 = s_n;
++        put(0x1018, 0x2000u | 1u);                         /* stored buffer */
++        put(0x101C, hdr(1, 0, 0x080C)); put(0x1020, 84);
++        put(0x2008, 0x101Cu | 1u);
++        put(0x1024, 0x0F00u | 1u);                         /* the wrap */
++        put(0x0F00, hdr(1, 0, 0x0810)); put(0x0F04, 85);
++        put(0x0F08, 0x00020000u);
++        CHECK(nv2a_pb_scan_wrap(0x80001018u, 0x80000F08u, 0x80000F00u, 0x80001024u));
++        CHECK(s_n == n0 + 3);
++        expect(n0, 0x0804, 82);
++        expect(n0 + 1, 0x080C, 84);
++        expect(n0 + 2, 0x0810, 85);
++    }
++
+     if (!s_fail)
+         printf("nv2a pushbuffer walk: ok\n");
+     return s_fail;
 diff --git a/tools/recomp/translator.py b/tools/recomp/translator.py
 index 7adc663..4f0242c 100644
 --- a/tools/recomp/translator.py
