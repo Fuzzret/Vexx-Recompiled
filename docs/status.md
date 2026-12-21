@@ -30,9 +30,15 @@ follows it now; `tests/nv2a_pb_walk` covers both ways and the ring wrap.
   at about 37-40 flips/s (from about 10), lighter ones at 55-60. Likely next
   steps: run vertex programs on the graphics card, and let the game run ahead
   of the renderer.
-- **Intermittent crash** in `sub_001B1A20+0x9B` (guest, reached from a list walk at
-  `0x001B572F`): an AddRef-style call gets `0xFE000198`. About 2 in 5 runs, during
-  loading or the menus.
+- **Intermittent crash in DirectSound's DoWork** (`sub_001B56DE` list walk):
+  two causes. (1) The game's worker thread calls a method that increments
+  `[edi+4]` with `edi` = an imported kernel address (`0xFE000198`); on the
+  console that is harmless, here it was unmapped. A zeroed page now backs
+  `0xFE000000` (`main.c`). (2) A race: the game thread frees a stream while
+  DoWork still has it queued (garbage links, crash in `sub_001B17C0`).
+  `RECOMP_GUEST_CPUS=one` is now the default: 12 clean 45 s starts in a row,
+  against about 1 crash in 5 before. Not yet confirmed over long play in
+  Timberdale; if it still crashes there, try `RECOMP_GUEST_LOCK=1`.
 - **A freeze with VSync off**, cause unknown, and one crash in the game's
   sound code in the same mode. Keep `vsync=1`.
 - **Not modelled:** bump-env and dot-product texture modes, cube maps

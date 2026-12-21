@@ -206,7 +206,7 @@ static void settings_apply_env(void)
     if (s_pad_invert[0]) setenv("RECOMP_PAD_INVERT", s_pad_invert, 0);
     /* A 4:3 picture should not be drawn for a 16:9 screen: tell the game
      * the TV is widescreen only when it will be shown that way. */
-    setenv("RECOMP_WIDESCREEN", s_set.aspect == ASPECT_4_3 ? "0" : "1", 0);
+    setenv("RECOMP_VIDEO_WIDESCREEN", s_set.aspect == ASPECT_4_3 ? "0" : "1", 0);
 }
 
 static void settings_save(void)

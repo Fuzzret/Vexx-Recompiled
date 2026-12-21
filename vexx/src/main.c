@@ -410,6 +410,12 @@ static void set_default_env(void)
         { "RECOMP_AC97_READY", "1" },      /* emulated MCPX sound chip */
         { "RECOMP_USB",        "1" },      /* emulated USB host with a pad on port 1 */
         { "RECOMP_KEYBOARD",   "1" },      /* keyboard drives that pad; XInput works too */
+        /* The console has one CPU and DirectSound's worker thread relies on it:
+         * DoWork pops streams off a list that the game thread frees from. On
+         * two host cores that raced (a freed stream still queued, garbage
+         * links, a crash in sub_001B17C0 / sub_001B1A20). One core: 12 of 12
+         * clean starts; without it about 1 in 5 crashed. */
+        { "RECOMP_GUEST_CPUS", "one" },
         /* The executor's status report: hundreds of lines, written on the
          * thread that draws. Every 10 s by default, which is a regular
          * hitch in play; hourly here. Set it lower to debug. */
@@ -731,6 +737,18 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
 
     g_xbox_mem_offset = xbox_GetMemoryOffset();
     printf("Xbox memory mapped. Offset: 0x%llX\n", (unsigned long long)g_xbox_mem_offset);
+
+    /* Back the kernel thunk addresses (0xFE000000 + 4 * slot) with memory.
+     * The game's DirectSound worker thread keeps an imported kernel function
+     * address in edi, and DoWork's list walk can call a method that treats
+     * the caller's saved edi as an object and increments [edi + 4]. On the
+     * console that lands in kernel code, which is harmless; here the address
+     * is synthetic and unmapped, so it was an access violation at
+     * 0xFE00019C (sub_001B1A20). A zeroed page absorbs it. */
+    if (!VirtualAlloc((char *)g_xbox_mem_offset + 0xFE000000u, 0x10000,
+                      MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE))
+        fprintf(stderr, "[WARN] could not back the kernel thunk range (error %lu)\n",
+                GetLastError());
 
     /* Bring up the emulated APU.
      *

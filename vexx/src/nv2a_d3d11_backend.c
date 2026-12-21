@@ -286,8 +286,8 @@ static void settings_apply_env(void)
     /* The game asks the kernel whether the TV is widescreen. Say yes only
      * when the picture is shown wider than 4:3, or a game that honours the
      * flag would draw 16:9 into a 4:3 box and look squeezed. */
-    if (!getenv("RECOMP_WIDESCREEN"))
-        _putenv_s("RECOMP_WIDESCREEN", s_set.aspect == ASPECT_4_3 ? "0" : "1");
+    if (!getenv("RECOMP_VIDEO_WIDESCREEN"))
+        _putenv_s("RECOMP_VIDEO_WIDESCREEN", s_set.aspect == ASPECT_4_3 ? "0" : "1");
 }
 
 static void settings_save(void)
