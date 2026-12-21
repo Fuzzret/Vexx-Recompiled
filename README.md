@@ -19,10 +19,10 @@ A static recompilation port of the original Xbox game **Vexx** (Acclaim, 2003), 
 ## Building
 
 1. Run `01 xboxrecomp setup.ps1` to clone XboxRecomp next to `vexx/`.
-2. Check out upstream commit `f0f8a461496a4f23d9b0aeaa284b8d70ba7ab82b` and apply the patch:
+2. Check out upstream commit `e71693bb389e604cefd2f39dc35cc18b1a8ff5c2` and apply the patch:
    ```
    cd xboxrecomp
-   git checkout f0f8a461496a4f23d9b0aeaa284b8d70ba7ab82b
+   git checkout e71693bb389e604cefd2f39dc35cc18b1a8ff5c2
    git apply ../patches/xboxrecomp-local-changes.patch
    ```
 3. Put your game files in `xboxrecomp/game_files/` (`default.xbe`, `supertree*.tre`, `data/`).

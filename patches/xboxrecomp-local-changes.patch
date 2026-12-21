@@ -675,10 +675,10 @@ index c2aece7..b78d86b 100644
              if (ResultLength) *ResultLength = sizeof(ULONG);
          }
 diff --git a/src/kernel/nv2a_backend.h b/src/kernel/nv2a_backend.h
-index 87788ed..7b45913 100644
+index 87788ed..a75c232 100644
 --- a/src/kernel/nv2a_backend.h
 +++ b/src/kernel/nv2a_backend.h
-@@ -20,15 +20,18 @@
+@@ -20,15 +20,17 @@
   * so a back end only ever sees surface pixels. Blend, depth, alpha, cull and
   * stencil state arrive in Nv2aRenderState.
   *
@@ -686,9 +686,8 @@ index 87788ed..7b45913 100644
 - * a back end sees stage 0 and the diffuse colour. Extend Nv2aBatch when that
 - * matters rather than adding callbacks.
 + * Register-combiner state and texture stages 0-3 arrive in Nv2aBatch.rc /
-+ * stage_tex for batches that went through a vertex program or the fixed-
-+ * function path; a back end that ignores them still gets stage 0 and the
-+ * diffuse colour.
++ * stage_tex once the title has programmed them; a back end that ignores them
++ * still gets stage 0 and the diffuse colour.
   */
  #ifndef NV2A_BACKEND_H
  #define NV2A_BACKEND_H
@@ -700,7 +699,7 @@ index 87788ed..7b45913 100644
  /* The colour surface being drawn into, in real (anti-aliased) pixels.
   * aa_sx/aa_sy give the anti-aliasing factor, so width/aa_sx is the logical
   * size the title thinks it renders at (e.g. 640x480). */
-@@ -51,6 +54,16 @@ typedef struct {
+@@ -51,6 +53,19 @@ typedef struct {
       * a linear texture) and the raw SET_TEXTURE_FILTER word (MIN in bits
       * 16-23). A back end that ignores them samples level 0. */
      uint32_t levels, filter;
@@ -714,10 +713,13 @@ index 87788ed..7b45913 100644
 +     * TEXELS for linear ones (linear != 0). cube: six faces, not modelled by
 +     * the Direct3D back end (sampled as 2D). */
 +    uint32_t linear, cube;
++    /* SET_TEXTURE_BORDER_COLOR, and whether the format selects it: a shadow
++     * map's border is the depth outside it. */
++    uint32_t border, border_color;
  } Nv2aTexture;
  
  typedef struct {
-@@ -58,6 +71,12 @@ typedef struct {
+@@ -58,6 +73,12 @@ typedef struct {
      float    rhw;               /* 1/w, 1 for pre-transformed batches */
      uint32_t diffuse;           /* 0xAARRGGBB */
      float    u, v;              /* texels */
@@ -730,7 +732,15 @@ index 87788ed..7b45913 100644
  } Nv2aVertex;
  
  /* Render state as the title set it, in NV2A's own (OpenGL) enum values:
-@@ -80,6 +99,20 @@ typedef struct {
+@@ -71,6 +92,7 @@ typedef struct {
+     uint32_t color_mask;
+     uint32_t cull_enable, cull_face, front_face;
+     uint32_t zeta_va;                                    /* 0: no depth surface */
++    uint32_t zeta_bits;                                  /* 16 or 24 */
+     float    depth_min, depth_max;                       /* SET_CLIP_MIN/MAX */
+     /* SET_STENCIL_*: compare function as above; ops GL_KEEP 0x1E00, GL_ZERO 0,
+      * GL_REPLACE 0x1E01, GL_INCR 0x1E02, GL_DECR 0x1E03, GL_INVERT 0x150A,
+@@ -80,13 +102,54 @@ typedef struct {
       * that ignores these draws that pass over the whole surface. */
      uint32_t stencil_enable, stencil_func, stencil_ref, stencil_func_mask;
      uint32_t stencil_write_mask, stencil_fail, stencil_zfail, stencil_zpass;
@@ -751,13 +761,16 @@ index 87788ed..7b45913 100644
  } Nv2aRenderState;
  
  typedef struct {
-@@ -87,6 +120,19 @@ typedef struct {
+     const Nv2aVertex  *vertices;    /* triangle list: count is a multiple of 3 */
      uint32_t           count;
++    /* Only for a back end that sets Nv2aBackend.indexed, else NULL: the
++     * triangle list is indices[0..count) into vertices[0..vertex_count). */
++    const uint32_t    *indices;
++    uint32_t           vertex_count;
      const Nv2aTexture *texture;     /* NULL: untextured */
      const Nv2aRenderState *state;
 +    /* Register combiners. NULL when the batch is drawn the old way (stage 0
-+     * texel * diffuse): pre-transformed batches, and titles that never
-+     * programmed the combiners. Otherwise the combiners decide every pixel's
++     * texel * diffuse): titles that never programmed the combiners. Otherwise the combiners decide every pixel's
 +     * colour from diffuse (vertex d0), Nv2aVertex.specular, the fog factor
 +     * and what each texture stage produced; stage_tex[i] is stage i's
 +     * texture, NULL when the stage is off or has no usable texture. The
@@ -768,9 +781,28 @@ index 87788ed..7b45913 100644
 +    const Nv2aTexture  *stage_tex[4];
 +    uint32_t            fog_color;  /* 0xAARRGGBB, alpha unused */
 +    uint32_t            clip_plane_mode;    /* SET_SHADER_CLIP_PLANE_MODE */
++    /* Stage modes 6 and 7 (bump-env): the stage samples at its coordinates
++     * plus a signed (du, dv) from an earlier stage's blue and green, through
++     * bump_mat[stage] = 00, 01, 11, 10 as SET_TEXTURE_SET_BUMP_ENV_MAT orders
++     * them; mode 7 also scales by red * bump_lum[0] + bump_lum[1].
++     * bump_input[stage] is that earlier stage. */
++    float               bump_mat[4][4], bump_lum[4][2];
++    uint32_t            bump_input[4];
++    /* SET_SHADOW_COMPARE_FUNC: how a projected stage bound to a depth
++     * texture compares its r / q with the stored depth (0 never, 1 greater,
++     * 2 equal, 3 gequal, 4 less, 5 notequal, 6 lequal, 7 always). */
++    uint32_t            shadow_func;
  } Nv2aBatch;
  
  typedef struct {
+@@ -96,6 +159,7 @@ typedef struct {
+                   uint32_t flags, uint32_t argb, uint32_t zstencil);
+     void (*draw)(const Nv2aSurface *s, const Nv2aBatch *b);
+     void (*flip)(void);
++    int indexed;                /* draw() takes Nv2aBatch.indices */
+ } Nv2aBackend;
+ 
+ /* Register (or, with NULL, remove) the back end. Call before the title starts
 diff --git a/src/kernel/nv2a_backend.h.orig b/src/kernel/nv2a_backend.h.orig
 new file mode 100644
 index 0000000..327f01d
@@ -898,7 +930,7 @@ index 0000000..327f01d
 +
 +#endif /* NV2A_BACKEND_H */
 diff --git a/src/kernel/nv2a_pb_exec.c b/src/kernel/nv2a_pb_exec.c
-index fa82d87..d2b40a3 100644
+index fa82d87..dfbbbe4 100644
 --- a/src/kernel/nv2a_pb_exec.c
 +++ b/src/kernel/nv2a_pb_exec.c
 @@ -808,6 +808,41 @@ static void current_surface(Nv2aSurface *out)
@@ -943,7 +975,15 @@ index fa82d87..d2b40a3 100644
  /* Render state in the NV2A's own values, gathered from what the executor
   * tracks and from the register mirror for what it does not (culling, the
   * depth range). */
-@@ -839,6 +874,18 @@ static void current_render_state(Nv2aRenderState *r)
+@@ -829,6 +864,7 @@ static void current_render_state(Nv2aRenderState *r)
+     r->cull_face         = s_reg[0x039C / 4];        /* SET_CULL_FACE */
+     r->front_face        = s_reg[0x03A0 / 4];        /* SET_FRONT_FACE */
+     r->zeta_va           = s_gpu.zeta_offset ? dma_resolve(s_gpu.zeta_offset) : 0;
++    r->zeta_bits         = ((s_gpu.format >> 4) & 0xF) == 1 ? 16 : 24;
+     r->depth_min         = reg_f(0x0394);            /* SET_CLIP_MIN */
+     r->depth_max         = reg_f(0x0398);            /* SET_CLIP_MAX */
+     r->stencil_enable    = s_reg[0x032C / 4];        /* SET_STENCIL_TEST_ENABLE */
+@@ -839,6 +875,18 @@ static void current_render_state(Nv2aRenderState *r)
      r->stencil_fail      = s_reg[0x0370 / 4];        /* SET_STENCIL_OP_FAIL */
      r->stencil_zfail     = s_reg[0x0374 / 4];        /* SET_STENCIL_OP_ZFAIL */
      r->stencil_zpass     = s_reg[0x0378 / 4];        /* SET_STENCIL_OP_ZPASS */
@@ -962,7 +1002,7 @@ index fa82d87..d2b40a3 100644
  }
  
  static int sample_texture(uint32_t u, uint32_t v, uint32_t *argb);
-@@ -856,7 +903,7 @@ int nv2a_backend_decode_texture(const Nv2aTexture *tex, uint32_t *argb_out)
+@@ -856,7 +904,7 @@ int nv2a_backend_decode_texture(const Nv2aTexture *tex, uint32_t *argb_out)
      s_gpu.texs[0].color  = tex->color;
      s_gpu.texs[0].addr_u = 3;
      s_gpu.texs[0].addr_v = 3;
@@ -971,16 +1011,49 @@ index fa82d87..d2b40a3 100644
      s_gpu.texs[0].levels = 1;
      s_gpu.texs[0].filter = 0;
      s_gpu.texs[0].cube   = 0;
-@@ -2279,6 +2326,8 @@ static Nv2aVertex *backend_slot(void)
+@@ -2268,17 +2316,41 @@ static int s_xf_no_tex;
+ #define NV_BACKEND_MAX_VERTS (NV_MAX_INDICES * 3)
+ static Nv2aVertex *s_bverts;     /* about 5.5 MB: allocated by the first vertex */
+ static uint32_t   s_bcount;
++/* A back end that takes indices (Nv2aBackend.indexed) gets each distinct
++ * vertex of a batch once: s_bverts[0..s_bvn), and s_bcount indices. */
++static uint32_t  *s_bidx;
++static uint32_t   s_bvn;
++static int        s_bshared;     /* the batch being built is indexed */
+ 
+ static Nv2aVertex *backend_slot(void)
+ {
+     if (!s_bverts
+         && !(s_bverts = (Nv2aVertex *)calloc(NV_BACKEND_MAX_VERTS, sizeof *s_bverts)))
+         return NULL;
++    if (s_bshared) {
++        if (s_bcount + 3 > NV_BACKEND_MAX_VERTS || s_bvn + 3 > NV_BACKEND_MAX_VERTS)
++            return NULL;
++        return &s_bverts[s_bvn];
++    }
+     if (s_bcount + 3 > NV_BACKEND_MAX_VERTS)
+         return NULL;
      return &s_bverts[s_bcount];
  }
  
++/* The three vertices written to backend_slot() are a triangle. */
++static void backend_slot_done(void)
++{
++    if (s_bshared) {
++        s_bidx[s_bcount]     = s_bvn;
++        s_bidx[s_bcount + 1] = s_bvn + 1;
++        s_bidx[s_bcount + 2] = s_bvn + 2;
++        s_bvn += 3;
++    }
++    s_bcount += 3;
++}
++
 +static float fog_factor(float d);
 +
  static void backend_from_xf(const Nv2aVshOutput *v, Nv2aVertex *o)
  {
      float su = 1.0f, sv = 1.0f;
-@@ -2294,16 +2343,39 @@ static void backend_from_xf(const Nv2aVshOutput *v, Nv2aVertex *o)
+@@ -2294,40 +2366,102 @@ static void backend_from_xf(const Nv2aVshOutput *v, Nv2aVertex *o)
      o->diffuse = pack_color(v->d0);
      o->u = v->tex[0][0] * su;
      o->v = v->tex[0][1] * sv;
@@ -998,19 +1071,31 @@ index fa82d87..d2b40a3 100644
 +    tex->offset = t->offset;
 +    tex->width  = t->width;
 +    tex->height = t->height;
-+    tex->pitch  = t->pitch;
++    /* A swizzled texture has no pitch; the register keeps an older one. */
++    tex->pitch  = tex_size_from_format(t->color) ? 0 : t->pitch;
 +    tex->color  = t->color;
 +    tex->addr_u = t->addr_u;
 +    tex->addr_v = t->addr_v;
-+    tex->levels = t->pitch ? 1 : t->levels;
++    tex->levels = tex->pitch ? 1 : t->levels;
 +    tex->filter = t->filter;
 +    tex->palette = t->palette;
 +    tex->linear = !tex_size_from_format(t->color);
 +    tex->cube   = t->cube;
++    tex->border = t->border;
++    tex->border_color = t->border_color;
 +}
 +
-+/* use_rc: the batch went through the transform path and the title has
-+ * programmed the register combiners, so the back end gets them too. */
++/* The title has programmed the register combiners, so a back end gets them.
++ * They run on pre-transformed batches as well: the GPU has no other way to
++ * colour a pixel. */
++static int backend_wants_rc(void)
++{
++    static int no_rc = -1;
++    if (no_rc < 0)
++        no_rc = getenv("RECOMP_NO_COMBINERS") != NULL;
++    return s_gpu.rc_seen && !no_rc;
++}
++
 +static void backend_flush(int textured, int use_rc)
  {
      Nv2aSurface surf;
@@ -1020,10 +1105,17 @@ index fa82d87..d2b40a3 100644
      Nv2aBatch batch;
 +    int st;
  
-     if (!s_bcount)
+-    if (!s_bcount)
++    if (!s_bcount) {
++        s_bshared = 0;
          return;
-@@ -2313,18 +2385,27 @@ static void backend_flush(int textured)
++    }
+     current_surface(&surf);
+     current_render_state(&rs);
+     batch.vertices = s_bverts;
      batch.count = s_bcount;
++    batch.indices = s_bshared ? s_bidx : NULL;
++    batch.vertex_count = s_bshared ? s_bvn : s_bcount;
      batch.texture = NULL;
      batch.state = &rs;
 +    batch.rc = NULL;
@@ -1031,6 +1123,10 @@ index fa82d87..d2b40a3 100644
 +        batch.stage_tex[st] = NULL;
 +    batch.fog_color = 0;
 +    batch.clip_plane_mode = 0;
++    batch.shadow_func = 0;
++    memset(batch.bump_mat, 0, sizeof batch.bump_mat);
++    memset(batch.bump_lum, 0, sizeof batch.bump_lum);
++    memset(batch.bump_input, 0, sizeof batch.bump_input);
      if (textured && s_gpu.texs[0].valid) {
 -        tex.offset = s_gpu.texs[0].offset;
 -        tex.width  = s_gpu.texs[0].width;
@@ -1055,21 +1151,49 @@ index fa82d87..d2b40a3 100644
 +        /* FOG_COLOR keeps R in bits 0-7: hand it over as 0xAARRGGBB. */
 +        batch.fog_color = (fc & 0xFF00FF00u) | ((fc & 0xFFu) << 16) | ((fc >> 16) & 0xFFu);
 +        batch.clip_plane_mode = s_gpu.clip_plane_mode;
++        batch.shadow_func = s_reg[0x1E6C / 4] & 7;
++        for (st = 0; st < 4; st++) {
++            memcpy(batch.bump_mat[st], &s_reg[(0x1B28 + st * 0x40) / 4], sizeof batch.bump_mat[st]);
++            memcpy(batch.bump_lum[st], &s_reg[(0x1B38 + st * 0x40) / 4], sizeof batch.bump_lum[st]);
++        }
++        /* SET_SHADER_OTHER_STAGE_INPUT; stage 1 can only follow stage 0. */
++        batch.bump_input[0] = batch.bump_input[1] = 0;
++        batch.bump_input[2] = (s_reg[0x1E78 / 4] >> 16) & 0xF;
++        batch.bump_input[3] = (s_reg[0x1E78 / 4] >> 20) & 0xF;
 +    }
      s_backend->draw(&surf, &batch);
      s_gpu.tris_drawn += s_bcount / 3;
      s_bcount = 0;
-@@ -2369,6 +2450,9 @@ static void raster_indexed(uint32_t i0, uint32_t i1, uint32_t i2, uint32_t argb)
++    s_bshared = 0;
+     note_drawn();
+ }
+ 
+@@ -2369,8 +2503,23 @@ static void raster_indexed(uint32_t i0, uint32_t i1, uint32_t i2, uint32_t argb)
              o[k].diffuse = vertex_color(ix[k]);
              o[k].u = textured ? uv[k][0] : 0.0f;
              o[k].v = textured ? uv[k][1] : 0.0f;
-+            o[k].specular = 0xFF000000u;
-+            o[k].fog = 1.0f;
-+            memset(o[k].tc, 0, sizeof o[k].tc);
++            /* What the combiners read, as the vertex carries it: the raw
++             * coordinates of all four stages and the specular colour. */
++            {
++                float a[4];
++                int st;
++                o[k].specular = fetch_attr(&s_gpu.attr[4], ix[k], a)
++                              ? pack_color(a) : 0xFF000000u;
++                o[k].fog = 1.0f;
++                for (st = 0; st < 4; st++)
++                    if (!fetch_attr(st ? &s_gpu.attr[9 + st] : texcoord_attr(),
++                                    ix[k], o[k].tc[st])) {
++                        memset(o[k].tc[st], 0, sizeof o[k].tc[st]);
++                        o[k].tc[st][3] = 1.0f;
++                    }
++            }
          }
-         s_bcount += 3;
+-        s_bcount += 3;
++        backend_slot_done();
          return;
-@@ -2397,6 +2481,7 @@ static void raster_indexed(uint32_t i0, uint32_t i1, uint32_t i2, uint32_t argb)
+     }
+     raster_triangle(p[0], p[1], p[2], argb,
+@@ -2397,6 +2546,7 @@ static void raster_indexed(uint32_t i0, uint32_t i1, uint32_t i2, uint32_t argb)
  #define NV_ZBUF_W 1280   /* 640x480 at 2x2 anti-aliasing */
  #define NV_ZBUF_H 1024
  static struct { uint32_t offset, addr, bits; float *z; } s_zbufs[4];
@@ -1077,7 +1201,96 @@ index fa82d87..d2b40a3 100644
  static int s_ftrace;            /* frame trace: 0 idle, 2 tracing, 3 done */
  static int s_zbuf_next;
  
-@@ -3609,15 +3694,157 @@ static void xf_set_viewport(void)
+@@ -3312,6 +3462,30 @@ static void raster_xf_triangle(const Nv2aVshOutput *va, const Nv2aVshOutput *vb,
+     int k;
+     static int no_rc = -1;
+ 
++    if (backend_draws()) {                     /* a back end rasterises */
++        Nv2aVertex *o;
++        uint32_t bpp = surface_bpp();
++        a = va->pos; b = vb->pos; c = vc->pos;
++        if (bpp != 4 && bpp != 2)
++            return;
++        if (a[3] <= 0.0f || b[3] <= 0.0f || c[3] <= 0.0f) {
++            s_gpu.tris_behind++;
++            return;
++        }
++        area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
++        if (area == 0.0f || area != area) {
++            s_gpu.xf_degenerate++;
++            return;
++        }
++        o = backend_slot();
++        if (o) {
++            backend_from_xf(va, &o[0]);
++            backend_from_xf(vb, &o[1]);
++            backend_from_xf(vc, &o[2]);
++            backend_slot_done();
++        }
++        return;
++    }
+     if (no_rc < 0)
+         no_rc = getenv("RECOMP_NO_COMBINERS") != NULL;
+     memset(&T, 0, sizeof T);
+@@ -3338,16 +3512,6 @@ static void raster_xf_triangle(const Nv2aVshOutput *va, const Nv2aVshOutput *vb,
+         s_gpu.xf_degenerate++;
+         return;
+     }
+-    if (backend_draws()) {                     /* a back end rasterises */
+-        Nv2aVertex *o = backend_slot();
+-        if (o) {
+-            backend_from_xf(va, &o[0]);
+-            backend_from_xf(vb, &o[1]);
+-            backend_from_xf(vc, &o[2]);
+-            s_bcount += 3;
+-        }
+-        return;
+-    }
+     for (k = 0; k < 3; k++) {
+         if (!s_gpu.xf_seeded)
+             s_gpu.xf_min[k] = s_gpu.xf_max[k] = a[k];
+@@ -3499,17 +3663,36 @@ static int xf_clip_poly(const Nv2aVshOutput *in, int n, int pl,
+     return m;
+ }
+ 
++static int xf_near_z(void)
++{
++    static int near_z = -1;
++    if (near_z < 0) {
++        const char *e = getenv("RECOMP_CLIP_NEAR_Z");
++        near_z = !(e && e[0] == '0');
++    }
++    return near_z;
++}
++
++/* In front of every clip plane: the triangle test of raster_xf_clipped for
++ * one vertex. A position that is not finite fails it too. */
++static int xf_vertex_inside(const Nv2aVshOutput *v, int near_z)
++{
++    float w = v->pos[3], d = w - NV_CLIP_W, z = v->pos[2] * w - s_xf_o[2] * w;
++    return d >= 0.0f && d - d == 0.0f && (!near_z || (z >= 0.0f && z - z == 0.0f));
++}
++
+ static void raster_xf_clipped(const Nv2aVshOutput *a, const Nv2aVshOutput *b,
+                               const Nv2aVshOutput *c)
+ {
+-    static int near_z = -1;
++    int near_z = xf_near_z();
+     const Nv2aVshOutput *in[3];
+     Nv2aVshOutput p0[8], p1[8];
+     int n = 3, i, j, pl, planes, inside = 1;
+ 
+-    if (near_z < 0) {
+-        const char *e = getenv("RECOMP_CLIP_NEAR_Z");
+-        near_z = !(e && e[0] == '0');
++    if (xf_vertex_inside(a, near_z) && xf_vertex_inside(b, near_z)
++        && xf_vertex_inside(c, near_z)) {
++        raster_xf_triangle(a, b, c);
++        return;
+     }
+     planes = near_z ? 2 : 1;
+     in[0] = a; in[1] = b; in[2] = c;
+@@ -3609,15 +3792,209 @@ static void xf_set_viewport(void)
      s_xf_o[2] = of[2];
  }
  
@@ -1094,6 +1307,17 @@ index fa82d87..d2b40a3 100644
 +static uint32_t       *s_uq_key, *s_uq_gen, *s_uq_slot, *s_uq_index, *s_uq_of;
 +static Nv2aVshOutput  *s_uq_out;
 +static uint32_t        s_uq_stamp, s_uq_count;
++/* The batch goes to a back end that takes indices: the distinct vertices are
++ * converted where they are transformed (s_bverts[i] is s_uq_out[i]), and
++ * s_uq_in[i] says whether the vertex needs no clipping. */
++static uint8_t        *s_uq_in;
++static int             s_uq_convert;
++
++static void uq_convert(uint32_t i)
++{
++    backend_from_xf(&s_uq_out[i], &s_bverts[i]);
++    s_uq_in[i] = (uint8_t)xf_vertex_inside(&s_uq_out[i], xf_near_z());
++}
 +
 +#if defined(_WIN32)
 +#define NV_VT_MAX 7                             /* workers beside the caller */
@@ -1116,6 +1340,8 @@ index fa82d87..d2b40a3 100644
 +        for (i = (uint32_t)at; i < end; i++)
 +            if (!transform_vertex(s_uq_index[i], &s_uq_out[i]))
 +                InterlockedExchange(&s_vt.failed, 1);
++            else if (s_uq_convert)
++                uq_convert(i);
 +    }
 +}
 +
@@ -1155,7 +1381,9 @@ index fa82d87..d2b40a3 100644
 +}
 +#endif
 +
-+/* Fill s_xf[0..n) for the batch's indices. 0: no program loaded. */
++/* Fill s_xf[0..n) for the batch's indices. 0: no program loaded. For a back
++ * end that takes indices (s_bshared comes back set) only the first few of
++ * s_xf, which the traces print: the rest is s_uq_out[s_uq_of[i]]. */
 +static int transform_batch(uint32_t n)
 +{
 +    uint32_t i;
@@ -1168,7 +1396,13 @@ index fa82d87..d2b40a3 100644
 +        s_uq_index = (uint32_t *)calloc(NV_MAX_INDICES, sizeof *s_uq_index);
 +        s_uq_of    = (uint32_t *)calloc(NV_MAX_INDICES, sizeof *s_uq_of);
 +        s_uq_out   = (Nv2aVshOutput *)calloc(NV_MAX_INDICES, sizeof *s_uq_out);
++        s_uq_in    = (uint8_t *)calloc(NV_MAX_INDICES, 1);
++        s_bidx     = (uint32_t *)malloc(NV_BACKEND_MAX_VERTS * sizeof *s_bidx);
 +    }
++    s_uq_convert = !in_order && backend_draws() && s_backend->indexed
++                   && s_uq_in && s_bidx && !s_bcount && backend_slot() != NULL;
++    (void)xf_near_z();                   /* read once, before the workers do */
++    xf_set_viewport();
 +    if (in_order || !s_uq_key || !s_uq_gen || !s_uq_slot || !s_uq_index
 +        || !s_uq_of || !s_uq_out) {
 +        for (i = 0; i < n; i++)
@@ -1218,10 +1452,41 @@ index fa82d87..d2b40a3 100644
 +    for (i = 0; i < s_uq_count; i++)
 +        if (!transform_vertex(s_uq_index[i], &s_uq_out[i]))
 +            return 0;
++        else if (s_uq_convert)
++            uq_convert(i);
 +
-+    for (i = 0; i < n; i++)
++    s_bshared = s_uq_convert;
++    s_bvn = s_uq_count;
++    for (i = 0; i < n && (!s_bshared || i < 4); i++)
 +        s_xf[i] = s_uq_out[s_uq_of[i]];
 +    return 1;
++}
++
++/* One triangle of the batch, by position in its index list. */
++static void xf_emit(uint32_t i, uint32_t j, uint32_t k)
++{
++    uint32_t a, b, c;
++
++    if (!s_bshared) {
++        raster_xf_clipped(&s_xf[i], &s_xf[j], &s_xf[k]);
++        return;
++    }
++    a = s_uq_of[i]; b = s_uq_of[j]; c = s_uq_of[k];
++    if (s_uq_in[a] && s_uq_in[b] && s_uq_in[c]) {
++        const Nv2aVertex *p = &s_bverts[a], *q = &s_bverts[b], *r = &s_bverts[c];
++        float area = (q->x - p->x) * (r->y - p->y) - (q->y - p->y) * (r->x - p->x);
++        if (area == 0.0f || area != area) {
++            s_gpu.xf_degenerate++;
++            return;
++        }
++        if (s_bcount + 3 > NV_BACKEND_MAX_VERTS)
++            return;
++        s_bidx[s_bcount++] = a;
++        s_bidx[s_bcount++] = b;
++        s_bidx[s_bcount++] = c;
++        return;
++    }
++    raster_xf_clipped(&s_uq_out[a], &s_uq_out[b], &s_uq_out[c]);
 +}
 +
  static void raster_batch_program(void)
@@ -1238,31 +1503,68 @@ index fa82d87..d2b40a3 100644
      xf_set_viewport();
      {
          const VertexAttr *tc = texcoord_attr();
-@@ -3751,8 +3978,12 @@ static void raster_batch_program(void)
+@@ -3719,31 +4096,31 @@ static void raster_batch_program(void)
+     switch (s_gpu.prim) {
+     case NV_PRIM_TRIANGLES:
+         for (i = 0; i + 2 < n; i += 3)
+-            raster_xf_clipped(&s_xf[i], &s_xf[i+1], &s_xf[i+2]);
++            xf_emit(i, i+1, i+2);
+         break;
+     case NV_PRIM_TRIANGLE_STRIP:
+         for (i = 0; i + 2 < n; i++) {
+             if ((i & 1) && strip_alt_winding())
+-                raster_xf_clipped(&s_xf[i+1], &s_xf[i], &s_xf[i+2]);
++                xf_emit(i+1, i, i+2);
+             else
+-                raster_xf_clipped(&s_xf[i], &s_xf[i+1], &s_xf[i+2]);
++                xf_emit(i, i+1, i+2);
+         }
+         break;
+     case NV_PRIM_TRIANGLE_FAN:
+     case NV_PRIM_POLYGON:
+         for (i = 1; i + 1 < n; i++)
+-            raster_xf_clipped(&s_xf[0], &s_xf[i], &s_xf[i+1]);
++            xf_emit(0, i, i+1);
+         break;
+     case NV_PRIM_QUADS:
+         for (i = 0; i + 3 < n; i += 4) {
+-            raster_xf_clipped(&s_xf[i], &s_xf[i+1], &s_xf[i+2]);
+-            raster_xf_clipped(&s_xf[i], &s_xf[i+2], &s_xf[i+3]);
++            xf_emit(i, i+1, i+2);
++            xf_emit(i, i+2, i+3);
+         }
+         break;
+     case NV_PRIM_QUAD_STRIP:
+         for (i = 0; i + 3 < n; i += 2) {
+-            raster_xf_clipped(&s_xf[i], &s_xf[i+1], &s_xf[i+3]);
+-            raster_xf_clipped(&s_xf[i], &s_xf[i+3], &s_xf[i+2]);
++            xf_emit(i, i+1, i+3);
++            xf_emit(i, i+3, i+2);
+         }
+         break;
+     default:
+@@ -3751,8 +4128,9 @@ static void raster_batch_program(void)
      }
      /* The batch's triangles, all at once (see xf_queue_push). */
      xf_queue_flush();
 -    if (backend_draws())
 -        backend_flush(!s_xf_no_tex);
 +    if (backend_draws()) {
-+        static int no_rc = -1;
-+        if (no_rc < 0)
-+            no_rc = getenv("RECOMP_NO_COMBINERS") != NULL;
-+        backend_flush(!s_xf_no_tex, s_gpu.rc_seen && !no_rc);
++        backend_flush(!s_xf_no_tex, backend_wants_rc());
 +    }
  }
  
  static void raster_batch(void)
-@@ -3835,7 +4066,7 @@ static void raster_batch(void)
+@@ -3835,7 +4213,7 @@ static void raster_batch(void)
          break;                             /* points and lines: not yet */
      }
      if (backend_draws())
 -        backend_flush(textured);
-+        backend_flush(textured, 0);
++        backend_flush(textured, backend_wants_rc());
  
      if (s_gpu.tris_drawn && (s_gpu.tris_drawn % 500) == 0)
          fprintf(stderr, "  [GPU] %u triangles rasterised\n", s_gpu.tris_drawn);
-@@ -3881,15 +4112,23 @@ static void frame_trace_flip(void)
+@@ -3881,15 +4259,23 @@ static void frame_trace_flip(void)
          return;
      }
      if (s_ftrace == 2) {

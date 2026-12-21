@@ -30,8 +30,8 @@ follows it now; `tests/nv2a_pb_walk` covers both ways and the ring wrap.
 | Sound volume, surround and key remapping in a menu | F10 menu: volume (live), Stereo / Surround 5.1 (next start), Keyboard controls page |
 | Game Bar recording shows the game in a corner | Process is now DPI-aware (per-monitor v2). Confirm with a recording on a scaled display |
 | Game sometimes crashes when loading | The 2026-12-21 log shows a **freeze**, not a crash: hub -> `sundial1`, no frame again, no crash report. The stall reporter now logs the game thread's call chain after 20 s without a frame (`[STALL]`); needs that log from the next freeze |
-| Quit to Menu does nothing | Not reproduced; needs where it was tried and the log |
-| Water particles on the UI are black | Needs a screenshot. Suspect: G8B8 particles on pre-transformed (UI) draws, which skip the combiners and get the dimmed `[effects]` grey |
+| Quit to Menu does nothing | The confirm screen starts on No (red X), so A twice cancels. Up, then A quits to the title: 5 of 6 tries. Once it resumed the level instead; cause unknown |
+| Water particles are black | Fixed (seen as black rings in `fish_pond` and `ruins`): they are a bump map that distorts the picture behind them, which was drawn as a plain texture. Confirm by play that these were the particles meant |
 | Hub doors open but their texture stays | Needs a screenshot |
 
 ## Other open items
@@ -39,28 +39,35 @@ follows it now; `tests/nv2a_pb_walk` covers both ways and the ring wrap.
 - **Painting depth fighting** (starting room of Timberdale). Depth offset was
   added and the game does use it (factor -0.25, units -1). Not yet confirmed by
   play.
-- **60 fps is not reached.** Heavy scenes near the start of the tutorial ran
-  at about 37-40 flips/s (from about 10), lighter ones at 55-60. Likely next
-  steps: run vertex programs on the graphics card, and let the game run ahead
-  of the renderer.
-- **Intermittent crash in DirectSound's DoWork** (`sub_001B56DE` list walk):
-  two causes. (1) The game's worker thread calls a method that increments
-  `[edi+4]` with `edi` = an imported kernel address (`0xFE000198`); on the
-  console that is harmless, here it was unmapped. A zeroed page now backs
-  `0xFE000000` (`main.c`). (2) A race: the game thread frees a stream while
-  DoWork still has it queued (garbage links, crash in `sub_001B17C0`).
-  `RECOMP_GUEST_CPUS=one` is now the default: 12 clean 45 s starts in a row,
-  against about 1 crash in 5 before. Not yet confirmed over long play in
-  Timberdale; if it still crashes there, try `RECOMP_GUEST_LOCK=1`.
+- **Speed.** Batches now go to the graphics card as indexed triangles, each
+  distinct vertex once. The opening of `ac1` went from about 42 to 98 flips/s on
+  an RTX 3080 machine; not measured on the ThinkPad. The game thread still
+  spends about two thirds of its time waiting in `sub_00191BD0` for the
+  executor. Next steps: let it run ahead, or vertex programs on the card.
+- **Intermittent crash in DirectSound's DoWork** (`sub_001B56DE` list walk).
+  (1) An imported kernel address written through (`0xFE000198`): a zeroed page
+  backs it (`main.c`). (2) A race: the game thread frees a stream while DoWork,
+  which runs as a DPC, still has it queued. `RECOMP_GUEST_CPUS=one` only made
+  it rarer (one crash in a sweep of about 100 level loads). The default is now
+  `RECOMP_DISPATCH_GATE=1`, which keeps DPCs and raised threads from running
+  beside each other. Test boots: 1 crash in 44 with neither, 0 in 64 with the
+  gate, then 0 in a sweep of 104 levels. Not yet tried over hours of play.
 - **A freeze with VSync off**, cause unknown, and one crash in the game's
   sound code in the same mode. Keep `vsync=1`.
-- **Not modelled:** bump-env and dot-product texture modes, cube maps
-  (sampled as 2D), depth textures (read as white). Pre-transformed batches
-  still draw as stage 0 x vertex colour.
-- **Mipmaps** stored by the game are ignored, so distant DXT textures may
-  shimmer.
+- **Not modelled:** dot-product texture modes and cube maps (sampled as 2D);
+  no level uses either in the first seconds after loading. Bump-env, shadow
+  maps and the game's own mip levels are done.
+- **`w6_minigame_fighthar` crashes when booted directly** (null object in
+  `sub_00164F30`): the arena expects a match set up from the menu. Not tried
+  through the menu.
+- **`tests/nv2a_vsh` does not link**: its decoded test calls
+  `vsh_run_fields` / `vsh_run_decoded`, which the interpreter no longer has
+  since the v0.19 merge. The other graphics and interrupt tests pass.
 - **Linux and R36S:** the OpenGL ES renderer is unchanged and nothing here
   has been compiled on Linux. See `r36s-optimization.md`.
+
+- **Game speed** does not depend on the frame rate: the same 1.5 s walk covers
+  the same distance at 60 and at about 144 flips/s.
 
 ## What was changed
 
@@ -77,6 +84,8 @@ follows it now; `tests/nv2a_pb_walk` covers both ways and the ring wrap.
 | Flickering decals | Depth offset ignored | `depth_offset` |
 | Level too bright, then objects black | Stage 3 read as white; sampled, its 4x4 white texture used border addressing with a black border | Stage 3 sampled by default; white sampler border |
 | Dialog text past its box | Window clip (scissor) ignored | `window_clip` in the executor, `draw_rasterizer` in the back end |
+| Black water rings, no shadows | Bump-env stages gave black; depth textures read as white | Both in the generated shaders (`nv2a_d3d11_backend.c`) |
+| Glowing particles dimmed, UI draws miscoloured | G8B8 decoded as a dimmed grey; pre-transformed batches skipped the combiners | Decoded as the hardware does; combiners on every batch. `[effects]` smoke settings now only matter with the combiners off (F8) |
 | Centre speech in the left speaker only, LFE in the right only | Stereo fold took even mixbins left, odd right | Speaker bins 0-5 folded as a receiver would; 5.1 output optional |
 
 Toolkit changes live in `patches/xboxrecomp-local-changes.patch`: the diff
@@ -108,6 +117,11 @@ git diff e71693b -- . ':!src/game' > ../patches/xboxrecomp-local-changes.patch
 | `VEXX_GPU_SCISSOR=0` | Ignore the game's window clip (scissor) |
 | `RECOMP_STALL_SECS=N` | Log the game thread's call chain after N s without a frame (default 20, 0 off) |
 | `RECOMP_AUDIO_SURROUND=1` | 5.1 output and surround reported to the game (`[audio] output=surround`) |
+
+To start in any level, copy the game folder and overwrite the string
+`$\Data\Levels\frontend\MemoryCard\Begin\Begin.atr` in the copy's `default.xbe`
+with `$\` and a path from `Game.txt` (zero-terminated, no longer than the
+original), then point `VEXX_GAME_DIR` at it. Pause does not work this way.
 
 Log lines worth looking for: `[PBDIAG]` and `segment walk left guest RAM`
 mean the command reader lost its place. `[PB] ring wrap` is normal.

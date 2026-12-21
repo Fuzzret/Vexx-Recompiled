@@ -30,7 +30,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Clone XboxRecomp at the pinned commit and apply the patch
         run: |
-          pin=$(grep -oE 'f0f8a461496a4f23d9b0aeaa284b8d70ba7ab82b' README.md | head -1)
+          pin=$(grep -oE 'e71693bb389e604cefd2f39dc35cc18b1a8ff5c2' README.md | head -1)
           git clone https://github.com/sp00nznet/xboxrecomp.git xboxrecomp
           git -C xboxrecomp checkout "$pin"
           git -C xboxrecomp apply --ignore-whitespace ../patches/xboxrecomp-local-changes.patch

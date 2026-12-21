@@ -413,9 +413,14 @@ static void set_default_env(void)
         /* The console has one CPU and DirectSound's worker thread relies on it:
          * DoWork pops streams off a list that the game thread frees from. On
          * two host cores that raced (a freed stream still queued, garbage
-         * links, a crash in sub_001B17C0 / sub_001B1A20). One core: 12 of 12
-         * clean starts; without it about 1 in 5 crashed. */
-        { "RECOMP_GUEST_CPUS", "one" },
+         * links, a crash in sub_001B17C0 / sub_001B1A20). DoWork runs as a DPC,
+         * so what has to hold is the console's rule for one: nothing else at
+         * DISPATCH_LEVEL runs beside it. The toolkit's gate enforces that and
+         * leaves the threads on their own cores. Pinning every guest thread
+         * to one core (RECOMP_GUEST_CPUS=one, the default before) only made
+         * the race rarer -- it still crashed once in 100 level loads -- and
+         * was slower. With the gate: 64 of 64 clean. */
+        { "RECOMP_DISPATCH_GATE", "1" },
         /* The executor's status report: hundreds of lines, written on the
          * thread that draws. Every 10 s by default, which is a regular
          * hitch in play; hourly here. Set it lower to debug. */

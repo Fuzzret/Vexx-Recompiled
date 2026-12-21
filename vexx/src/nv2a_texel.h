@@ -58,6 +58,10 @@ static uint64_t hash64(const uint32_t *p, size_t n)
     return hash_bytes((const uint8_t *)p, n * 4);
 }
 
+#ifndef VEXX_G8B8_LITERAL
+#define VEXX_G8B8_LITERAL 0
+#endif
+
 /* The linear format a swizzled one stores texels as (pb_exec's linear_twin). */
 static uint32_t lin_twin(uint32_t f)
 {
@@ -129,12 +133,17 @@ static inline uint32_t texel(uint32_t lf, const uint8_t *p, uint32_t i)
      * mask, drawn untextured it was a white square. Taken literally (xemu's
      * R=1, A=G) it came out far too bright and opaque, because the combiners
      * that dim it are not modelled; so it is grey, with alpha from G*B,
-     * scaled by [effects] smoke_brightness / smoke_opacity.
+     * scaled by [effects] smoke_brightness / smoke_opacity. A back end that
+     * runs the combiners defines VEXX_G8B8_LITERAL and gets the hardware's
+     * reading instead, B G B G as R G B A (xemu's swizzle for this format);
+     * the grey one would dim the smoke a second time.
      * R8B8 gives R and B, with G and alpha from R. */
     case 0x17: {                         /* G8B8: grey smoke, alpha from both */
         uint32_t g, b, c, a;
         t = ((const uint16_t *)p)[i];
         g = t >> 8; b = t & 0xFF;
+        if (VEXX_G8B8_LITERAL)
+            return (g << 24) | (b << 16) | (g << 8) | b;
         c = (g + b) / 2 * (uint32_t)s_smoke_bright / 100;
         a = g * b / 255 * (uint32_t)s_smoke_opacity / 100;
         return (a << 24) | (c << 16) | (c << 8) | c;

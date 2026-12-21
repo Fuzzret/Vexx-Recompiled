@@ -314,6 +314,20 @@ void recomp_icall_not_code_log(uint32_t va)
                     "(null or wild function pointer, at call #%llu)\n",
             va, (unsigned long long)hits[i],
             (unsigned long long)g_icall_count);
+    /* Who called: the return address is on top of the guest stack, the
+     * callers' below it (with some stale values between). */
+    {
+        uint32_t k, shown = 0, v;
+        fprintf(stderr, "[ICALL]   called from:");
+        for (k = 0; k < 400 && shown < 14; k++) {
+            v = vexx_guest_rd32(g_esp + k * 4);
+            if (v >= 0x11000u && v < 0x1FE000u) {
+                fprintf(stderr, " %08X", v);
+                shown++;
+            }
+        }
+        fprintf(stderr, "\n");
+    }
     fflush(stderr);
 }
 
