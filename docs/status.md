@@ -21,6 +21,19 @@ JUMP to it, with the buffer's last word patched to JUMP back
 dropped everything up to the next kick. `pb_jump_back` in `nv2a_pb_scan.c`
 follows it now; `tests/nv2a_pb_walk` covers both ways and the ring wrap.
 
+## Playtest list (2026-12-21)
+
+| Report | State |
+|---|---|
+| Scrolling message text and button prompts run outside the dialog border | Probably fixed: the game sets a scissor (`SET_WINDOW_CLIP_*`) that nothing modelled; it is now applied. Confirm by play |
+| No Quit to Desktop | F10 menu: Quit to desktop (Enter twice) |
+| Sound volume, surround and key remapping in a menu | F10 menu: volume (live), Stereo / Surround 5.1 (next start), Keyboard controls page |
+| Game Bar recording shows the game in a corner | Process is now DPI-aware (per-monitor v2). Confirm with a recording on a scaled display |
+| Game sometimes crashes when loading | The 2026-12-21 log shows a **freeze**, not a crash: hub -> `sundial1`, no frame again, no crash report. The stall reporter now logs the game thread's call chain after 20 s without a frame (`[STALL]`); needs that log from the next freeze |
+| Quit to Menu does nothing | Not reproduced; needs where it was tried and the log |
+| Water particles on the UI are black | Needs a screenshot. Suspect: G8B8 particles on pre-transformed (UI) draws, which skip the combiners and get the dimmed `[effects]` grey |
+| Hub doors open but their texture stays | Needs a screenshot |
+
 ## Other open items
 
 - **Painting depth fighting** (starting room of Timberdale). Depth offset was
@@ -63,13 +76,18 @@ follows it now; `tests/nv2a_pb_walk` covers both ways and the ring wrap.
 | Hitch every 10 s | Toolkit status report on the drawing thread | Hourly by default (`RECOMP_PB_REPORT_MS`) |
 | Flickering decals | Depth offset ignored | `depth_offset` |
 | Level too bright, then objects black | Stage 3 read as white; sampled, its 4x4 white texture used border addressing with a black border | Stage 3 sampled by default; white sampler border |
+| Dialog text past its box | Window clip (scissor) ignored | `window_clip` in the executor, `draw_rasterizer` in the back end |
+| Centre speech in the left speaker only, LFE in the right only | Stereo fold took even mixbins left, odd right | Speaker bins 0-5 folded as a receiver would; 5.1 output optional |
 
-Toolkit changes live in `patches/xboxrecomp-local-changes.patch`. After
-editing `xboxrecomp/`, regenerate it:
+Toolkit changes live in `patches/xboxrecomp-local-changes.patch`: the diff
+from upstream v0.19.0 (`e71693b`), without the generated code. The Vexx
+changes are committed in the `xboxrecomp/` clone, so a plain `git diff` there
+gives only the newest edits. After editing `xboxrecomp/`, regenerate it (Git
+Bash, so the bytes are kept as they are):
 
 ```
 cd xboxrecomp
-git diff > ../patches/xboxrecomp-local-changes.patch
+git diff e71693b -- . ':!src/game' > ../patches/xboxrecomp-local-changes.patch
 ```
 
 ## Switches for debugging
@@ -87,6 +105,9 @@ git diff > ../patches/xboxrecomp-local-changes.patch
 | `RECOMP_FRAME_TRACE_RUN=N` | Trace N frames in a row each time the file appears |
 | `RECOMP_FRAME_TRACE_METHODS=1` | Also log every method of a traced frame |
 | `RECOMP_VBLANK_HZ=N` | Guest vblank rate, default 60 (experiment only) |
+| `VEXX_GPU_SCISSOR=0` | Ignore the game's window clip (scissor) |
+| `RECOMP_STALL_SECS=N` | Log the game thread's call chain after N s without a frame (default 20, 0 off) |
+| `RECOMP_AUDIO_SURROUND=1` | 5.1 output and surround reported to the game (`[audio] output=surround`) |
 
 Log lines worth looking for: `[PBDIAG]` and `segment walk left guest RAM`
 mean the command reader lost its place. `[PB] ring wrap` is normal.

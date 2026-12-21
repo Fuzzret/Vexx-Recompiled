@@ -40,8 +40,13 @@ launched by double-clicking. Anything set in the environment still wins, and
 The keyboard plays as an Xbox pad on port 1, and a real pad works at the same
 time. Defaults: Enter = Start, Backspace = Back, Z/X/C/V = A/B/X/Y, Q/E =
 White/Black, 1/3 = triggers, WASD = left stick, IJKL = right stick, arrows =
-D-pad, Shift/Ctrl = stick clicks. F10 opens the graphics menu, F11 or Alt+Enter
-toggles fullscreen.
+D-pad, Shift/Ctrl = stick clicks. F11 or Alt+Enter toggles fullscreen.
+
+F10 opens the settings menu: graphics, sound volume, stereo or surround 5.1
+output (applies at the next start), a **Keyboard controls** page and **Quit to
+desktop** (press Enter twice). On the controls page, Enter sets a control's key
+(press the new key or mouse button), Right adds another key, Del clears it.
+Changes apply at once and are saved to the ini.
 
 Everything is in `vexx_settings.ini` beside `Vexx.exe` (written with the
 defaults on first run, and added to an older file at the next start):
@@ -69,6 +74,11 @@ toggle=F7
 [controls]
 remap=a=b,b=a
 invert=right_y
+
+; volume: 0-100. output: stereo or surround (5.1; read at start).
+[audio]
+volume=100
+output=stereo
 ```
 
 Controls: `dpad_up dpad_down dpad_left dpad_right start back left_thumb
@@ -79,7 +89,8 @@ left/right right_stick_up/down/left/right`. Keys: `A`-`Z`, `0`-`9`, `F1`-`F12`,
 such as `Comma` or `Semicolon`, and `Mouse1`-`Mouse5`. A name the game does
 not understand is reported in `vexx_stderr.txt`. The window must have focus;
 the mouse is only captured while it does. The same bindings can be set with
-environment variables, e.g. `RECOMP_KEY_A="Space"`, which win over the ini.
+environment variables, e.g. `RECOMP_KEY_A="Space"`, which win over the ini at start (a
+change made in the F10 menu replaces them for that run).
 (Windows only for now: the Linux build still uses its fixed keys.)
 
 ## Linux and the R36S (work in progress)

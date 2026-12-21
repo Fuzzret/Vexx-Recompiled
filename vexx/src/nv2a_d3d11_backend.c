@@ -78,7 +78,9 @@ static ID3D11Buffer          *s_cb;
 static ID3D11Buffer          *s_vb;
 static UINT                   s_vb_cap;          /* vertices */
 static ID3D11RasterizerState *s_rs;
-static int                    s_failed;          /* setup failed: draw nothing */
+static ID3D11RasterizerState *s_rs_scissor;      /* s_rs with the scissor test on */
+static int                    s_scissor;         /* VEXX_GPU_SCISSOR (default on) */
+static int                    s_failed;         /* setup failed: draw nothing */
 static int                    s_ready;           /* device, shaders and states all built */
 static int                    s_cull;            /* VEXX_GPU_CULL */
 static int                    s_point;           /* VEXX_GPU_FILTER=point */
@@ -148,6 +150,13 @@ static int  s_mouse_look;                  /* [mouse] look */
 static int  s_mouse_sens = 100;            /* [mouse] sensitivity, percent */
 static int  s_mouse_invert_y;              /* [mouse] invert_y */
 static char s_mouse_toggle[16] = "F7";     /* [mouse] toggle: key that grabs / frees the mouse */
+
+/* [audio]: master volume (percent, applied live) and the speaker layout
+ * (stereo, or surround: 5.1 output and the console reporting surround to the
+ * game; read at start). */
+static int  s_volume = 100;
+static int  s_surround;
+extern void xa2_set_volume(float volume);     /* xboxrecomp src/apu */
 
 static const char *aspect_name(int a)
 {
@@ -236,6 +245,15 @@ static void settings_load(void)
     GetPrivateProfileStringA("controls", "remap", "", s_pad_remap, sizeof s_pad_remap, s_ini);
     GetPrivateProfileStringA("controls", "invert", "", s_pad_invert, sizeof s_pad_invert, s_ini);
     keys_load();
+    s_volume = clampi(GetPrivateProfileIntA("audio", "volume", s_volume, s_ini), 0, 100);
+    GetPrivateProfileStringA("audio", "output", "stereo", buf, sizeof buf, s_ini);
+    s_surround = !strcmp(buf, "surround");
+    if ((int)GetPrivateProfileIntA("audio", "volume", -1, s_ini) < 0) {   /* older ini: add the keys */
+        char v[16];
+        snprintf(v, sizeof v, "%d", s_volume);
+        WritePrivateProfileStringA("audio", "volume", v, s_ini);
+        WritePrivateProfileStringA("audio", "output", s_surround ? "surround" : "stereo", s_ini);
+    }
     s_smoke_bright  = clampi(GetPrivateProfileIntA("effects", "smoke_brightness", s_smoke_bright, s_ini), 0, 100);
     s_smoke_opacity = clampi(GetPrivateProfileIntA("effects", "smoke_opacity", s_smoke_opacity, s_ini), 0, 100);
     /* GetPrivateProfileIntA returns UINT: a missing key comes back as
@@ -288,6 +306,10 @@ static void settings_apply_env(void)
      * flag would draw 16:9 into a 4:3 box and look squeezed. */
     if (!getenv("RECOMP_VIDEO_WIDESCREEN"))
         _putenv_s("RECOMP_VIDEO_WIDESCREEN", s_set.aspect == ASPECT_4_3 ? "0" : "1");
+    /* Read by the audio device (5.1 voice), the DSP stage (speaker bins) and
+     * the kernel (the console's audio setting), all at their start. */
+    if (s_surround && !getenv("RECOMP_AUDIO_SURROUND"))
+        _putenv_s("RECOMP_AUDIO_SURROUND", "1");
 }
 
 static void settings_save(void)
@@ -302,6 +324,8 @@ static void settings_save(void)
     snprintf(v, sizeof v, "%d", s_set.fullscreen);   WritePrivateProfileStringA("display", "fullscreen", v, s_ini);
     snprintf(v, sizeof v, "%d", s_set.window_scale); WritePrivateProfileStringA("display", "window_scale", v, s_ini);
     WritePrivateProfileStringA("display", "aspect", aspect_name(s_set.aspect), s_ini);
+    snprintf(v, sizeof v, "%d", s_volume);        WritePrivateProfileStringA("audio", "volume", v, s_ini);
+    WritePrivateProfileStringA("audio", "output", s_surround ? "surround" : "stereo", s_ini);
     snprintf(v, sizeof v, "%d", s_smoke_bright);  WritePrivateProfileStringA("effects", "smoke_brightness", v, s_ini);
     snprintf(v, sizeof v, "%d", s_smoke_opacity); WritePrivateProfileStringA("effects", "smoke_opacity", v, s_ini);
     /* remap: target=source pairs, e.g. "a=b,b=a" swaps A and B. Names: a b x y
@@ -484,6 +508,9 @@ static int device_setup(void)
         rd.CullMode = D3D11_CULL_NONE;     /* culled per triangle on the CPU */
         rd.DepthClipEnable = FALSE;        /* window z is the title's, unclipped */
         ID3D11Device_CreateRasterizerState(s_dev, &rd, &s_rs);
+        rd.ScissorEnable = TRUE;           /* the title's window clip (draw_state) */
+        ID3D11Device_CreateRasterizerState(s_dev, &rd, &s_rs_scissor);
+        s_scissor = !((e = getenv("VEXX_GPU_SCISSOR")) && e[0] == '0');
     }
     if (!s_cb || !s_rs) {
         fprintf(stderr, "[GPU11] constant buffer / rasterizer state failed\n");
@@ -1372,6 +1399,46 @@ static Target *bind_target(const Nv2aSurface *s, const Nv2aRenderState *r,
     return t;
 }
 
+/* Rasterizer state for a draw into `t`: with the title's window clip as the
+ * scissor when it set one. Message boxes scroll their text under a clip, and
+ * without it the text and button prompts ran past the box's border. */
+static void draw_rasterizer(const Nv2aRenderState *r, const Target *t)
+{
+    D3D11_RECT rc;
+    uint32_t sc;
+
+    if (!s_scissor || !s_rs_scissor || !r || !r->scissor_enable) {
+        ID3D11DeviceContext_RSSetState(s_ctx, s_rs);
+        return;
+    }
+    sc = t->scale ? t->scale : 1;
+    rc.left   = (LONG)(r->scissor_x0 * sc);
+    rc.top    = (LONG)(r->scissor_y0 * sc);
+    rc.right  = (LONG)(r->scissor_x1 * sc);
+    rc.bottom = (LONG)(r->scissor_y1 * sc);
+    if (rc.right > (LONG)t->rw) rc.right = (LONG)t->rw;
+    if (rc.bottom > (LONG)t->rh) rc.bottom = (LONG)t->rh;
+    if (rc.left > rc.right) rc.left = rc.right;
+    if (rc.top > rc.bottom) rc.top = rc.bottom;
+    {   /* the first few distinct clips, for the log */
+        static uint32_t seen[8][4];
+        static int nseen;
+        int k;
+        for (k = 0; k < nseen; k++)
+            if (seen[k][0] == r->scissor_x0 && seen[k][1] == r->scissor_y0
+                && seen[k][2] == r->scissor_x1 && seen[k][3] == r->scissor_y1) break;
+        if (k == nseen && nseen < 8) {
+            seen[nseen][0] = r->scissor_x0; seen[nseen][1] = r->scissor_y0;
+            seen[nseen][2] = r->scissor_x1; seen[nseen][3] = r->scissor_y1;
+            nseen++;
+            fprintf(stderr, "[GPU11] window clip %u,%u - %u,%u on a %ux%u surface\n",
+                    r->scissor_x0, r->scissor_y0, r->scissor_x1, r->scissor_y1, t->w, t->h);
+        }
+    }
+    ID3D11DeviceContext_RSSetState(s_ctx, s_rs_scissor);
+    ID3D11DeviceContext_RSSetScissorRects(s_ctx, 1, &rc);
+}
+
 /* ---- port window: input, fullscreen, settings overlay, present -------- */
 
 /* The toolkit's key table (src/input/keyboard.c), fed exactly as its own
@@ -1391,8 +1458,96 @@ static RECT                    s_win_rect;
 static LARGE_INTEGER           s_next_frame;
 static int                     s_pending_targets, s_pending_tex;
 
-enum { M_RES, M_FILTER, M_VSYNC, M_FPS, M_FULL, M_WSIZE, M_ASPECT, M_CLOSE, M_COUNT };
+enum { M_RES, M_FILTER, M_VSYNC, M_FPS, M_FULL, M_WSIZE, M_ASPECT,
+       M_VOLUME, M_AUDIO, M_CONTROLS, M_CLOSE, M_QUIT, M_COUNT };
 static int s_menu_open, s_menu_sel, s_menu_dirty = 1;
+
+/* The controls page: one row per Xbox control, then these. */
+enum { C_DIAG = INPUT_CONTROL_COUNT, C_RESET, C_BACK, C_COUNT };
+#define C_ROWS 12                       /* rows shown at once; the list scrolls */
+static int s_page;                      /* 0 settings, 1 controls */
+static int s_ctl_sel, s_ctl_top;
+static int s_bind_wait = -1;            /* control waiting for a key, else -1 */
+static int s_bind_add;                  /* ...to add to its keys rather than replace them */
+static int s_quit_armed;                /* "Quit to desktop" pressed once */
+
+static const char *const k_ctl_label[INPUT_CONTROL_COUNT] = {
+    "D-pad up", "D-pad down", "D-pad left", "D-pad right",
+    "Start", "Back", "Left stick click", "Right stick click",
+    "A", "B", "X", "Y", "Black", "White", "Left trigger", "Right trigger",
+    "Left stick up", "Left stick down", "Left stick left", "Left stick right",
+    "Right stick up", "Right stick down", "Right stick left", "Right stick right",
+};
+
+/* Leave now, as closing the window does. */
+static void app_quit(void)
+{
+    fprintf(stderr, "[GPU11] quit from the menu: exiting\n");
+    fflush(stdout);
+    fflush(stderr);
+    TerminateProcess(GetCurrentProcess(), 0);
+}
+
+/* Hand control c's keys to the input layer now and keep them in the ini. */
+static void key_apply(int c)
+{
+    const char *name = xbox_InputMap_ControlName(c);
+    char var[48] = "RECOMP_KEY_";
+    size_t n = strlen(var), i;
+    if (!name) return;
+    for (i = 0; name[i] && n + 1 < sizeof var; i++)
+        var[n++] = (char)(name[i] >= 'a' && name[i] <= 'z' ? name[i] - 32 : name[i]);
+    var[n] = 0;
+    _putenv_s(var, s_keys[c]);
+    settings_path();
+    WritePrivateProfileStringA("keys", name, s_keys[c], s_ini);
+    xbox_InputKeyboardReload();
+}
+
+/* The key (or mouse button) vk pressed for the control s_bind_wait. */
+static void key_bind(int vk)
+{
+    int c = s_bind_wait;
+    const char *kn = xbox_InputMap_KeyName(vk);
+    s_bind_wait = -1;
+    s_menu_dirty = 1;
+    if (c < 0 || c >= INPUT_CONTROL_COUNT || !kn) return;
+    if (s_bind_add && strcmp(s_keys[c], "none") && s_keys[c][0]) {
+        InputBindings b;
+        memset(&b, 0, sizeof b);
+        xbox_InputMap_BindingsParse(&b, c, s_keys[c]);
+        if (b.count[c] < INPUT_BINDINGS_PER_CONTROL) {
+            int k, have = 0;
+            for (k = 0; k < b.count[c]; k++) if (b.key[c][k] == vk) have = 1;
+            if (!have) b.key[c][b.count[c]++] = (uint8_t)vk;
+        }
+        if (!xbox_InputMap_BindingsFormat(&b, c, s_keys[c], sizeof s_keys[c]))
+            snprintf(s_keys[c], sizeof s_keys[c], "%s", kn);
+    } else {
+        snprintf(s_keys[c], sizeof s_keys[c], "%s", kn);
+    }
+    key_apply(c);
+}
+
+static void keys_reset_all(void)
+{
+    char def[INPUT_CONTROL_COUNT][64];
+    int c;
+    keys_defaults(def);
+    for (c = 0; c < INPUT_CONTROL_COUNT; c++) {
+        snprintf(s_keys[c], sizeof s_keys[c], "%s", def[c]);
+        key_apply(c);
+    }
+}
+
+static void key_diag_toggle(void)
+{
+    snprintf(s_key_diag, sizeof s_key_diag, "%s", strcmp(s_key_diag, "full") ? "full" : "round");
+    _putenv_s("RECOMP_KEY_DIAGONAL", s_key_diag);
+    settings_path();
+    WritePrivateProfileStringA("keys", "diagonal", s_key_diag, s_ini);
+    xbox_InputKeyboardReload();
+}
 
 /* Window width for one step of window_scale: 640 for 4:3, 853 for 16:9. */
 static int window_unit_w(void) { return s_set.aspect == ASPECT_16_9 ? 853 : 640; }
@@ -1478,6 +1633,13 @@ static void menu_change(int item, int dir)
         s_set.aspect = (s_set.aspect + ASPECT_COUNT + dir) % ASPECT_COUNT;
         if (!s_set.fullscreen) win_apply_size();   /* 16:9 widens the window */
         break;
+    case M_VOLUME:
+        s_volume = clampi(s_volume + dir * 10, 0, 100);
+        xa2_set_volume(s_volume / 100.0f);
+        break;
+    case M_AUDIO:
+        s_surround = !s_surround;
+        break;
     default:
         return;
     }
@@ -1503,12 +1665,87 @@ static void menu_line(int item, char *buf, size_t n)
                             window_unit_w() * s_set.window_scale, 480 * s_set.window_scale); break;
     case M_ASPECT: snprintf(buf, n, "Aspect ratio       < %s >", s_set.aspect == ASPECT_STRETCH ? "Stretch to window"
                                      : s_set.aspect == ASPECT_16_9 ? "16:9 (next start)" : "4:3"); break;
+    case M_VOLUME: snprintf(buf, n, "Sound volume       < %d%% >", s_volume); break;
+    case M_AUDIO: {
+        const char *now = getenv("RECOMP_AUDIO_SURROUND");
+        int live = now && *now && *now != '0';
+        snprintf(buf, n, "Sound output       < %s >%s", s_surround ? "Surround 5.1" : "Stereo",
+                 live != s_surround ? "  (next start)" : "");
+        break;
+    }
+    case M_CONTROLS: snprintf(buf, n, "Keyboard controls..."); break;
+    case M_QUIT:   snprintf(buf, n, s_quit_armed ? "Quit to desktop?  Enter again to quit"
+                                                 : "Quit to desktop"); break;
     default:       snprintf(buf, n, "Close"); break;
     }
 }
 
+static void ctl_line(int item, char *buf, size_t n)
+{
+    if (item < INPUT_CONTROL_COUNT) {
+        if (item == s_bind_wait)
+            snprintf(buf, n, "%-18s %s", k_ctl_label[item], s_bind_add ? "add: press a key..." : "press a key...");
+        else
+            snprintf(buf, n, "%-18s %s", k_ctl_label[item], s_keys[item]);
+    } else if (item == C_DIAG) {
+        snprintf(buf, n, "%-18s < %s >", "Stick diagonals", strcmp(s_key_diag, "full") ? "Round" : "Full");
+    } else if (item == C_RESET) {
+        snprintf(buf, n, "Reset all keys to the defaults");
+    } else {
+        snprintf(buf, n, "Back");
+    }
+}
+
+static void ctl_key(WPARAM vk)
+{
+    switch (vk) {
+    case VK_UP:   s_ctl_sel = (s_ctl_sel + C_COUNT - 1) % C_COUNT; break;
+    case VK_DOWN: s_ctl_sel = (s_ctl_sel + 1) % C_COUNT; break;
+    case VK_PRIOR: s_ctl_sel = s_ctl_sel >= C_ROWS ? s_ctl_sel - C_ROWS : 0; break;
+    case VK_NEXT:  s_ctl_sel = s_ctl_sel + C_ROWS < C_COUNT ? s_ctl_sel + C_ROWS : C_COUNT - 1; break;
+    case VK_RETURN:
+    case VK_SPACE:
+    case VK_RIGHT:
+        if (s_ctl_sel < INPUT_CONTROL_COUNT) {
+            s_bind_wait = s_ctl_sel;
+            s_bind_add = vk == VK_RIGHT;
+            xbox_InputKeysClear();
+        } else if (s_ctl_sel == C_DIAG) {
+            key_diag_toggle();
+        } else if (s_ctl_sel == C_RESET && vk != VK_RIGHT) {
+            keys_reset_all();
+        } else if (s_ctl_sel == C_BACK && vk != VK_RIGHT) {
+            s_page = 0;
+        }
+        break;
+    case VK_LEFT:
+        if (s_ctl_sel == C_DIAG) key_diag_toggle();
+        break;
+    case VK_DELETE:
+        if (s_ctl_sel < INPUT_CONTROL_COUNT) {
+            snprintf(s_keys[s_ctl_sel], sizeof s_keys[s_ctl_sel], "none");
+            key_apply(s_ctl_sel);
+        }
+        break;
+    case VK_ESCAPE:
+    case VK_BACK:
+        s_page = 0;
+        break;
+    default:
+        break;
+    }
+    if (s_ctl_sel < s_ctl_top) s_ctl_top = s_ctl_sel;
+    if (s_ctl_sel >= s_ctl_top + C_ROWS) s_ctl_top = s_ctl_sel - C_ROWS + 1;
+    s_menu_dirty = 1;
+}
+
 static void menu_key(WPARAM vk)
 {
+    if (s_page == 1) { ctl_key(vk); return; }
+    if (vk != VK_RETURN && vk != VK_SPACE && s_quit_armed) {
+        s_quit_armed = 0;
+        s_menu_dirty = 1;
+    }
     switch (vk) {
     case VK_UP:     s_menu_sel = (s_menu_sel + M_COUNT - 1) % M_COUNT; s_menu_dirty = 1; break;
     case VK_DOWN:   s_menu_sel = (s_menu_sel + 1) % M_COUNT; s_menu_dirty = 1; break;
@@ -1517,7 +1754,15 @@ static void menu_key(WPARAM vk)
     case VK_RETURN:
     case VK_SPACE:
         if (s_menu_sel == M_CLOSE) s_menu_open = 0;
-        else menu_change(s_menu_sel, +1);
+        else if (s_menu_sel == M_QUIT) {
+            if (s_quit_armed) app_quit();
+            s_quit_armed = 1;
+            s_menu_dirty = 1;
+        } else if (s_menu_sel == M_CONTROLS) {
+            s_page = 1;
+            s_bind_wait = -1;
+            s_menu_dirty = 1;
+        } else menu_change(s_menu_sel, +1);
         break;
     case VK_ESCAPE: s_menu_open = 0; break;
     default: break;
@@ -1555,6 +1800,15 @@ static LRESULT CALLBACK win_proc(HWND h, UINT m, WPARAM w, LPARAM l)
         return 0;
     case WM_KEYDOWN:
     case WM_SYSKEYDOWN:
+        /* The controls page is waiting for a key: this one, whatever it is
+         * (Esc or F10 cancels). */
+        if (s_menu_open && s_bind_wait >= 0) {
+            if (first) {
+                if (w == VK_ESCAPE || w == VK_F10) { s_bind_wait = -1; s_menu_dirty = 1; }
+                else key_bind((int)w);
+            }
+            return 0;
+        }
         /* Comparison switches: F8 turns the register combiners off and on,
          * F9 the fourth texture stage. */
         if ((w == VK_F8 || w == VK_F9) && m == WM_KEYDOWN) {
@@ -1599,6 +1853,7 @@ static LRESULT CALLBACK win_proc(HWND h, UINT m, WPARAM w, LPARAM l)
     case WM_MBUTTONDOWN: case WM_MBUTTONUP:
     case WM_XBUTTONDOWN: case WM_XBUTTONUP: {
         int down = 0, vk = xbox_InputWin32MouseVk(m, (uint32_t)w, &down);
+        if (vk && down && s_menu_open && s_bind_wait >= 0) key_bind(vk);
         if (vk && !s_menu_open) xbox_InputKeySet(vk, down);
         if (down) SetCapture(h);
         else if (!(w & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON | MK_XBUTTON1 | MK_XBUTTON2)))
@@ -1751,8 +2006,8 @@ static void win_pump_maybe(void)
 
 /* -- overlay: drawn with GDI into a DIB, uploaded, blended over the frame -- */
 
-#define OV_W 600
-#define OV_H 330
+#define OV_W 640
+#define OV_H 450       /* 12 rows of 28 from y = 50, two footer lines */
 static HDC                       s_ov_dc;
 static HBITMAP                   s_ov_bmp;
 static HFONT                     s_ov_font;
@@ -1802,20 +2057,42 @@ static int overlay_render(void)
         s_ov_px[(size_t)OV_W * 38 + k] = 0x00C08030u;
 
     SetTextColor(s_ov_dc, RGB(255, 255, 255));
-    TextOutA(s_ov_dc, 18, 10, "Vexx  -  Graphics settings", 26);
-    for (i = 0; i < M_COUNT; i++) {
-        int sel = i == s_menu_sel;
-        menu_line(i, line + 2, sizeof line - 2);
-        line[0] = sel ? '>' : ' ';
-        line[1] = ' ';
-        SetTextColor(s_ov_dc, sel ? RGB(255, 210, 60) : RGB(220, 220, 220));
-        TextOutA(s_ov_dc, 18, 50 + i * 28, line, (int)strlen(line));
+    if (s_page == 1) {
+        TextOutA(s_ov_dc, 18, 10, "Vexx  -  Keyboard controls", 26);
+        for (i = 0; i < C_ROWS && s_ctl_top + i < C_COUNT; i++) {
+            int item = s_ctl_top + i, sel = item == s_ctl_sel;
+            ctl_line(item, line + 2, sizeof line - 2);
+            line[0] = sel ? '>' : ' ';
+            line[1] = ' ';
+            SetTextColor(s_ov_dc, item == s_bind_wait ? RGB(120, 220, 255)
+                                  : sel ? RGB(255, 210, 60) : RGB(220, 220, 220));
+            TextOutA(s_ov_dc, 18, 50 + i * 28, line, (int)strlen(line));
+        }
+        SetTextColor(s_ov_dc, RGB(150, 160, 170));
+        if (s_bind_wait >= 0)
+            snprintf(line, sizeof line, "Press a key or mouse button   Esc: cancel");
+        else
+            snprintf(line, sizeof line, "Enter: set key   Right: add a key   Del: clear");
+        TextOutA(s_ov_dc, 18, OV_H - 50, line, (int)strlen(line));
+        snprintf(line, sizeof line, "Esc: back   Changes apply now, saved to the ini");
+        TextOutA(s_ov_dc, 18, OV_H - 26, line, (int)strlen(line));
+    } else {
+        TextOutA(s_ov_dc, 18, 10, "Vexx  -  Settings", 17);
+        for (i = 0; i < M_COUNT; i++) {
+            int sel = i == s_menu_sel;
+            menu_line(i, line + 2, sizeof line - 2);
+            line[0] = sel ? '>' : ' ';
+            line[1] = ' ';
+            SetTextColor(s_ov_dc, sel ? RGB(255, 210, 60)
+                                  : i == M_QUIT ? RGB(235, 150, 150) : RGB(220, 220, 220));
+            TextOutA(s_ov_dc, 18, 50 + i * 28, line, (int)strlen(line));
+        }
+        SetTextColor(s_ov_dc, RGB(150, 160, 170));
+        snprintf(line, sizeof line, "Up/Down select   Left/Right change   F10/Esc close");
+        TextOutA(s_ov_dc, 18, OV_H - 50, line, (int)strlen(line));
+        snprintf(line, sizeof line, "Saved to vexx_settings.ini   F11: fullscreen");
+        TextOutA(s_ov_dc, 18, OV_H - 26, line, (int)strlen(line));
     }
-    SetTextColor(s_ov_dc, RGB(150, 160, 170));
-    snprintf(line, sizeof line, "Up/Down select   Left/Right change   F10/Esc close");
-    TextOutA(s_ov_dc, 18, OV_H - 50, line, (int)strlen(line));
-    snprintf(line, sizeof line, "Saved to vexx_settings.ini   F11: fullscreen");
-    TextOutA(s_ov_dc, 18, OV_H - 26, line, (int)strlen(line));
     GdiFlush();
     for (k = 0; k < (size_t)OV_W * OV_H; k++)        /* GDI leaves alpha 0: panel is ~90% opaque */
         s_ov_px[k] = (s_ov_px[k] & 0x00FFFFFFu) | 0xE6000000u;
@@ -2473,7 +2750,7 @@ static int be_draw_rc(const Nv2aSurface *s, const Nv2aBatch *b)
     ID3D11DeviceContext_VSSetShader(s_ctx, s_rc_vs, NULL, 0);
     ID3D11DeviceContext_PSSetShader(s_ctx, ps, NULL, 0);
     ID3D11DeviceContext_PSSetConstantBuffers(s_ctx, 0, 1, &s_rc_cb);
-    ID3D11DeviceContext_RSSetState(s_ctx, s_rs);
+    draw_rasterizer(r, t);
     for (st = 0; st < 4; st++) {
         ID3D11SamplerState *smp;
         if (!(bound & (1u << st))) continue;
@@ -2616,7 +2893,7 @@ static void be_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     ID3D11DeviceContext_VSSetShader(s_ctx, s_vs, NULL, 0);
     ID3D11DeviceContext_PSSetShader(s_ctx, s_ps, NULL, 0);
     ID3D11DeviceContext_PSSetConstantBuffers(s_ctx, 0, 1, &s_cb);
-    ID3D11DeviceContext_RSSetState(s_ctx, s_rs);
+    draw_rasterizer(r, t);
     if (srv) {
         ID3D11SamplerState *smp = sampler(b->texture->addr_u, b->texture->addr_v);
         ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 1, &srv);
@@ -2642,11 +2919,15 @@ static void be_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     }
 }
 
+/* Flips so far, for main.c's stall reporter. */
+volatile LONG vexx_flip_count;
+
 static void be_flip(void)
 {
     ULONGLONG now;
     int i;
 
+    InterlockedIncrement(&vexx_flip_count);
     if (!s_ready) return;
     if (s_port_window && !s_hwnd && !win_create()) {
         /* No window of our own: say how to get the toolkit's back. */
@@ -2707,6 +2988,7 @@ void vexx_gpu_backend_install(void)
     if (GetFileAttributesA(s_ini) == INVALID_FILE_ATTRIBUTES)
         settings_save();                 /* first run: write the defaults where people can find them */
     settings_apply_env();
+    xa2_set_volume(s_volume / 100.0f);  /* kept until the audio device opens */
     e = getenv("VEXX_WINDOW");
     s_port_window = !(e && !strcmp(e, "toolkit"));
     nv2a_backend_register(&k_backend);

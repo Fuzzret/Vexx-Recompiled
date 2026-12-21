@@ -1,5 +1,288 @@
+diff --git a/src/apu/apu_core.c b/src/apu/apu_core.c
+index e54497f..65fb033 100644
+--- a/src/apu/apu_core.c
++++ b/src/apu/apu_core.c
+@@ -948,9 +948,29 @@ void mcpx_apu_monitor_frame(MCPXAPUState *d)
+     if (xa2_is_active()) {
+         if (!d->pace_stalled) {
+             int q = hs_poll();
++            const int16_t *out = (const int16_t *)period;
++            /* 5.1 device: the DSP stage's six speaker bins, with the test
++             * tone and the software mixer added to the front pair. */
++            if (xa2_channels() == 6) {
++                extern int16_t g_apu_surround_buf[256][6];
++                static int16_t period6[MIXER_FRAME_SAMPLES][6];
++                int i, k;
++                for (i = 0; i < MIXER_FRAME_SAMPLES; i++) {
++                    for (k = 0; k < 6; k++) {
++                        int32_t s = (g_audio_muted || s_device_muted) ? 0 : g_apu_surround_buf[i][k];
++                        if (k < 2 && !g_audio_muted && !s_device_muted) {
++                            s += extra[i][k];
++                            if (s > 32767) s = 32767;
++                            if (s < -32768) s = -32768;
++                        }
++                        period6[i][k] = (int16_t)s;
++                    }
++                }
++                memset(g_apu_surround_buf, 0, sizeof(g_apu_surround_buf));
++                out = (const int16_t *)period6;
++            }
+             hs_submit(MIXER_FRAME_SAMPLES,
+-                      xa2_submit_samples((const int16_t *)period,
+-                                         MIXER_FRAME_SAMPLES), q);
++                      xa2_submit_samples(out, MIXER_FRAME_SAMPLES), q);
+         }
+         return;
+     }
+diff --git a/src/apu/apu_dsp.c b/src/apu/apu_dsp.c
+index bd36f2a..cdf7c4e 100644
+--- a/src/apu/apu_dsp.c
++++ b/src/apu/apu_dsp.c
+@@ -229,6 +229,12 @@ void mcpx_apu_update_dsp_preference(MCPXAPUState *d)
+     (void)d;
+ }
+ 
++/* RECOMP_AUDIO_SURROUND=1: the six speaker bins of each EP period, FL FR C
++ * LFE RL RR, beside the stereo fold in frame_buf. mcpx_apu_monitor_frame
++ * sends these when the device was opened 5.1 (xa2_channels() == 6). */
++int16_t g_apu_surround_buf[256][6];
++static int s_surround = -1;
++
+ void mcpx_apu_dsp_frame(MCPXAPUState *d,
+                          float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME])
+ {
+@@ -248,6 +254,10 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d,
+ 
+     int off = (d->ep_frame_div % 8) * NUM_SAMPLES_PER_FRAME;
+ 
++    if (s_surround < 0) {
++        const char *e = getenv("RECOMP_AUDIO_SURROUND");
++        s_surround = (e && *e && *e != '0') ? 1 : 0;
++    }
+     if (d->monitor.point != MCPX_APU_DEBUG_MON_VP) {
+         for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
+             /* Bins 2..31 used to be computed and then dropped on the floor.
+@@ -279,11 +289,31 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d,
+              * mixdown that stops discarding audio. */
+             float left, right;
+             if (mcpx_apu_mixdown_all()) {
+-                left = 0.0f;
+-                right = 0.0f;
+-                for (int b = 0; b < NUM_MIXBINS; ++b) {
+-                    if (b & 1) right += mixbins[b][i];
+-                    else       left  += mixbins[b][i];
++                /* Bins 0-5 are DirectSound's speakers (FL FR C LFE RL RR).
++                 * Even/odd alone put the centre in the left speaker only and
++                 * the LFE in the right only; fold them in as a receiver
++                 * would (centre and rears at -3 dB, LFE at half to both).
++                 * The bins above 5 keep the even/odd pairing. */
++                float ex = 0.0f, ox = 0.0f;
++                float fl = mixbins[0][i], fr = mixbins[1][i];
++                float c = mixbins[2][i], lfe = mixbins[3][i];
++                float rl = mixbins[4][i], rr = mixbins[5][i];
++                for (int b = 6; b < NUM_MIXBINS; ++b) {
++                    if (b & 1) ox += mixbins[b][i];
++                    else       ex += mixbins[b][i];
++                }
++                left  = fl + ex + 0.7071f * (c + rl) + 0.5f * lfe;
++                right = fr + ox + 0.7071f * (c + rr) + 0.5f * lfe;
++                if (s_surround) {
++                    float ch[6];
++                    ch[0] = fl + ex; ch[1] = fr + ox;
++                    ch[2] = c; ch[3] = lfe; ch[4] = rl; ch[5] = rr;
++                    for (int k = 0; k < 6; k++) {
++                        float s = ch[k];
++                        if (s > 1.0f) s = 1.0f;
++                        if (s < -1.0f) s = -1.0f;
++                        g_apu_surround_buf[off + i][k] = (int16_t)(s * 32767.0f);
++                    }
+                 }
+             } else {
+                 left = mixbins[0][i];
+diff --git a/src/apu/apu_sdl2.c b/src/apu/apu_sdl2.c
+index 1109d91..82df4c5 100644
+--- a/src/apu/apu_sdl2.c
++++ b/src/apu/apu_sdl2.c
+@@ -171,9 +171,33 @@ int xa2_is_active(void)
+ /* Hand one EP period to the queue. SDL copies the samples, so the caller's
+  * buffer is free on return. Nothing is ever refused by depth: the queue is
+  * unbounded and pacing by queue depth holds it at the marks. */
++static volatile int g_volume_pct = 100;     /* xa2_set_volume */
++
++int xa2_channels(void)
++{
++    return SDLA_CHANNELS;
++}
++
++void xa2_set_volume(float volume)
++{
++    if (!(volume >= 0.0f)) volume = 0.0f;
++    if (volume > 1.0f) volume = 1.0f;
++    g_volume_pct = (int)(volume * 100.0f + 0.5f);
++}
++
+ int xa2_submit_samples(const int16_t *samples, int num_samples)
+ {
++    int16_t scaled[1024 * SDLA_CHANNELS];
++    int vol = g_volume_pct;
++
+     if (!g_initialized || !g_dev || num_samples <= 0) return 0;
++    /* SDL's queue has no gain of its own: scale a copy. */
++    if (vol < 100 && num_samples <= 1024) {
++        int i;
++        for (i = 0; i < num_samples * SDLA_CHANNELS; i++)
++            scaled[i] = (int16_t)((int)samples[i] * vol / 100);
++        samples = scaled;
++    }
+     if (SDL_QueueAudio(g_dev, samples,
+                        (Uint32)num_samples * SDLA_CHANNELS * sizeof(int16_t)) != 0) {
+         fprintf(stderr, "[SDL2] SDL_QueueAudio failed: %s\n", SDL_GetError());
+diff --git a/src/apu/apu_xaudio2.c b/src/apu/apu_xaudio2.c
+index b1df825..99a71f1 100644
+--- a/src/apu/apu_xaudio2.c
++++ b/src/apu/apu_xaudio2.c
+@@ -24,7 +24,14 @@
+ #pragma comment(lib, "ole32.lib")
+ 
+ #define XA2_SAMPLE_RATE   48000
+-#define XA2_CHANNELS      2
++/* 2, or 6 with RECOMP_AUDIO_SURROUND=1: the APU's speaker mixbins 0-5 (FL FR
++ * C LFE RL RR, which is also WAVE_FORMAT_PCM's default 5.1 order) go out as
++ * they are, and XAudio2 folds them down if the device has fewer speakers. */
++#define XA2_CHANNELS_MAX  6
++static int g_xa2_channels = 2;
++#define XA2_CHANNELS      g_xa2_channels
++/* xa2_set_volume, as a float's bits so it can be read without a lock. */
++static volatile LONG g_xa2_volume_bits = 0x3F800000;   /* 1.0f */
+ /* Device buffer size and count. Defaults 512 x 6 (10.7 ms each, 64 ms
+  * worst case queued); RECOMP_AUDIO_BUF_SAMPLES and RECOMP_AUDIO_BUF_COUNT
+  * override them at xa2_init, clamped to the static storage below.
+@@ -69,7 +76,8 @@ static IXAudio2SourceVoice    *g_xa2_source = NULL;
+  * XA2_NUM_BUFS slots the staging buffer was the oldest queued one, and
+  * filling it overwrote audio the device had not played yet. */
+ #define XA2_RING (XA2_NUM_BUFS + 1)
+-static int16_t                 g_xa2_bufs[XA2_NUM_BUFS_MAX + 1][XA2_BUF_SAMPLES_MAX][2];
++/* Flat, XA2_CHANNELS values per sample frame. */
++static int16_t                 g_xa2_bufs[XA2_NUM_BUFS_MAX + 1][XA2_BUF_SAMPLES_MAX * XA2_CHANNELS_MAX];
+ static int                     g_xa2_next_buf = 0;
+ static int                     g_xa2_fill = 0;  /* samples staged in bufs[next_buf] */
+ static unsigned  g_xa2_underruns;
+@@ -105,12 +113,26 @@ int xa2_init(void)
+         goto fail;
+     }
+ 
++    {
++        const char *s = getenv("RECOMP_AUDIO_SURROUND");
++        g_xa2_channels = (s && *s && *s != '0') ? 6 : 2;
++    }
++    /* Surround: the mastering voice takes the device's own speaker layout
++     * (XAUDIO2_DEFAULT_CHANNELS), so a 5.1 source plays discretely on 5.1
++     * speakers and is folded down on fewer. */
+     hr = IXAudio2_CreateMasteringVoice(g_xa2, &g_xa2_master,
+-        XA2_CHANNELS, XA2_SAMPLE_RATE, 0, NULL, NULL, 0);
++        XA2_CHANNELS == 6 ? XAUDIO2_DEFAULT_CHANNELS : XA2_CHANNELS,
++        XA2_SAMPLE_RATE, 0, NULL, NULL, 0);
+     if (FAILED(hr)) {
+         fprintf(stderr, "[XA2] CreateMasteringVoice failed: 0x%08lX\n", hr);
+         goto fail;
+     }
++    {
++        LONG bits = g_xa2_volume_bits;
++        float v;
++        memcpy(&v, &bits, sizeof v);
++        g_xa2_master->lpVtbl->SetVolume(g_xa2_master, v, XAUDIO2_COMMIT_NOW);
++    }
+ 
+     wfx.wFormatTag      = WAVE_FORMAT_PCM;
+     wfx.nChannels       = XA2_CHANNELS;
+@@ -121,6 +143,15 @@ int xa2_init(void)
+ 
+     hr = IXAudio2_CreateSourceVoice(g_xa2, &g_xa2_source,
+         &wfx, 0, XAUDIO2_DEFAULT_FREQ_RATIO, NULL, NULL, NULL);
++    if (FAILED(hr) && XA2_CHANNELS == 6) {
++        fprintf(stderr, "[XA2] 5.1 source voice failed (0x%08lX): stereo instead\n", hr);
++        g_xa2_channels = 2;
++        wfx.nChannels       = 2;
++        wfx.nBlockAlign     = 4;
++        wfx.nAvgBytesPerSec = XA2_SAMPLE_RATE * wfx.nBlockAlign;
++        hr = IXAudio2_CreateSourceVoice(g_xa2, &g_xa2_source,
++            &wfx, 0, XAUDIO2_DEFAULT_FREQ_RATIO, NULL, NULL, NULL);
++    }
+     if (FAILED(hr)) {
+         fprintf(stderr, "[XA2] CreateSourceVoice failed: 0x%08lX\n", hr);
+         goto fail;
+@@ -138,8 +169,8 @@ int xa2_init(void)
+     g_xa2_initialized = 1;
+     g_xa2_frames_written = 0;
+ 
+-    fprintf(stderr, "[XA2] XAudio2 initialized (%d Hz stereo 16-bit, %d x %d-sample buffers, %.1f ms queued max)\n",
+-            XA2_SAMPLE_RATE, XA2_NUM_BUFS, XA2_BUF_SAMPLES,
++    fprintf(stderr, "[XA2] XAudio2 initialized (%d Hz %s 16-bit, %d x %d-sample buffers, %.1f ms queued max)\n",
++            XA2_SAMPLE_RATE, XA2_CHANNELS == 6 ? "5.1" : "stereo", XA2_NUM_BUFS, XA2_BUF_SAMPLES,
+             1000.0 * XA2_NUM_BUFS * XA2_BUF_SAMPLES / XA2_SAMPLE_RATE);
+     return 1;
+ 
+@@ -196,7 +227,7 @@ int xa2_submit_samples(const int16_t *samples, int num_samples)
+         idx = g_xa2_next_buf;
+         n = XA2_BUF_SAMPLES - g_xa2_fill;
+         if (n > num_samples) n = num_samples;
+-        memcpy(g_xa2_bufs[idx][g_xa2_fill], samples,
++        memcpy(&g_xa2_bufs[idx][g_xa2_fill * XA2_CHANNELS], samples,
+                n * XA2_CHANNELS * sizeof(int16_t));
+         g_xa2_fill += n;
+         samples += n * XA2_CHANNELS;
+@@ -226,6 +257,24 @@ int xa2_get_buffer_size(void)
+     return XA2_BUF_SAMPLES;
+ }
+ 
++int xa2_channels(void)
++{
++    return g_xa2_initialized ? XA2_CHANNELS : 2;
++}
++
++void xa2_set_volume(float volume)
++{
++    LONG bits;
++    if (!(volume >= 0.0f)) volume = 0.0f;      /* also catches NaN */
++    if (volume > 1.0f) volume = 1.0f;
++    memcpy(&bits, &volume, sizeof bits);
++    InterlockedExchange(&g_xa2_volume_bits, bits);
++    /* SetVolume is safe from any thread; the master voice only goes away
++     * at shutdown. */
++    if (g_xa2_initialized && g_xa2_master)
++        g_xa2_master->lpVtbl->SetVolume(g_xa2_master, volume, XAUDIO2_COMMIT_NOW);
++}
++
+ int xa2_get_buffer_count(void)
+ {
+     return XA2_NUM_BUFS;
+diff --git a/src/apu/apu_xaudio2.h b/src/apu/apu_xaudio2.h
+index 583fc70..03eeaed 100644
+--- a/src/apu/apu_xaudio2.h
++++ b/src/apu/apu_xaudio2.h
+@@ -23,9 +23,19 @@ void xa2_shutdown(void);
+ /* Returns 1 if XAudio2 is active. */
+ int xa2_is_active(void);
+ 
+-/* Submit interleaved stereo 16-bit samples. Returns 1 if accepted. */
++/* Submit interleaved 16-bit samples, xa2_channels() per sample frame (2, or
++ * 6 for 5.1 in FL FR C LFE RL RR order). num_samples counts frames. Returns
++ * 1 if accepted. */
+ int xa2_submit_samples(const int16_t *samples, int num_samples);
+ 
++/* Channels per sample frame the device takes: 6 when the host opened 5.1
++ * output (RECOMP_AUDIO_SURROUND=1 and the backend supports it), else 2. */
++int xa2_channels(void);
++
++/* Master output volume, 0.0 (silent) to 1.0 (as mixed). May be called at any
++ * time, from any thread, before or after xa2_init. */
++void xa2_set_volume(float volume);
++
+ /* Get the preferred buffer size in samples. */
+ int xa2_get_buffer_size(void);
+ 
 diff --git a/src/input/keyboard.c b/src/input/keyboard.c
-index 8884244..bef9df8 100644
+index 8884244..551568b 100644
 --- a/src/input/keyboard.c
 +++ b/src/input/keyboard.c
 @@ -18,6 +18,8 @@
@@ -11,7 +294,7 @@ index 8884244..bef9df8 100644
  #include <stdlib.h>
  #include <string.h>
  
-@@ -175,22 +177,62 @@ void xbox_InputKeyboardBindings(InputBindings *b)
+@@ -175,22 +177,70 @@ void xbox_InputKeyboardBindings(InputBindings *b)
      }
  }
  
@@ -55,6 +338,14 @@ index 8884244..bef9df8 100644
 +    s_bind_ready = 1;
 +}
 +
++/* Read the RECOMP_KEY_* variables again at the next poll: a settings screen
++ * that rebinds keys while the game runs updates them and calls this. The
++ * reload happens on the polling thread, which is the only one reading s_bind. */
++void xbox_InputKeyboardReload(void)
++{
++    s_bind_ready = 0;
++}
++
  void xbox_InputKeyboardState(XBOX_INPUT_STATE *out)
  {
      static DWORD packet;
@@ -77,6 +368,20 @@ index 8884244..bef9df8 100644
  
      /* The title's input layer looks for button edges, so the packet number
       * has to move whenever the state does or a press is never noticed. */
+diff --git a/src/input/keyboard.h b/src/input/keyboard.h
+index ff89d81..1754f9c 100644
+--- a/src/input/keyboard.h
++++ b/src/input/keyboard.h
+@@ -122,6 +122,9 @@ void xbox_InputKeyboardState(XBOX_INPUT_STATE *out);
+  * resolves, and what xbox_InputMap_BindingsFormat writes as text. */
+ struct InputBindings;
+ void xbox_InputKeyboardBindings(struct InputBindings *b);
++
++/* Re-read the RECOMP_KEY_* bindings at the next poll (a rebind at run time). */
++void xbox_InputKeyboardReload(void);
+ /* 0 when RECOMP_KEYBOARD is off, else 1 with *out filled by
+  * xbox_InputKeyboardState(). */
+ int  xbox_InputKeyboardPoll(XBOX_INPUT_STATE *out);
 diff --git a/src/input/mkb_input.c b/src/input/mkb_input.c
 index d6f0042..cd3567e 100644
 --- a/src/input/mkb_input.c
@@ -349,8 +654,28 @@ index 2c61727..5b695ae 100644
  }
  
  static int kernel_vblank_tick_ns(uint64_t now_ns, uint64_t *next_due_ns)
+diff --git a/src/kernel/kernel_xbox.c b/src/kernel/kernel_xbox.c
+index c2aece7..b78d86b 100644
+--- a/src/kernel/kernel_xbox.c
++++ b/src/kernel/kernel_xbox.c
+@@ -244,9 +244,13 @@ NTSTATUS __stdcall xbox_ExQueryNonVolatileSetting(
+ 
+     case XC_AUDIO:
+         /* Stereo PCM matches the two-channel host output. 1 means mono;
+-         * advertising AC3 requires an encoded-output path. */
++         * advertising AC3 requires an encoded-output path. With
++         * RECOMP_AUDIO_SURROUND=1 the host plays the APU's speaker bins as
++         * 5.1 (apu_xaudio2.c), so the console reports surround (2) and the
++         * title's DirectSound routes to the rear and centre bins. */
+         if (ValueLength >= sizeof(ULONG)) {
+-            *(PULONG)Value = 0x00000000;
++            const char *s = getenv("RECOMP_AUDIO_SURROUND");
++            *(PULONG)Value = (s && *s && *s != '0') ? 0x00000002 : 0x00000000;
+             if (Type) *Type = 4; /* REG_DWORD */
+             if (ResultLength) *ResultLength = sizeof(ULONG);
+         }
 diff --git a/src/kernel/nv2a_backend.h b/src/kernel/nv2a_backend.h
-index 87788ed..bb6a9ba 100644
+index 87788ed..7b45913 100644
 --- a/src/kernel/nv2a_backend.h
 +++ b/src/kernel/nv2a_backend.h
 @@ -20,15 +20,18 @@
@@ -405,7 +730,7 @@ index 87788ed..bb6a9ba 100644
  } Nv2aVertex;
  
  /* Render state as the title set it, in NV2A's own (OpenGL) enum values:
-@@ -80,6 +99,12 @@ typedef struct {
+@@ -80,6 +99,20 @@ typedef struct {
       * that ignores these draws that pass over the whole surface. */
      uint32_t stencil_enable, stencil_func, stencil_ref, stencil_func_mask;
      uint32_t stencil_write_mask, stencil_fail, stencil_zfail, stencil_zpass;
@@ -415,10 +740,18 @@ index 87788ed..bb6a9ba 100644
 +     * they lie on with it; without it the two fight and the decal flickers. */
 +    uint32_t offset_enable;
 +    float    offset_factor, offset_units;
++    /* SET_WINDOW_CLIP_*: the scissor rectangle (D3D's SetScissors), in real
++     * (anti-aliased) surface pixels, x1/y1 exclusive. The bounding box of
++     * the title's inclusive clip regions; scissor_enable 0 when it set none
++     * (all regions zero) or asked for exclusive clipping, which is not
++     * modelled. Titles clip scrolling text and windowed UI with it; a back
++     * end that ignores it lets that text run outside its box. */
++    uint32_t scissor_enable;
++    uint32_t scissor_x0, scissor_y0, scissor_x1, scissor_y1;
  } Nv2aRenderState;
  
  typedef struct {
-@@ -87,6 +112,19 @@ typedef struct {
+@@ -87,6 +120,19 @@ typedef struct {
      uint32_t           count;
      const Nv2aTexture *texture;     /* NULL: untextured */
      const Nv2aRenderState *state;
@@ -565,16 +898,59 @@ index 0000000..327f01d
 +
 +#endif /* NV2A_BACKEND_H */
 diff --git a/src/kernel/nv2a_pb_exec.c b/src/kernel/nv2a_pb_exec.c
-index fa82d87..f987c88 100644
+index fa82d87..d2b40a3 100644
 --- a/src/kernel/nv2a_pb_exec.c
 +++ b/src/kernel/nv2a_pb_exec.c
-@@ -839,6 +839,17 @@ static void current_render_state(Nv2aRenderState *r)
+@@ -808,6 +808,41 @@ static void current_surface(Nv2aSurface *out)
+     out->aa_sy           = s_gpu.aa_sy > 1.5f ? 2 : 1;
+ }
+ 
++/* SET_WINDOW_CLIP_TYPE (0x02B4), SET_WINDOW_CLIP_HORIZONTAL[8] (0x02C0, xmin
++ * | xmax << 16) and SET_WINDOW_CLIP_VERTICAL[8] (0x02E0, ymin | ymax << 16):
++ * up to eight scissor regions in logical pixels, bounds inclusive, as xemu
++ * reads them. A region that is all zero is unused; D3D's SetScissors fills
++ * region 0. Handed on as the bounding box of the regions in use, scaled to
++ * real pixels. Exclusive clipping (type 1) is not modelled: no scissor. */
++static void window_clip(Nv2aRenderState *r)
++{
++    uint32_t i, x0 = 0xFFFFFFFFu, y0 = 0xFFFFFFFFu, x1 = 0, y1 = 0;
++    uint32_t sx = s_gpu.aa_sx > 1.5f ? 2 : 1, sy = s_gpu.aa_sy > 1.5f ? 2 : 1;
++
++    r->scissor_enable = 0;
++    r->scissor_x0 = r->scissor_y0 = r->scissor_x1 = r->scissor_y1 = 0;
++    if (s_reg[0x02B4 / 4] & 1)
++        return;
++    for (i = 0; i < 8; i++) {
++        uint32_t h = s_reg[(0x02C0 + i * 4) / 4], v = s_reg[(0x02E0 + i * 4) / 4];
++        uint32_t ax = h & 0xFFF, bx = (h >> 16) & 0xFFF;
++        uint32_t ay = v & 0xFFF, by = (v >> 16) & 0xFFF;
++        if (!h && !v)
++            continue;
++        if (bx < ax || by < ay)
++            continue;
++        if (ax < x0) x0 = ax;
++        if (ay < y0) y0 = ay;
++        if (bx + 1 > x1) x1 = bx + 1;
++        if (by + 1 > y1) y1 = by + 1;
++    }
++    if (x1 <= x0 || y1 <= y0)
++        return;
++    r->scissor_enable = 1;
++    r->scissor_x0 = x0 * sx; r->scissor_x1 = x1 * sx;
++    r->scissor_y0 = y0 * sy; r->scissor_y1 = y1 * sy;
++}
++
+ /* Render state in the NV2A's own values, gathered from what the executor
+  * tracks and from the register mirror for what it does not (culling, the
+  * depth range). */
+@@ -839,6 +874,18 @@ static void current_render_state(Nv2aRenderState *r)
      r->stencil_fail      = s_reg[0x0370 / 4];        /* SET_STENCIL_OP_FAIL */
      r->stencil_zfail     = s_reg[0x0374 / 4];        /* SET_STENCIL_OP_ZFAIL */
      r->stencil_zpass     = s_reg[0x0378 / 4];        /* SET_STENCIL_OP_ZPASS */
 +    r->offset_enable     = s_reg[0x0338 / 4];        /* SET_POLY_OFFSET_FILL_ENABLE */
 +    r->offset_factor     = reg_f(0x0384);            /* ..._SCALE_FACTOR */
 +    r->offset_units      = reg_f(0x0388);            /* ..._BIAS */
++    window_clip(r);
 +    if (r->offset_enable) {
 +        static int told;
 +        if (!told) {
@@ -586,7 +962,7 @@ index fa82d87..f987c88 100644
  }
  
  static int sample_texture(uint32_t u, uint32_t v, uint32_t *argb);
-@@ -856,7 +867,7 @@ int nv2a_backend_decode_texture(const Nv2aTexture *tex, uint32_t *argb_out)
+@@ -856,7 +903,7 @@ int nv2a_backend_decode_texture(const Nv2aTexture *tex, uint32_t *argb_out)
      s_gpu.texs[0].color  = tex->color;
      s_gpu.texs[0].addr_u = 3;
      s_gpu.texs[0].addr_v = 3;
@@ -595,7 +971,7 @@ index fa82d87..f987c88 100644
      s_gpu.texs[0].levels = 1;
      s_gpu.texs[0].filter = 0;
      s_gpu.texs[0].cube   = 0;
-@@ -2279,6 +2290,8 @@ static Nv2aVertex *backend_slot(void)
+@@ -2279,6 +2326,8 @@ static Nv2aVertex *backend_slot(void)
      return &s_bverts[s_bcount];
  }
  
@@ -604,7 +980,7 @@ index fa82d87..f987c88 100644
  static void backend_from_xf(const Nv2aVshOutput *v, Nv2aVertex *o)
  {
      float su = 1.0f, sv = 1.0f;
-@@ -2294,16 +2307,39 @@ static void backend_from_xf(const Nv2aVshOutput *v, Nv2aVertex *o)
+@@ -2294,16 +2343,39 @@ static void backend_from_xf(const Nv2aVshOutput *v, Nv2aVertex *o)
      o->diffuse = pack_color(v->d0);
      o->u = v->tex[0][0] * su;
      o->v = v->tex[0][1] * sv;
@@ -646,7 +1022,7 @@ index fa82d87..f987c88 100644
  
      if (!s_bcount)
          return;
-@@ -2313,18 +2349,27 @@ static void backend_flush(int textured)
+@@ -2313,18 +2385,27 @@ static void backend_flush(int textured)
      batch.count = s_bcount;
      batch.texture = NULL;
      batch.state = &rs;
@@ -683,7 +1059,7 @@ index fa82d87..f987c88 100644
      s_backend->draw(&surf, &batch);
      s_gpu.tris_drawn += s_bcount / 3;
      s_bcount = 0;
-@@ -2369,6 +2414,9 @@ static void raster_indexed(uint32_t i0, uint32_t i1, uint32_t i2, uint32_t argb)
+@@ -2369,6 +2450,9 @@ static void raster_indexed(uint32_t i0, uint32_t i1, uint32_t i2, uint32_t argb)
              o[k].diffuse = vertex_color(ix[k]);
              o[k].u = textured ? uv[k][0] : 0.0f;
              o[k].v = textured ? uv[k][1] : 0.0f;
@@ -693,7 +1069,7 @@ index fa82d87..f987c88 100644
          }
          s_bcount += 3;
          return;
-@@ -2397,6 +2445,7 @@ static void raster_indexed(uint32_t i0, uint32_t i1, uint32_t i2, uint32_t argb)
+@@ -2397,6 +2481,7 @@ static void raster_indexed(uint32_t i0, uint32_t i1, uint32_t i2, uint32_t argb)
  #define NV_ZBUF_W 1280   /* 640x480 at 2x2 anti-aliasing */
  #define NV_ZBUF_H 1024
  static struct { uint32_t offset, addr, bits; float *z; } s_zbufs[4];
@@ -701,7 +1077,7 @@ index fa82d87..f987c88 100644
  static int s_ftrace;            /* frame trace: 0 idle, 2 tracing, 3 done */
  static int s_zbuf_next;
  
-@@ -3609,15 +3658,157 @@ static void xf_set_viewport(void)
+@@ -3609,15 +3694,157 @@ static void xf_set_viewport(void)
      s_xf_o[2] = of[2];
  }
  
@@ -862,7 +1238,7 @@ index fa82d87..f987c88 100644
      xf_set_viewport();
      {
          const VertexAttr *tc = texcoord_attr();
-@@ -3751,8 +3942,12 @@ static void raster_batch_program(void)
+@@ -3751,8 +3978,12 @@ static void raster_batch_program(void)
      }
      /* The batch's triangles, all at once (see xf_queue_push). */
      xf_queue_flush();
@@ -877,7 +1253,7 @@ index fa82d87..f987c88 100644
  }
  
  static void raster_batch(void)
-@@ -3835,7 +4030,7 @@ static void raster_batch(void)
+@@ -3835,7 +4066,7 @@ static void raster_batch(void)
          break;                             /* points and lines: not yet */
      }
      if (backend_draws())
@@ -886,7 +1262,7 @@ index fa82d87..f987c88 100644
  
      if (s_gpu.tris_drawn && (s_gpu.tris_drawn % 500) == 0)
          fprintf(stderr, "  [GPU] %u triangles rasterised\n", s_gpu.tris_drawn);
-@@ -3881,15 +4076,23 @@ static void frame_trace_flip(void)
+@@ -3881,15 +4112,23 @@ static void frame_trace_flip(void)
          return;
      }
      if (s_ftrace == 2) {
