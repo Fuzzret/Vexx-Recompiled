@@ -23,7 +23,7 @@ Requirements: Python 3, CMake, and Visual Studio (MSVC) on Windows.
 | Startup, paths, runtime glue | `vexx/src/main.c` |
 | Graphics (NV2A to Direct3D 11) | `vexx/src/nv2a_d3d11_backend.c` |
 | Build configuration | `vexx/CMakeLists.txt` |
-| Function entry points the detector missed | `vexx_seeds.json` (in your local `xboxrecomp/game_files/`) |
+| Function entry points the detector missed | `installer/vexx_seeds.json` |
 | Changes to the XboxRecomp framework itself | Regenerate `patches/xboxrecomp-local-changes.patch` (see below), or contribute upstream |
 
 If you change XboxRecomp, regenerate the patch against the commit pinned in the README:

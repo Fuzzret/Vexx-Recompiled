@@ -39,7 +39,7 @@ in `xboxrecomp/` count only once the patch is regenerated.
 | `VexxSetup.cs` | The window, unpacking, shortcuts, uninstaller |
 | `recompile.py` | ISO -> game files -> C -> `Vexx.exe`, on the player's PC |
 | `build_installer.py` | Puts the payload together |
-| `vexx_seeds.json` | Function entries the disassembler misses, found by hand |
+| `vexx_seeds.json` | Function entries the disassembler misses, found by hand (script 02 uses it too) |
 
 The toolkit's runtime and `vexx/src` are compiled in advance with clang; the
 player's PC translates the game's own code, compiles that, and links the two.

@@ -17,12 +17,11 @@
 
 ## Before a release
 
-- Run the numbered scripts and `r36s/build.sh` once from a clean checkout.
-  Script 02, `build.sh` and `Vexx.sh` were changed and only checked for syntax.
-- Do not regenerate the game code with the v0.19 translator yet. Its output is
-  untested and the Microsoft compiler gets stuck on it. Script 02 now keeps the
-  old code as `gen-<date>`. The installer has the v0.16 translator, which does
-  reproduce the present code; script 02 still runs v0.19.
+- Run `r36s/build.sh` once from a clean checkout. It and `Vexx.sh` were changed
+  and only checked for syntax. Scripts 02 and 03 were run from a clean clone on
+  2026-12-22: the same code as the known-good `gen_opt`, and the game starts.
+- Keep to the v0.16 translator, which script 02 and the installer both use. The
+  v0.19 output is untested and the Microsoft compiler gets stuck on it.
 - Try `VexxSetup.exe` with a real disc dump and on a PC without developer tools.
   So far it has run on one PC, with an image rebuilt from the extracted files.
 - Look at widescreen `stretch` and the split-screen minigames.

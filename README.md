@@ -33,9 +33,10 @@ Install, and it builds the game on your PC. See
    git apply ../patches/xboxrecomp-local-changes.patch
    ```
 3. Put your game files in `xboxrecomp/game_files/` (`default.xbe`, `supertree*.tre`, `data/`).
-4. Run `02 disassembly and recompilation.ps1`, then `03 build the exe.ps1`, then `04 run the game.ps1`.
+4. Run `02 disassembly and recompilation.ps1` (a few minutes; it takes the
+   v0.16 translator from the clone's history into `translator-v0.16/`), then `03 build the exe.ps1`, then `04 run the game.ps1`.
 
-Requirements: Python 3, CMake, Visual Studio (MSVC) on Windows.
+Requirements: Python 3 with capstone (`py -3 -m pip install capstone`), git, CMake, Visual Studio (MSVC) on Windows.
 
 The game starts with the settings it needs (GPU command execution, paced
 vblank, sound, USB pad, keyboard) even without script 04, so it can be
