@@ -132,6 +132,11 @@ static void set_default_env(void)
         /* Keeps DPCs and raised threads from running beside each other: without
          * it the game sometimes crashes in DirectSound's DoWork (docs/status.md). */
         { "RECOMP_DISPATCH_GATE", "1" },
+        /* Memory the game frees is used again. Off, as the toolkit has it, the
+         * 64 MB of contiguous memory drained a little with every level loaded,
+         * and after some ten the game stopped at "There's a problem with the
+         * disc you're using" (docs/status.md). */
+        { "RECOMP_CONTIG_RECLAIM", "1" },
         /* The executor's report is hundreds of lines, written on the thread
          * that draws: hourly instead of every 10 s. */
         { "RECOMP_PB_REPORT_MS", "3600000" },

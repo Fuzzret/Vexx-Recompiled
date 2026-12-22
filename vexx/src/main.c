@@ -424,6 +424,11 @@ static void set_default_env(void)
          * the race rarer -- it still crashed once in 100 level loads -- and
          * was slower. With the gate: 64 of 64 clean. */
         { "RECOMP_DISPATCH_GATE", "1" },
+        /* Memory the game frees is used again. Off, as the toolkit has it, the
+         * 64 MB of contiguous memory drained a little with every level loaded,
+         * and after some ten the game stopped at "There's a problem with the
+         * disc you're using" (docs/status.md). */
+        { "RECOMP_CONTIG_RECLAIM", "1" },
         /* The executor's status report: hundreds of lines, written on the
          * thread that draws. Every 10 s by default, which is a regular
          * hitch in play; hourly here. Set it lower to debug. */
