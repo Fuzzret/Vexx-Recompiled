@@ -2687,11 +2687,62 @@ static int display_hz(void)
     return hz;
 }
 
+/* Presents that wait for a display that is not refreshing.
+ *
+ * With the monitor asleep or the PC locked, Present(1) blocks for about 250 ms,
+ * and the game crawled at 4 frames a second with its sound starved. After
+ * three such waits in a row the timer paces the frames instead, and VSync is
+ * tried again every few seconds: one long wait says the display is still off.
+ * The first few presents of a try only fill the empty queue and return at once,
+ * so it takes several quick ones to say that it is back. */
+#define BLIND_WAIT_MS  100.0
+#define BLIND_RETRY_MS 5000
+static int s_blind;                    /* pacing without the display */
+
+static void present_chain(void)
+{
+    static ULONGLONG retry;
+    static int slow, quick;
+    LARGE_INTEGER a, b;
+    int wait = s_set.vsync && (!s_blind || GetTickCount64() >= retry);
+
+    QueryPerformanceCounter(&a);
+    IDXGISwapChain_Present(s_chain, wait ? 1 : 0, 0);
+    if (!s_set.vsync) { s_blind = slow = 0; return; }
+    if (!wait) return;
+    QueryPerformanceCounter(&b);
+    if ((double)(b.QuadPart - a.QuadPart) * 1000.0 / (double)s_qpf.QuadPart < BLIND_WAIT_MS) {
+        if (s_blind && ++quick < 8) return;
+        if (s_blind) fprintf(stderr, "[GPU11] the display is back: VSync again\n");
+        s_blind = slow = quick = 0;
+        return;
+    }
+    if (!s_blind && ++slow < 3) return;
+    if (!s_blind) fprintf(stderr, "[GPU11] the display is not refreshing (asleep or locked): timer pacing\n");
+    s_blind = 1;
+    quick = 0;
+    retry = GetTickCount64() + BLIND_RETRY_MS;
+}
+
+/* Windows does not count a gamepad as someone being there, so the screen went
+ * to sleep in the middle of play. Says so while ours is the active window. */
+static void keep_display_awake(void)
+{
+    static ULONGLONG next;
+    ULONGLONG now = GetTickCount64();
+    if (now < next) return;
+    next = now + 20000;
+    if (s_hwnd && GetForegroundWindow() == s_hwnd)
+        SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+}
+
 static void frame_cap(void)
 {
     LARGE_INTEGER now;
     LONGLONG period;
-    if (s_set.fps_cap <= 0) return;
+    int cap = s_set.fps_cap;
+    if (s_blind && (cap <= 0 || cap > 60)) cap = 60;
+    if (cap <= 0) return;
     /* With VSync on, Present already waits for the display. A software cap
      * at or above the refresh rate (the default: 60 on a 60 Hz screen) then
      * runs a second clock against it: the two drift, and every so often
@@ -2699,11 +2750,11 @@ static void frame_cap(void)
      * is visible as a regular stutter. Let VSync alone pace those frames;
      * a cap below the refresh rate (30 on 60 Hz, 60 on 144 Hz) still
      * applies. */
-    if (s_set.vsync) {
+    if (s_set.vsync && !s_blind) {
         int hz = display_hz();
         if (hz && s_set.fps_cap >= hz - 1) { s_next_frame.QuadPart = 0; return; }
     }
-    period = s_qpf.QuadPart / s_set.fps_cap;
+    period = s_qpf.QuadPart / cap;
     QueryPerformanceCounter(&now);
     if (!s_next_frame.QuadPart || now.QuadPart - s_next_frame.QuadPart > period * 4)
         s_next_frame.QuadPart = now.QuadPart;
@@ -2744,8 +2795,9 @@ static void present(void)
         if (ow > (float)s_bbw - 32) { ui *= ((float)s_bbw - 32) / ow; ow = OV_W * ui; oh = OV_H * ui; }
         blit(s_ov_srv, s_bb_rtv, x + 16.0f, y + 16.0f, ow, oh, 0, s_blend_alpha);
     }
-    IDXGISwapChain_Present(s_chain, s_set.vsync ? 1 : 0, 0);
+    present_chain();
     frame_cap();
+    keep_display_awake();
 }
 
 /* ---- the three callbacks ---------------------------------------------- */
