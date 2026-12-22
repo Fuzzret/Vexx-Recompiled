@@ -56,8 +56,10 @@ typedef void (*recomp_func_t)(void);
 #else
 #  define VEXX_TLS _Thread_local
 #endif
+#ifndef RECOMP_FIXED_REGS   /* else recomp_host_regs.h has them */
 extern VEXX_TLS uint32_t g_eax, g_ecx, g_edx, g_esp;
 extern VEXX_TLS uint32_t g_ebx, g_esi, g_edi;
+#endif
 extern ptrdiff_t g_xbox_mem_offset;
 
 /* ── Vexx: XDK Direct3D fence semaphore ────────────────────── */
@@ -670,3 +672,14 @@ void sub_00120850_enter(void)
     s_level_wanted = 0;
 }
 
+/* Called where the game loads an x87 control word asking for single precision.
+ * The optimised generated code (tools/optimize_gen.py) leaves out the rounding
+ * that would take, because the game has not been seen to ask. */
+void recomp_fp_single_precision(void)
+{
+    static int said;
+    if (said) return;
+    said = 1;
+    fprintf(stderr, "[X87] the game set single precision; this build does not round for it\n");
+    fflush(stderr);
+}

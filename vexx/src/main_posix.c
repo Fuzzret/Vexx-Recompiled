@@ -43,8 +43,10 @@
 
 #define VEXX_ENTRY_POINT 0x00111224
 
+#ifndef RECOMP_FIXED_REGS   /* else recomp_host_regs.h has them */
 extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_esp;
 extern RECOMP_TLS uint32_t g_ebx, g_esi, g_edi;
+#endif
 extern ptrdiff_t g_xbox_mem_offset;
 extern uint32_t g_xbox_code_lo, g_xbox_code_hi;
 

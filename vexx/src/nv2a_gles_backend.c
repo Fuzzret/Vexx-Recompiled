@@ -1577,6 +1577,56 @@ static void frame_cap(void)
     }
 }
 
+/* VEXX_SHOT=<file.bmp>[,<seconds>]: the window's picture, written over and
+ * over every so many seconds (5). It is read from the GPU, so it works with
+ * the screen off and on a machine with no screen at all. */
+static void shot_maybe(int w, int h)
+{
+    static char path[512];
+    static double every, next;
+    uint8_t *px, *row, head[54] = { 'B', 'M' };
+    uint32_t stride = ((uint32_t)w * 3u + 3u) & ~3u, size = 54u + stride * (uint32_t)h, v;
+    FILE *f;
+    int x, y;
+
+    if (every < 0) return;
+    if (!every) {
+        const char *e = getenv("VEXX_SHOT"), *c;
+        every = -1;
+        if (!e || !*e) return;
+        c = strrchr(e, ',');
+        snprintf(path, sizeof path, "%.*s", c ? (int)(c - e) : (int)strlen(e), e);
+        every = c ? atof(c + 1) * 1000.0 : 5000.0;
+        if (every < 100.0) every = 100.0;
+        next = now_ms() + every;
+    }
+    if (now_ms() < next) return;
+    next = now_ms() + every;
+    px = malloc((size_t)w * h * 4);
+    row = calloc(1, stride);
+    f = px && row ? fopen(path, "wb") : NULL;
+    if (f) {
+        glPixelStorei(GL_PACK_ALIGNMENT, 4);
+        glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        memcpy(head + 2, &size, 4);
+        v = 54; memcpy(head + 10, &v, 4);
+        v = 40; memcpy(head + 14, &v, 4);
+        memcpy(head + 18, &w, 4); memcpy(head + 22, &h, 4);
+        head[26] = 1; head[28] = 24;
+        fwrite(head, 1, 54, f);
+        for (y = 0; y < h; y++) {      /* both are bottom row first */
+            const uint8_t *s = px + (size_t)y * w * 4;
+            for (x = 0; x < w; x++) {
+                row[x * 3] = s[x * 4 + 2]; row[x * 3 + 1] = s[x * 4 + 1]; row[x * 3 + 2] = s[x * 4];
+            }
+            fwrite(row, 1, stride, f);
+        }
+        fclose(f);
+    }
+    free(px);
+    free(row);
+}
+
 static void present(void)
 {
     int dw = 0, dh = 0;
@@ -1624,6 +1674,7 @@ static void present(void)
         glBindVertexArray(s_blit_vao);
         glDrawArrays(GL_TRIANGLES, 0, 3);
     }
+    shot_maybe(dw, dh);
     SDL_GL_SwapWindow(s_win);
     s_rs.valid = 0;               /* the blit changed state behind the cache */
     s_cur_prog = NULL;

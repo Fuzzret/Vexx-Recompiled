@@ -39,6 +39,20 @@ if(NOT WIN32)
     set(XBOXRECOMP_BUILD_D3D8 OFF CACHE BOOL "" FORCE)
 endif()
 
+# On an ARM handheld the guest's registers live in host registers and its memory
+# at a fixed address (xboxrecomp/src/kernel/recomp_host_regs.h). Everything that
+# can stand between two pieces of guest code on the stack is built with the
+# same flags, which here means every C file.
+option(VEXX_FIXED_REGS "AArch64 + GCC: guest registers in host registers" ON)
+if(VEXX_FIXED_REGS AND CMAKE_C_COMPILER_ID STREQUAL "GNU"
+        AND CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
+    add_compile_definitions(RECOMP_FIXED_REGS RECOMP_FIXED_BASE=0x1000000000)
+    add_compile_options("SHELL:-include \"${XBOXRECOMP_DIR}/src/kernel/recomp_host_regs.h\"")
+    foreach(reg RANGE 19 26)
+        add_compile_options(-ffixed-x${reg})
+    endforeach()
+endif()
+
 # Add xboxrecomp as a subdirectory -- this builds all 6 runtime libraries
 # and provides the 'xboxrecomp' umbrella target to link against.
 add_subdirectory(${XBOXRECOMP_DIR} ${CMAKE_BINARY_DIR}/xboxrecomp)
@@ -52,7 +66,21 @@ add_subdirectory(${XBOXRECOMP_DIR} ${CMAKE_BINARY_DIR}/xboxrecomp)
 # without a manual re-configure. A plain GLOB is evaluated once at configure
 # time, so a newly generated file (an extra chunk, recomp_stubs_unresolved.c)
 # is silently left out of the build and shows up as unresolved externals.
-file(GLOB RECOMP_GEN_SOURCES CONFIGURE_DEPENDS "src/recomp/gen/*.c")
+#
+# gen_opt is the same code after tools/optimize_gen.py, which keeps the x87
+# stack in local variables. It is used when it is there; VEXX_GEN=gen picks the
+# recompiler's own output.
+set(VEXX_GEN "" CACHE STRING "Generated code to build: gen, gen_opt, or empty for gen_opt if present")
+set(VEXX_GEN_NAME ${VEXX_GEN})
+if(NOT VEXX_GEN_NAME)
+    if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/recomp/gen_opt/recomp_dispatch.c)
+        set(VEXX_GEN_NAME gen_opt)
+    else()
+        set(VEXX_GEN_NAME gen)
+    endif()
+endif()
+message(STATUS "Generated code: src/recomp/${VEXX_GEN_NAME}")
+file(GLOB RECOMP_GEN_SOURCES CONFIGURE_DEPENDS "src/recomp/${VEXX_GEN_NAME}/*.c")
 
 # Core game sources. Windows renders through Direct3D 11; Linux (desktop and
 # the R36S handheld) through OpenGL ES 3.0 on SDL2.
@@ -99,6 +127,12 @@ set(VEXX_OBJECTS $<TARGET_OBJECTS:vexx_glue>)
 if(RECOMP_GEN_SOURCES)
     add_library(vexx_gen OBJECT ${RECOMP_GEN_SOURCES})
     target_link_libraries(vexx_gen PRIVATE xboxrecomp)
+    if(NOT MSVC)
+        # The x87 does not raise errno or trap here, so sqrt is one instruction.
+        # Every thread-local is in the program itself: no lookup through the GOT.
+        target_compile_options(vexx_gen PRIVATE
+            -fno-math-errno -fno-trapping-math -ftls-model=local-exec)
+    endif()
     target_include_directories(vexx_gen PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
         ${CMAKE_CURRENT_SOURCE_DIR}/src/recomp
