@@ -402,7 +402,16 @@ static int device_setup(void)
     Uint32 flags = SDL_WINDOW_OPENGL | SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE;
     const char *e;
 
-    s_cull = (e = getenv("VEXX_GPU_CULL")) && e[0] == '1';
+    /* Faces turned away are dropped, as on the console: half of a tile GPU's
+     * triangle work. The executor then has to keep a strip's winding when it
+     * takes one apart, which it does only if asked. VEXX_GPU_CULL=0: draw all. */
+    s_cull = !((e = getenv("VEXX_GPU_CULL")) && e[0] == '0');
+    if (s_cull)
+#if defined(_WIN32)
+        _putenv("RECOMP_STRIP_ALT_WINDING=1");
+#else
+        setenv("RECOMP_STRIP_ALT_WINDING", "1", 1);
+#endif
     SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
 #if defined(_WIN32)
     SDL_SetHint(SDL_HINT_OPENGL_ES_DRIVER, "1");     /* libEGL.dll, not WGL */

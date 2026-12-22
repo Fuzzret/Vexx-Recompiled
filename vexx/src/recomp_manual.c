@@ -599,12 +599,15 @@ static char s_level_path[160];
 static volatile long s_level_wanted;          /* 1 = s_level_path is ready */
 static volatile int s_level_state = 1;        /* 0 ready, 1 no game running, 2 paused, 3 changing */
 
+static char s_level_queued[96];               /* what the game has in line, for the log */
+
 int vexx_level_state(void) { return s_level_state; }
 
 int vexx_level_request(const char *path)
 {
     if (s_level_state != 0 || s_level_wanted) {
-        fprintf(stderr, "[LEVEL] not now (state %d, pending %d)\n", s_level_state, (int)s_level_wanted);
+        fprintf(stderr, "[LEVEL] not now (state %d, pending %d, queued \"%s\")\n",
+                s_level_state, (int)s_level_wanted, s_level_queued);
         return 0;
     }
     snprintf(s_level_path, sizeof s_level_path, "$\\%s", path);
@@ -631,7 +634,15 @@ static int level_state_now(uint32_t game)
     uint32_t first = vexx_guest_rd32(game + 0x10), end = vexx_guest_rd32(game + 0x14), p, v;
     int world = 0;
     p = vexx_guest_rd32(game + 0x2C);
-    if (vexx_is_ptr(p) && vexx_guest_rd32(p - 8)) return 3;
+    if (vexx_is_ptr(p) && vexx_guest_rd32(p - 8)) {
+        if (s_level_state != 3) {
+            int i;
+            for (i = 0; i < (int)sizeof s_level_queued - 1; i++)
+                if (!(s_level_queued[i] = *(volatile char *)((uintptr_t)p + i + g_xbox_mem_offset))) break;
+            fprintf(stderr, "[LEVEL] the game queued \"%s\"\n", s_level_queued);
+        }
+        return 3;
+    }
     if (!vexx_is_ptr(first) || end <= first || end - first > 0x400) return 1;
     for (p = first; p < end; p += 4) {
         uint32_t lv = vexx_guest_rd32(p);
