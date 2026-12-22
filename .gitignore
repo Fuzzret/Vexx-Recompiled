@@ -5,3 +5,7 @@ build/
 __pycache__/
 build-*/
 r36s/dist/
+
+installer/cache/
+installer/build/
+installer/dist/

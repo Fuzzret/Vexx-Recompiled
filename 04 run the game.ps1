@@ -29,12 +29,13 @@ $env:RECOMP_KEYBOARD      = "1"   # keyboard drives that pad (map printed below)
 $cpu = [Environment]::ProcessorCount
 $env:RECOMP_RASTER_THREADS = [string][Math]::Max(2, $cpu - 1)
 Write-Host ""
-Write-Host "Controls (click the game window first so it has keyboard focus):"
+Write-Host "Default controls (change them in vexx_settings.ini: [keys], [mouse]; click the game window first so it has keyboard focus):"
 Write-Host "  Enter = START      Backspace = BACK"
 Write-Host "  Z = A   X = B   C = X   V = Y   Q = White   E = Black"
 Write-Host "  1 = left trigger   3 = right trigger"
 Write-Host "  WASD = left stick  IJKL = right stick  arrows = D-pad"
 Write-Host "  Shift / Ctrl = left / right stick click"
+Write-Host "  Mouse camera: set look=1 under [mouse]   F7 frees / grabs the mouse"
 Write-Host "  F10 = graphics settings   F11 / Alt+Enter = fullscreen"
 Write-Host ""
 # Diagnostics: off for play, on with -Diag.

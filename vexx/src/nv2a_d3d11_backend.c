@@ -60,6 +60,7 @@
 #pragma comment(lib, "winmm.lib")
 
 #include "../../xboxrecomp/src/kernel/nv2a_backend.h"
+#include "../../xboxrecomp/src/input/input_map.h"       /* control names, binding text */
 #include "../../xboxrecomp/src/d3d/d3d8_swizzle.h"   /* xbox_swizzle_masks, swizzle_deposit, DXT sizes */
 
 extern ptrdiff_t xbox_GetMemoryOffset(void);
@@ -77,7 +78,9 @@ static ID3D11Buffer          *s_cb;
 static ID3D11Buffer          *s_vb;
 static UINT                   s_vb_cap;          /* vertices */
 static ID3D11RasterizerState *s_rs;
-static int                    s_failed;          /* setup failed: draw nothing */
+static ID3D11RasterizerState *s_rs_scissor;      /* s_rs with the scissor test on */
+static int                    s_scissor;         /* VEXX_GPU_SCISSOR (default on) */
+static int                    s_failed;         /* setup failed: draw nothing */
 static int                    s_ready;           /* device, shaders and states all built */
 static int                    s_cull;            /* VEXX_GPU_CULL */
 static int                    s_point;           /* VEXX_GPU_FILTER=point */
@@ -131,12 +134,31 @@ typedef struct {
     int fullscreen;     /* 0/1 (borderless) */
     int window_scale;   /* 1..4: windowed client size = 640x480 * this */
     int aspect;         /* ASPECT_* */
+    int msaa;           /* 1 (off), 2, 4 or 8 samples a pixel */
 } Settings;
 
-static Settings s_set = { 2, FILT_BILINEAR, 1, 60, 0, 2, ASPECT_4_3 };
+static Settings s_set = { 2, FILT_BILINEAR, 1, 60, 0, 2, ASPECT_4_3, 1 };
 static char     s_ini[MAX_PATH];
 static char     s_pad_remap[256];   /* [controls] remap, handed to the input layer */
 static char     s_pad_invert[64];   /* [controls] invert */
+static int      s_rumble = 1;       /* [controls] rumble */
+
+/* [keys]: the keyboard and mouse buttons for each Xbox control, as binding
+ * text ("Z", "Space, Mouse1", "none"); [mouse]: mouse camera. Both are handed
+ * to the input layer as RECOMP_KEY_* / RECOMP_MKB_* at start. */
+static char s_keys[INPUT_CONTROL_COUNT][64];
+static char s_key_diag[16] = "round";     /* [keys] diagonal: round | full */
+static int  s_mouse_look;                  /* [mouse] look */
+static int  s_mouse_sens = 100;            /* [mouse] sensitivity, percent */
+static int  s_mouse_invert_y;              /* [mouse] invert_y */
+static char s_mouse_toggle[16] = "F7";     /* [mouse] toggle: key that grabs / frees the mouse */
+
+/* [audio]: master volume (percent, applied live) and the speaker layout
+ * (stereo, or surround: 5.1 output and the console reporting surround to the
+ * game; read at start). */
+static int  s_volume = 100;
+static int  s_surround;
+extern void xa2_set_volume(float volume);     /* xboxrecomp src/apu */
 
 static const char *aspect_name(int a)
 {
@@ -166,6 +188,48 @@ static void settings_path(void)
     else strcpy(s_ini, "vexx_settings.ini");
 }
 
+/* The map the keyboard has when nothing is set: what the ini starts with. */
+static void keys_defaults(char out[INPUT_CONTROL_COUNT][64])
+{
+    InputBindings b;
+    int c;
+    xbox_InputKeyboardBindings(&b);
+    for (c = 0; c < INPUT_CONTROL_COUNT; c++) {
+        if (!xbox_InputMap_BindingsFormat(&b, c, out[c], 64)) out[c][0] = 0;
+        if (!out[c][0]) snprintf(out[c], 64, "none");
+    }
+}
+
+static void keys_load(void)
+{
+    char def[INPUT_CONTROL_COUNT][64], probe[8];
+    int c;
+    keys_defaults(def);
+    for (c = 0; c < INPUT_CONTROL_COUNT; c++) {
+        const char *name = xbox_InputMap_ControlName(c);
+        GetPrivateProfileStringA("keys", name, "", s_keys[c], sizeof s_keys[c], s_ini);
+        if (!s_keys[c][0]) {   /* missing (or blank): the default, written back so people can find it */
+            snprintf(s_keys[c], sizeof s_keys[c], "%s", def[c]);
+            WritePrivateProfileStringA("keys", name, s_keys[c], s_ini);
+        }
+    }
+    GetPrivateProfileStringA("keys", "diagonal", "round", s_key_diag, sizeof s_key_diag, s_ini);
+    if (GetPrivateProfileStringA("keys", "diagonal", "\x01", probe, sizeof probe, s_ini) == 1 && probe[0] == 1)
+        WritePrivateProfileStringA("keys", "diagonal", s_key_diag, s_ini);
+    s_mouse_look     = GetPrivateProfileIntA("mouse", "look", 0, s_ini) ? 1 : 0;
+    s_mouse_sens     = clampi(GetPrivateProfileIntA("mouse", "sensitivity", 100, s_ini), 5, 1000);
+    s_mouse_invert_y = GetPrivateProfileIntA("mouse", "invert_y", 0, s_ini) ? 1 : 0;
+    GetPrivateProfileStringA("mouse", "toggle", "F7", s_mouse_toggle, sizeof s_mouse_toggle, s_ini);
+    if ((int)GetPrivateProfileIntA("mouse", "sensitivity", -1, s_ini) < 0) {   /* older ini */
+        char v[16];
+        WritePrivateProfileStringA("mouse", "look", s_mouse_look ? "1" : "0", s_ini);
+        snprintf(v, sizeof v, "%d", s_mouse_sens);
+        WritePrivateProfileStringA("mouse", "sensitivity", v, s_ini);
+        WritePrivateProfileStringA("mouse", "invert_y", s_mouse_invert_y ? "1" : "0", s_ini);
+        WritePrivateProfileStringA("mouse", "toggle", s_mouse_toggle, s_ini);
+    }
+}
+
 static void settings_load(void)
 {
     char buf[32];
@@ -174,6 +238,8 @@ static void settings_load(void)
     GetPrivateProfileStringA("graphics", "texture_filter", "bilinear", buf, sizeof buf, s_ini);
     s_set.filter = !strcmp(buf, "point") ? FILT_POINT : !strcmp(buf, "anisotropic4") ? FILT_ANISO4
                  : !strcmp(buf, "anisotropic16") ? FILT_ANISO16 : FILT_BILINEAR;
+    s_set.msaa         = clampi(GetPrivateProfileIntA("graphics", "antialiasing", 0, s_ini), 1, 8);
+    s_set.msaa         = s_set.msaa >= 8 ? 8 : s_set.msaa >= 4 ? 4 : s_set.msaa >= 2 ? 2 : 1;
     s_set.vsync        = GetPrivateProfileIntA("graphics", "vsync", s_set.vsync, s_ini) ? 1 : 0;
     s_set.fps_cap      = clampi(GetPrivateProfileIntA("graphics", "fps_cap", s_set.fps_cap, s_ini), 0, 1000);
     s_set.fullscreen   = GetPrivateProfileIntA("display", "fullscreen", s_set.fullscreen, s_ini) ? 1 : 0;
@@ -182,6 +248,18 @@ static void settings_load(void)
     s_set.aspect = aspect_from_name(buf);
     GetPrivateProfileStringA("controls", "remap", "", s_pad_remap, sizeof s_pad_remap, s_ini);
     GetPrivateProfileStringA("controls", "invert", "", s_pad_invert, sizeof s_pad_invert, s_ini);
+    s_rumble = GetPrivateProfileIntA("controls", "rumble", 1, s_ini) ? 1 : 0;
+    xbox_InputPadRumbleEnable(s_rumble);
+    keys_load();
+    s_volume = clampi(GetPrivateProfileIntA("audio", "volume", s_volume, s_ini), 0, 100);
+    GetPrivateProfileStringA("audio", "output", "stereo", buf, sizeof buf, s_ini);
+    s_surround = !strcmp(buf, "surround");
+    if ((int)GetPrivateProfileIntA("audio", "volume", -1, s_ini) < 0) {   /* older ini: add the keys */
+        char v[16];
+        snprintf(v, sizeof v, "%d", s_volume);
+        WritePrivateProfileStringA("audio", "volume", v, s_ini);
+        WritePrivateProfileStringA("audio", "output", s_surround ? "surround" : "stereo", s_ini);
+    }
     s_smoke_bright  = clampi(GetPrivateProfileIntA("effects", "smoke_brightness", s_smoke_bright, s_ini), 0, 100);
     s_smoke_opacity = clampi(GetPrivateProfileIntA("effects", "smoke_opacity", s_smoke_opacity, s_ini), 0, 100);
     /* GetPrivateProfileIntA returns UINT: a missing key comes back as
@@ -208,11 +286,36 @@ static void settings_apply_env(void)
 {
     if (s_pad_remap[0] && !getenv("RECOMP_PAD_REMAP"))   _putenv_s("RECOMP_PAD_REMAP", s_pad_remap);
     if (s_pad_invert[0] && !getenv("RECOMP_PAD_INVERT")) _putenv_s("RECOMP_PAD_INVERT", s_pad_invert);
+    {
+        int c;
+        char v[16];
+        for (c = 0; c < INPUT_CONTROL_COUNT; c++) {
+            char var[48] = "RECOMP_KEY_";
+            const char *name = xbox_InputMap_ControlName(c);
+            size_t n = strlen(var), i;
+            for (i = 0; name[i] && n + 1 < sizeof var; i++) var[n++] = (char)(name[i] >= 'a' && name[i] <= 'z' ? name[i] - 32 : name[i]);
+            var[n] = 0;
+            if (s_keys[c][0] && !getenv(var)) _putenv_s(var, s_keys[c]);
+        }
+        if (!getenv("RECOMP_KEY_DIAGONAL")) _putenv_s("RECOMP_KEY_DIAGONAL", s_key_diag);
+        if (s_mouse_look && !getenv("RECOMP_MKB")) {
+            _putenv_s("RECOMP_MKB", "1");
+            _putenv_s("RECOMP_MKB_KEYS", "0");     /* keys and buttons are the [keys] bindings */
+            snprintf(v, sizeof v, "%.2f", s_mouse_sens / 100.0);
+            if (!getenv("RECOMP_MKB_SENS")) _putenv_s("RECOMP_MKB_SENS", v);
+            if (s_mouse_invert_y && !getenv("RECOMP_MKB_INVERT_Y")) _putenv_s("RECOMP_MKB_INVERT_Y", "1");
+            if (!getenv("RECOMP_MKB_TOGGLE")) _putenv_s("RECOMP_MKB_TOGGLE", s_mouse_toggle);
+        }
+    }
     /* The game asks the kernel whether the TV is widescreen. Say yes only
      * when the picture is shown wider than 4:3, or a game that honours the
      * flag would draw 16:9 into a 4:3 box and look squeezed. */
-    if (!getenv("RECOMP_WIDESCREEN"))
-        _putenv_s("RECOMP_WIDESCREEN", s_set.aspect == ASPECT_4_3 ? "0" : "1");
+    if (!getenv("RECOMP_VIDEO_WIDESCREEN"))
+        _putenv_s("RECOMP_VIDEO_WIDESCREEN", s_set.aspect == ASPECT_4_3 ? "0" : "1");
+    /* Read by the audio device (5.1 voice), the DSP stage (speaker bins) and
+     * the kernel (the console's audio setting), all at their start. */
+    if (s_surround && !getenv("RECOMP_AUDIO_SURROUND"))
+        _putenv_s("RECOMP_AUDIO_SURROUND", "1");
 }
 
 static void settings_save(void)
@@ -222,11 +325,15 @@ static void settings_save(void)
     settings_path();
     snprintf(v, sizeof v, "%d", s_set.res_scale);    WritePrivateProfileStringA("graphics", "resolution_scale", v, s_ini);
     WritePrivateProfileStringA("graphics", "texture_filter", fnames[s_set.filter], s_ini);
+    WritePrivateProfileStringA("graphics", "antialiasing", s_set.msaa == 8 ? "8" : s_set.msaa == 4 ? "4"
+                               : s_set.msaa == 2 ? "2" : "0", s_ini);
     snprintf(v, sizeof v, "%d", s_set.vsync);        WritePrivateProfileStringA("graphics", "vsync", v, s_ini);
     snprintf(v, sizeof v, "%d", s_set.fps_cap);      WritePrivateProfileStringA("graphics", "fps_cap", v, s_ini);
     snprintf(v, sizeof v, "%d", s_set.fullscreen);   WritePrivateProfileStringA("display", "fullscreen", v, s_ini);
     snprintf(v, sizeof v, "%d", s_set.window_scale); WritePrivateProfileStringA("display", "window_scale", v, s_ini);
     WritePrivateProfileStringA("display", "aspect", aspect_name(s_set.aspect), s_ini);
+    snprintf(v, sizeof v, "%d", s_volume);        WritePrivateProfileStringA("audio", "volume", v, s_ini);
+    WritePrivateProfileStringA("audio", "output", s_surround ? "surround" : "stereo", s_ini);
     snprintf(v, sizeof v, "%d", s_smoke_bright);  WritePrivateProfileStringA("effects", "smoke_brightness", v, s_ini);
     snprintf(v, sizeof v, "%d", s_smoke_opacity); WritePrivateProfileStringA("effects", "smoke_opacity", v, s_ini);
     /* remap: target=source pairs, e.g. "a=b,b=a" swaps A and B. Names: a b x y
@@ -235,6 +342,7 @@ static void settings_save(void)
      * invert: any of left_x left_y right_x right_y. Read at start. */
     WritePrivateProfileStringA("controls", "remap", s_pad_remap, s_ini);
     WritePrivateProfileStringA("controls", "invert", s_pad_invert, s_ini);
+    WritePrivateProfileStringA("controls", "rumble", s_rumble ? "1" : "0", s_ini);
 }
 
 static int s_port_window;   /* the back end owns the window (else the toolkit's) */
@@ -409,6 +517,9 @@ static int device_setup(void)
         rd.CullMode = D3D11_CULL_NONE;     /* culled per triangle on the CPU */
         rd.DepthClipEnable = FALSE;        /* window z is the title's, unclipped */
         ID3D11Device_CreateRasterizerState(s_dev, &rd, &s_rs);
+        rd.ScissorEnable = TRUE;           /* the title's window clip (draw_state) */
+        ID3D11Device_CreateRasterizerState(s_dev, &rd, &s_rs_scissor);
+        s_scissor = !((e = getenv("VEXX_GPU_SCISSOR")) && e[0] == '0');
     }
     if (!s_cb || !s_rs) {
         fprintf(stderr, "[GPU11] constant buffer / rasterizer state failed\n");
@@ -501,15 +612,24 @@ typedef struct {
     ID3D11Texture2D          *tex, *staging, *resolve;
     ID3D11RenderTargetView   *rtv, *resolve_rtv;
     ID3D11ShaderResourceView *srv;
+    /* Anti-aliasing: draws go to `ms` and `tex` is resolved from it just
+     * before something reads it (target_read). NULL when it is off, and for
+     * the small offscreen targets: shadow maps are sampled with their depth. */
+    ID3D11Texture2D          *ms;
+    ID3D11RenderTargetView   *ms_rtv;
+    uint32_t                  samples;
+    int                       ms_dirty;
     int                       dirty;
     uint64_t                  last_used, drawn_frame;
 } Target;
 
 typedef struct {
-    uint32_t va, w, h;
-    ID3D11Texture2D        *tex;
-    ID3D11DepthStencilView *dsv;
-    uint64_t                last_used;
+    uint32_t va, w, h, gw, gh;             /* real size; the guest's */
+    uint32_t samples;
+    ID3D11Texture2D          *tex;
+    ID3D11DepthStencilView   *dsv;
+    ID3D11ShaderResourceView *srv;         /* depth, for shadow maps */
+    uint64_t                  last_used;
 } Depth;
 
 #define MAX_TARGETS 12
@@ -522,6 +642,8 @@ static void target_release(Target *t)
 {
     if (t->rtv) ID3D11RenderTargetView_Release(t->rtv);
     if (t->srv) ID3D11ShaderResourceView_Release(t->srv);
+    if (t->ms_rtv) ID3D11RenderTargetView_Release(t->ms_rtv);
+    if (t->ms) ID3D11Texture2D_Release(t->ms);
     if (t->resolve_rtv) ID3D11RenderTargetView_Release(t->resolve_rtv);
     if (t->tex) ID3D11Texture2D_Release(t->tex);
     if (t->resolve) ID3D11Texture2D_Release(t->resolve);
@@ -530,6 +652,38 @@ static void target_release(Target *t)
 }
 
 static void readback(Target *t);
+
+/* The view to draw into, and the one to read from (resolved if need be). */
+static ID3D11RenderTargetView *target_rtv(Target *t)
+{
+    if (!t->ms) return t->rtv;
+    t->ms_dirty = 1;
+    return t->ms_rtv;
+}
+
+static ID3D11ShaderResourceView *target_read(Target *t)
+{
+    if (t->ms && t->ms_dirty) {
+        ID3D11DeviceContext_ResolveSubresource(s_ctx, (ID3D11Resource *)t->tex, 0,
+                                               (ID3D11Resource *)t->ms, 0, DXGI_FORMAT_B8G8R8A8_UNORM);
+        t->ms_dirty = 0;
+    }
+    return t->srv;
+}
+
+/* Samples for a target: only the screen-sized ones, and only as many as the
+ * card does for both formats. */
+static uint32_t target_samples(uint32_t w)
+{
+    uint32_t n = (uint32_t)s_set.msaa;
+    UINT qc, qz;
+    if (w < 640) return 1;
+    for (; n > 1; n >>= 1)
+        if (SUCCEEDED(ID3D11Device_CheckMultisampleQualityLevels(s_dev, DXGI_FORMAT_B8G8R8A8_UNORM, n, &qc)) && qc
+            && SUCCEEDED(ID3D11Device_CheckMultisampleQualityLevels(s_dev, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, n, &qz)) && qz)
+            return n;
+    return 1;
+}
 
 /* Is [va, va+bytes) guest memory: the 64 MB of RAM, at 0 or through the
  * contiguous window? The title's surface and texture addresses are not always
@@ -576,7 +730,7 @@ static void target_seed(Target *t)
     sd.pSysMem = px; sd.SysMemPitch = t->w * 4; sd.SysMemSlicePitch = 0;
     if (SUCCEEDED(ID3D11Device_CreateTexture2D(s_dev, &td, &sd, &tmp))
         && SUCCEEDED(ID3D11Device_CreateShaderResourceView(s_dev, (ID3D11Resource *)tmp, NULL, &srv)))
-        blit(srv, t->rtv, 0, 0, (float)t->rw, (float)t->rh, 0, NULL);
+        blit(srv, target_rtv(t), 0, 0, (float)t->rw, (float)t->rh, 0, NULL);
     if (srv) ID3D11ShaderResourceView_Release(srv);
     if (tmp) ID3D11Texture2D_Release(tmp);
     free(px);
@@ -638,6 +792,23 @@ static Target *target_for(const Nv2aSurface *s)
             target_release(victim);
             return NULL;
         }
+        victim->samples = target_samples(w);
+        if (victim->samples > 1) {
+            td.SampleDesc.Count = victim->samples;
+            td.BindFlags = D3D11_BIND_RENDER_TARGET;
+            if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &victim->ms))
+                || FAILED(ID3D11Device_CreateRenderTargetView(s_dev, (ID3D11Resource *)victim->ms,
+                                                              NULL, &victim->ms_rtv))) {
+                static int warned;
+                if (!warned++)
+                    fprintf(stderr, "[GPU11] no %ux anti-aliasing at %ux%u (out of video memory?)\n",
+                            victim->samples, victim->rw, victim->rh);
+                if (victim->ms) ID3D11Texture2D_Release(victim->ms);
+                victim->ms = NULL;
+                victim->samples = 1;
+            }
+            td.SampleDesc.Count = 1;
+        }
         td.Width = w; td.Height = h;
         if (sc > 1) {
             td.BindFlags = D3D11_BIND_RENDER_TARGET;
@@ -662,15 +833,16 @@ static Target *target_for(const Nv2aSurface *s)
     return victim;
 }
 
-static ID3D11DepthStencilView *depth_for(uint32_t zeta_va, uint32_t w, uint32_t h)
+static ID3D11DepthStencilView *depth_for(uint32_t zeta_va, const Target *t)
 {
     Depth *d, *victim = NULL;
+    uint32_t w = t->rw, h = t->rh;
     int i;
 
     if (!zeta_va) return NULL;
     for (i = 0; i < MAX_DEPTHS; i++) {
         d = &s_dp[i];
-        if (d->tex && d->va == zeta_va && d->w == w && d->h == h) {
+        if (d->tex && d->va == zeta_va && d->w == w && d->h == h && d->samples == t->samples) {
             d->last_used = ++s_use_clock;
             return d->dsv;
         }
@@ -682,33 +854,62 @@ static ID3D11DepthStencilView *depth_for(uint32_t zeta_va, uint32_t w, uint32_t 
     }
     if (victim->tex) {
         ID3D11DepthStencilView_Release(victim->dsv);
+        if (victim->srv) ID3D11ShaderResourceView_Release(victim->srv);
         ID3D11Texture2D_Release(victim->tex);
         memset(victim, 0, sizeof *victim);
     }
     {
         D3D11_TEXTURE2D_DESC td;
+        D3D11_DEPTH_STENCIL_VIEW_DESC dd;
+        D3D11_SHADER_RESOURCE_VIEW_DESC rd;
         memset(&td, 0, sizeof td);
+        memset(&dd, 0, sizeof dd);
+        memset(&rd, 0, sizeof rd);
+        dd.Format = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+        dd.ViewDimension = t->samples > 1 ? D3D11_DSV_DIMENSION_TEXTURE2DMS : D3D11_DSV_DIMENSION_TEXTURE2D;
+        rd.Format = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+        rd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        rd.Texture2D.MipLevels = 1;
         td.Width = w; td.Height = h; td.MipLevels = 1; td.ArraySize = 1;
-        td.Format = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
-        td.SampleDesc.Count = 1;
+        td.Format = DXGI_FORMAT_R32G8X24_TYPELESS;
+        td.SampleDesc.Count = t->samples;
         td.Usage = D3D11_USAGE_DEFAULT;
-        td.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+        td.BindFlags = D3D11_BIND_DEPTH_STENCIL | (t->samples > 1 ? 0 : D3D11_BIND_SHADER_RESOURCE);
         if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &victim->tex)))
             return NULL;
         if (FAILED(ID3D11Device_CreateDepthStencilView(s_dev, (ID3D11Resource *)victim->tex,
-                                                       NULL, &victim->dsv))) {
+                                                       &dd, &victim->dsv))) {
             ID3D11Texture2D_Release(victim->tex);
             victim->tex = NULL;
             return NULL;
         }
+        if (t->samples > 1
+            || FAILED(ID3D11Device_CreateShaderResourceView(s_dev, (ID3D11Resource *)victim->tex,
+                                                            &rd, &victim->srv)))
+            victim->srv = NULL;         /* only shadow maps need it */
         /* A fresh buffer reads as "far" until the title clears it. */
         ID3D11DeviceContext_ClearDepthStencilView(s_ctx, victim->dsv,
                                                   D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL,
                                                   1.0f, 0);
     }
     victim->va = zeta_va; victim->w = w; victim->h = h;
+    victim->gw = t->w; victim->gh = t->h; victim->samples = t->samples;
     victim->last_used = ++s_use_clock;
     return victim->dsv;
+}
+
+/* The depth buffer a depth texture names (a shadow map the title drew). */
+static Depth *depth_as_texture(const Nv2aTexture *t)
+{
+    Depth *best = NULL;
+    int i;
+    for (i = 0; i < MAX_DEPTHS; i++) {
+        Depth *d = &s_dp[i];
+        if (d->tex && d->srv && ((d->va ^ t->offset) & 0x03FFFFFFu) == 0
+            && (!best || d->last_used > best->last_used))
+            best = d;
+    }
+    return best;
 }
 
 /* Copy a target back into guest memory (A8R8G8B8 or R5G6B5), at guest size. */
@@ -719,6 +920,7 @@ static void readback(Target *t)
     uint32_t x, y;
     double t0 = now_ms();
 
+    target_read(t);
     if (t->resolve) {
         blit(t->srv, t->resolve_rtv, 0, 0, (float)t->w, (float)t->h, 0, NULL);
         ID3D11DeviceContext_CopyResource(s_ctx, (ID3D11Resource *)t->staging,
@@ -762,6 +964,7 @@ static void targets_flush(void)
     for (i = 0; i < MAX_DEPTHS; i++) {
         if (!s_dp[i].tex) continue;
         ID3D11DepthStencilView_Release(s_dp[i].dsv);
+        if (s_dp[i].srv) ID3D11ShaderResourceView_Release(s_dp[i].srv);
         ID3D11Texture2D_Release(s_dp[i].tex);
         memset(&s_dp[i], 0, sizeof s_dp[i]);
     }
@@ -783,6 +986,8 @@ static void targets_flush(void)
 
 typedef struct {
     uint32_t offset, w, h, pitch, color;
+    uint32_t levels;               /* the title's own mip levels in use, 1 = none */
+    int      bump;                 /* blue and green stored with the sign bit flipped */
     uint64_t hash;                 /* raw bytes when known, else decoded */
     uint64_t checked_frame, last_used;
     int      mips;                 /* full chain, regenerated on upload */
@@ -796,6 +1001,9 @@ static uint32_t *s_decode;
 static size_t    s_decode_cap;
 static int       s_texfast = -1;
 
+/* The combiners dim the smoke here, so its texture is read as the hardware
+ * reads it; only the F8 comparison mode still wants the grey stand-in. */
+#define VEXX_G8B8_LITERAL (!s_rc_off)
 #include "nv2a_texel.h"
 
 typedef struct {
@@ -844,6 +1052,34 @@ static void tex_plan(const Nv2aTexture *t, TexPlan *pl)
         pl->raw_bytes = (size_t)t->pitch * t->height;
     }
     pl->known = 1;
+}
+
+/* Bytes of one level of a swizzled or compressed texture. */
+static size_t level_bytes(const Nv2aTexture *t, uint32_t w, uint32_t h)
+{
+    uint32_t bb = d3d8_format_dxt_block_bytes(t->color);
+    if (bb) return (size_t)((w + 3) / 4) * ((h + 3) / 4) * bb;
+    if (t->color == 0x0B) return (size_t)w * h;
+    return (size_t)w * h * lin_bits(lin_twin(t->color)) / 8;
+}
+
+/* The mip levels the title stored after level 0 and asks to be sampled (a
+ * mipmapping MIN filter), and the bytes of all of them. 1: level 0 only. */
+static uint32_t stored_levels(const Nv2aTexture *t, const TexPlan *pl, size_t *bytes)
+{
+    uint32_t n = t->levels, w = t->width, h = t->height, l, min = (t->filter >> 16) & 0xFF;
+    *bytes = pl->raw_bytes;
+    if (!pl->known || t->linear || t->pitch || n < 2 || min < 3 || min > 6) return 1;
+    if (d3d8_format_dxt_block_bytes(t->color) && !pl->dxt) return 1;
+    *bytes = 0;
+    for (l = 0; l < n; l++) {
+        *bytes += level_bytes(t, w, h);
+        if (w == 1 && h == 1) { l++; break; }
+        w = w > 1 ? w >> 1 : 1;
+        h = h > 1 ? h >> 1 : 1;
+    }
+    if (!guest_range_ok(t->offset, *bytes)) { *bytes = pl->raw_bytes; return 1; }
+    return l;
 }
 
 /* Decode into s_decode (already big enough). 1 on success. */
@@ -927,14 +1163,39 @@ static Target *target_as_texture(const Nv2aTexture *t)
     return NULL;
 }
 
-static ID3D11ShaderResourceView *texture_for(const Nv2aTexture *t)
+/* Upload the title's levels 1.. (level 0 is in already). */
+static void bump_flip(uint32_t *px, size_t n)
+{
+    size_t i;
+    for (i = 0; i < n; i++) px[i] ^= 0x00008080u;
+}
+
+static void upload_levels(ID3D11Texture2D *tex, const Nv2aTexture *t, const TexPlan *pl,
+                          const uint8_t *src, uint32_t levels, int bump)
+{
+    Nv2aTexture m = *t;
+    uint32_t l, bb = d3d8_format_dxt_block_bytes(t->color);
+    for (l = 1; l < levels; l++) {
+        src += level_bytes(t, m.width, m.height);
+        m.width  = m.width  > 1 ? m.width  >> 1 : 1;
+        m.height = m.height > 1 ? m.height >> 1 : 1;
+        if (!pl->dxt && !tex_decode_fast(&m, src)) return;
+        if (!pl->dxt && bump) bump_flip(s_decode, (size_t)m.width * m.height);
+        ID3D11DeviceContext_UpdateSubresource(s_ctx, (ID3D11Resource *)tex, l, NULL,
+                                              pl->dxt ? (const void *)src : (const void *)s_decode,
+                                              pl->dxt ? (m.width + 3) / 4 * bb : m.width * 4, 0);
+    }
+}
+
+static ID3D11ShaderResourceView *texture_for(const Nv2aTexture *t, int bump)
 {
     TexEntry *e = NULL, *victim = NULL;
     const uint8_t *src;
     const void *upload;
     TexPlan pl;
-    size_t n;
+    size_t n, bytes;
     uint64_t h = 0;
+    uint32_t levels;
     int i;
     double t0;
 
@@ -953,7 +1214,15 @@ static ID3D11ShaderResourceView *texture_for(const Nv2aTexture *t)
     for (i = 0; i < MAX_TEXTURES; i++) {
         TexEntry *c = &s_tx[i];
         if (c->tex && c->offset == t->offset && c->w == t->width && c->h == t->height
-            && c->pitch == t->pitch && c->color == t->color) { e = c; break; }
+            && c->pitch == t->pitch && c->color == t->color && c->bump == bump) { e = c; break; }
+    }
+    tex_plan(t, &pl);
+    levels = stored_levels(t, &pl, &bytes);
+    if (e && e->levels != levels) {          /* same texels, other mip use: rebuild */
+        ID3D11ShaderResourceView_Release(e->srv);
+        ID3D11Texture2D_Release(e->tex);
+        memset(e, 0, sizeof *e);
+        e = NULL;
     }
     if (e && e->checked_frame == s_frame) {
         e->last_used = ++s_use_clock;
@@ -961,7 +1230,6 @@ static ID3D11ShaderResourceView *texture_for(const Nv2aTexture *t)
     }
 
     t0 = now_ms();
-    tex_plan(t, &pl);
     if (!guest_range_ok(t->offset, pl.known ? pl.raw_bytes : 4)
         || (pl.known && pl.palettised && !guest_range_ok(t->palette, 256 * 4)))
         return NULL;
@@ -969,7 +1237,7 @@ static ID3D11ShaderResourceView *texture_for(const Nv2aTexture *t)
     n = (size_t)t->width * t->height;
 
     if (pl.known) {
-        h = hash_bytes(src, pl.raw_bytes);
+        h = hash_bytes(src, bytes);
         if (pl.palettised)
             h = (h * 1099511628211ull) ^ hash_bytes((const uint8_t *)xbox_GetMemoryOffset()
                                                     + (uintptr_t)t->palette, 256 * 4);
@@ -1009,6 +1277,7 @@ static ID3D11ShaderResourceView *texture_for(const Nv2aTexture *t)
                 return e->srv;
             }
         }
+        if (bump) bump_flip(s_decode, n);
         upload = s_decode;
     } else {
         upload = src;                                /* BCn straight from guest memory */
@@ -1029,13 +1298,14 @@ static ID3D11ShaderResourceView *texture_for(const Nv2aTexture *t)
         }
         {
             /* Anisotropic filtering needs mip levels to choose from: give
-             * uncompressed textures a full chain the GPU regenerates on each
-             * upload. BCn uploads stay single-level (no GenerateMips). */
-            int mips = s_set.filter >= FILT_ANISO4 && !pl.dxt;
+             * uncompressed textures without stored levels a full chain the
+             * GPU regenerates on each upload. BCn ones without stay
+             * single-level (no GenerateMips). */
+            int mips = levels == 1 && s_set.filter >= FILT_ANISO4 && !pl.dxt;
             D3D11_TEXTURE2D_DESC td;
             D3D11_SUBRESOURCE_DATA sd;
             memset(&td, 0, sizeof td);
-            td.Width = t->width; td.Height = t->height; td.MipLevels = mips ? 0 : 1;
+            td.Width = t->width; td.Height = t->height; td.MipLevels = mips ? 0 : levels;
             td.ArraySize = 1;
             td.Format = pl.dxgi;
             td.SampleDesc.Count = 1;
@@ -1045,7 +1315,7 @@ static ID3D11ShaderResourceView *texture_for(const Nv2aTexture *t)
             sd.pSysMem = upload;
             sd.SysMemPitch = pl.row_pitch;
             sd.SysMemSlicePitch = 0;
-            if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, mips ? NULL : &sd, &victim->tex)))
+            if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, mips || levels > 1 ? NULL : &sd, &victim->tex)))
                 return NULL;
             if (FAILED(ID3D11Device_CreateShaderResourceView(s_dev, (ID3D11Resource *)victim->tex,
                                                              NULL, &victim->srv))) {
@@ -1054,20 +1324,24 @@ static ID3D11ShaderResourceView *texture_for(const Nv2aTexture *t)
                 return NULL;
             }
             victim->mips = mips;
-            if (mips) {
+            if (mips || levels > 1)
                 ID3D11DeviceContext_UpdateSubresource(s_ctx, (ID3D11Resource *)victim->tex, 0, NULL,
                                                       upload, pl.row_pitch, 0);
+            if (mips)
                 ID3D11DeviceContext_GenerateMips(s_ctx, victim->srv);
-            }
+            upload_levels(victim->tex, t, &pl, src, levels, bump);
         }
         victim->offset = t->offset; victim->w = t->width; victim->h = t->height;
         victim->pitch = t->pitch; victim->color = t->color;
+        victim->levels = levels;
+        victim->bump = bump;
         e = victim;
     } else {
         ID3D11DeviceContext_UpdateSubresource(s_ctx, (ID3D11Resource *)e->tex, 0, NULL,
                                               upload, pl.row_pitch, 0);
         if (e->mips)
             ID3D11DeviceContext_GenerateMips(s_ctx, e->srv);
+        upload_levels(e->tex, t, &pl, src, levels, bump);
     }
     e->hash = h;
     s_st.uploads++;
@@ -1284,17 +1558,123 @@ static Target *bind_target(const Nv2aSurface *s, const Nv2aRenderState *r,
 {
     Target *t = target_for(s);
     ID3D11DepthStencilView *dsv;
+    ID3D11RenderTargetView *rtv;
     D3D11_VIEWPORT vp;
 
     if (!t) return NULL;
-    dsv = depth_for(r ? r->zeta_va : 0, t->rw, t->rh);
-    ID3D11DeviceContext_OMSetRenderTargets(s_ctx, 1, &t->rtv, dsv);
+    dsv = depth_for(r ? r->zeta_va : 0, t);
+    rtv = target_rtv(t);
+    ID3D11DeviceContext_OMSetRenderTargets(s_ctx, 1, &rtv, dsv);
     memset(&vp, 0, sizeof vp);
     vp.Width = (float)t->rw; vp.Height = (float)t->rh;
     vp.MinDepth = 0.0f; vp.MaxDepth = 1.0f;
     ID3D11DeviceContext_RSSetViewports(s_ctx, 1, &vp);
     if (dsv_out) *dsv_out = dsv;
     return t;
+}
+
+/* Rasterizer state for a draw into `t`: with the title's window clip as the
+ * scissor when it set one. Message boxes scroll their text under a clip, and
+ * without it the text and button prompts ran past the box's border. */
+static UINT                    s_bbw, s_bbh;
+
+/* How much wider than 4:3 the picture is shown, for the camera code in
+ * recomp_manual.c: the game's 640x480 picture is stretched by this much. */
+float vexx_view_widen(void)
+{
+    if (s_set.aspect == ASPECT_16_9) return 4.0f / 3.0f;
+    if (s_set.aspect == ASPECT_STRETCH && s_bbw && s_bbh) {
+        float k = (float)s_bbw * 3.0f / ((float)s_bbh * 4.0f);
+        return k < 1.0f ? 1.0f : k > 2.0f ? 2.0f : k;
+    }
+    return 1.0f;
+}
+
+/* The game's flat pictures (HUD, text, menus: vertices already in screen space,
+ * rhw 1, no depth test) are laid out for 4:3. On a wider picture they are
+ * squeezed about the middle by as much as the presenter stretches them, so
+ * letters keep their shape and line up with the HUD's 3D pieces, which the
+ * wide camera places the same way. What reaches an edge of the screen stays
+ * on it: bars, fades and full-screen passes still cover everything, and a
+ * panel that hangs off the side still does. Returns the squeeze, 1 for none. */
+/* A see-through sheet held in front of the camera to tint the whole picture
+ * (the pause screen's blue): one quad, all at one distance, taller than the
+ * screen and wide enough at 4:3. The wider view leaves its ends showing. */
+static int cover_sheet(const Nv2aSurface *s, const Nv2aBatch *b, UINT n, float k)
+{
+    float x0 = 1e9f, x1 = -1e9f, y0 = 1e9f, y1 = -1e9f, r0 = 1e9f, r1 = -1e9f;
+    float w = (float)s->width, h = (float)s->height;
+    UINT i;
+    if (n < 4 || n > 6 || !b->state->blend_enable || b->state->depth_write) return 0;
+    for (i = 0; i < n; i++) {
+        const Nv2aVertex *v = &b->vertices[i];
+        if (v->x < x0) x0 = v->x;
+        if (v->x > x1) x1 = v->x;
+        if (v->y < y0) y0 = v->y;
+        if (v->y > y1) y1 = v->y;
+        if (v->rhw < r0) r0 = v->rhw;
+        if (v->rhw > r1) r1 = v->rhw;
+    }
+    if (r0 <= 0.0f || r0 == 1.0f || r1 - r0 > r0 * 0.001f) return 0;
+    if (y0 > 1.0f || y1 < h - 1.0f || (x0 <= 0.0f && x1 >= w)) return 0;
+    return w * 0.5f + (x0 - w * 0.5f) * k <= 0.0f && w * 0.5f + (x1 - w * 0.5f) * k >= w;
+}
+
+static float flat_squeeze(const Nv2aSurface *s, const Nv2aBatch *b)
+{
+    const Nv2aRenderState *r = b->state;
+    float k = vexx_view_widen();
+    UINT i, n = b->indices ? b->vertex_count : b->count;
+    if (k == 1.0f) return 1.0f;
+    if (s->width < 640u * (s->aa_sx ? s->aa_sx : 1u)) return 1.0f;   /* not the screen */
+    if (cover_sheet(s, b, n, k)) return k;
+    if (r->depth_test_enable) return 1.0f;
+    for (i = 0; i < n; i++)
+        if (b->vertices[i].rhw != 1.0f) return 1.0f;
+    return 1.0f / k;
+}
+
+static float flat_x(float x, float w, float k)
+{
+    if (k == 1.0f || x <= 1.0f || x >= w - 1.0f) return x;
+    return w * 0.5f + (x - w * 0.5f) * k;
+}
+
+static void draw_rasterizer(const Nv2aRenderState *r, const Target *t, float squeeze)
+{
+    D3D11_RECT rc;
+    uint32_t sc;
+
+    if (!s_scissor || !s_rs_scissor || !r || !r->scissor_enable) {
+        ID3D11DeviceContext_RSSetState(s_ctx, s_rs);
+        return;
+    }
+    sc = t->scale ? t->scale : 1;
+    rc.left   = (LONG)(flat_x((float)r->scissor_x0, (float)t->w, squeeze) * sc);
+    rc.top    = (LONG)(r->scissor_y0 * sc);
+    rc.right  = (LONG)(flat_x((float)r->scissor_x1, (float)t->w, squeeze) * sc);
+    rc.bottom = (LONG)(r->scissor_y1 * sc);
+    if (rc.right > (LONG)t->rw) rc.right = (LONG)t->rw;
+    if (rc.bottom > (LONG)t->rh) rc.bottom = (LONG)t->rh;
+    if (rc.left > rc.right) rc.left = rc.right;
+    if (rc.top > rc.bottom) rc.top = rc.bottom;
+    {   /* the first few distinct clips, for the log */
+        static uint32_t seen[8][4];
+        static int nseen;
+        int k;
+        for (k = 0; k < nseen; k++)
+            if (seen[k][0] == r->scissor_x0 && seen[k][1] == r->scissor_y0
+                && seen[k][2] == r->scissor_x1 && seen[k][3] == r->scissor_y1) break;
+        if (k == nseen && nseen < 8) {
+            seen[nseen][0] = r->scissor_x0; seen[nseen][1] = r->scissor_y0;
+            seen[nseen][2] = r->scissor_x1; seen[nseen][3] = r->scissor_y1;
+            nseen++;
+            fprintf(stderr, "[GPU11] window clip %u,%u - %u,%u on a %ux%u surface\n",
+                    r->scissor_x0, r->scissor_y0, r->scissor_x1, r->scissor_y1, t->w, t->h);
+        }
+    }
+    ID3D11DeviceContext_RSSetState(s_ctx, s_rs_scissor);
+    ID3D11DeviceContext_RSSetScissorRects(s_ctx, 1, &rc);
 }
 
 /* ---- port window: input, fullscreen, settings overlay, present -------- */
@@ -1309,15 +1689,297 @@ extern int  xbox_InputWin32MouseVk(unsigned msg, uint32_t wparam, int *down);
 static HWND                    s_hwnd;
 static IDXGISwapChain         *s_chain;
 static ID3D11RenderTargetView *s_bb_rtv;
-static UINT                    s_bbw, s_bbh;
 static int                     s_resize_pending;
 static int                     s_is_fullscreen;
 static RECT                    s_win_rect;
 static LARGE_INTEGER           s_next_frame;
 static int                     s_pending_targets, s_pending_tex;
 
-enum { M_RES, M_FILTER, M_VSYNC, M_FPS, M_FULL, M_WSIZE, M_ASPECT, M_CLOSE, M_COUNT };
+enum { M_RES, M_FILTER, M_AA, M_VSYNC, M_FPS, M_FULL, M_WSIZE, M_ASPECT,
+       M_VOLUME, M_AUDIO, M_CONTROLS, M_PAD, M_LEVELS, M_CLOSE, M_QUIT, M_COUNT };
 static int s_menu_open, s_menu_sel, s_menu_dirty = 1;
+
+/* The controls page: one row per Xbox control, then these. */
+enum { C_DIAG = INPUT_CONTROL_COUNT, C_RESET, C_BACK, C_COUNT };
+/* The controller page: one row per pad control, the four stick axes, these. */
+enum { P_AXES = INPUT_PAD_CONTROL_COUNT, P_RUMBLE = P_AXES + 4, P_TEST, P_RESET, P_BACK, P_COUNT };
+#define C_ROWS 15                       /* rows shown at once; the lists scroll */
+enum { PAGE_SETTINGS, PAGE_KEYS, PAGE_PAD, PAGE_LEVELS };
+static int s_page;
+static int s_ctl_sel, s_ctl_top;        /* row and first row shown, any list page */
+static int s_bind_wait = -1;            /* control waiting for a key, else -1 */
+static int s_bind_add;                  /* ...to add to its keys rather than replace them */
+static int s_quit_armed;                /* "Quit to desktop" pressed once */
+
+static const char *const k_ctl_label[INPUT_CONTROL_COUNT] = {
+    "D-pad up", "D-pad down", "D-pad left", "D-pad right",
+    "Start", "Back", "Left stick click", "Right stick click",
+    "A", "B", "X", "Y", "Black", "White", "Left trigger", "Right trigger",
+    "Left stick up", "Left stick down", "Left stick left", "Left stick right",
+    "Right stick up", "Right stick down", "Right stick left", "Right stick right",
+};
+
+/* ---- controller page ---- */
+
+static int s_pad_wait = -1;             /* pad control waiting for a button, else -1 */
+static int s_pad_phase;                 /* 0 let go first, 1 press, 2 let go after */
+static ULONGLONG s_rumble_until;        /* the rumble test stops then */
+
+static const char *const k_pad_axis[4] = { "left_x", "left_y", "right_x", "right_y" };
+static const char *const k_pad_axis_label[4] = {
+    "Left stick left/right", "Left stick up/down", "Right stick left/right", "Right stick up/down",
+};
+
+/* A real pad's button for a control: its shoulders are Black and White. */
+static const char *pad_button_label(int c)
+{
+    return c == INPUT_BLACK ? "Left shoulder" : c == INPUT_WHITE ? "Right shoulder" : k_ctl_label[c];
+}
+
+/* s_pad_remap ("a=b, b=a") as an array: the button each control comes from. */
+static void pad_map_get(int src[INPUT_PAD_CONTROL_COUNT])
+{
+    char buf[sizeof s_pad_remap], *tok, *save = NULL;
+    int i;
+    for (i = 0; i < INPUT_PAD_CONTROL_COUNT; i++) src[i] = i;
+    snprintf(buf, sizeof buf, "%s", s_pad_remap);
+    for (tok = strtok_s(buf, ",; ", &save); tok; tok = strtok_s(NULL, ",; ", &save)) {
+        char *eq = strchr(tok, '=');
+        int d, f;
+        if (!eq) continue;
+        *eq = 0;
+        d = xbox_InputMap_ControlFromName(tok);
+        f = xbox_InputMap_ControlFromName(eq + 1);
+        if (d >= 0 && d < INPUT_PAD_CONTROL_COUNT && f >= 0 && f < INPUT_PAD_CONTROL_COUNT) src[d] = f;
+    }
+}
+
+/* Use the layout now and keep it. */
+static void pad_apply(void)
+{
+    _putenv_s("RECOMP_PAD_REMAP", s_pad_remap);
+    _putenv_s("RECOMP_PAD_INVERT", s_pad_invert);
+    xbox_InputPadReload();
+    settings_save();
+    s_menu_dirty = 1;
+}
+
+static void pad_map_set(const int src[INPUT_PAD_CONTROL_COUNT])
+{
+    size_t n = 0;
+    int i;
+    s_pad_remap[0] = 0;
+    for (i = 0; i < INPUT_PAD_CONTROL_COUNT; i++)
+        if (src[i] != i && n + 32 < sizeof s_pad_remap)
+            n += (size_t)snprintf(s_pad_remap + n, sizeof s_pad_remap - n, "%s%s=%s", n ? "," : "",
+                                  xbox_InputMap_ControlName(i), xbox_InputMap_ControlName(src[i]));
+    pad_apply();
+}
+
+static void pad_invert_toggle(int axis)
+{
+    int on[4], i;
+    for (i = 0; i < 4; i++) on[i] = strstr(s_pad_invert, k_pad_axis[i]) != NULL;
+    on[axis] = !on[axis];
+    s_pad_invert[0] = 0;
+    for (i = 0; i < 4; i++)
+        if (on[i]) {
+            if (s_pad_invert[0]) strcat(s_pad_invert, ",");
+            strcat(s_pad_invert, k_pad_axis[i]);
+        }
+    pad_apply();
+}
+
+static void pad_wait_end(void)
+{
+    s_pad_wait = -1;
+    s_pad_phase = 2;                    /* the title gets the pad back once it is let go */
+    s_menu_dirty = 1;
+}
+
+/* Every few ms while the window is pumped: the button being waited for, and
+ * the end of the rumble test. */
+static void pad_page_poll(void)
+{
+    if (s_rumble_until && GetTickCount64() >= s_rumble_until) {
+        XBOX_VIBRATION v;
+        memset(&v, 0, sizeof v);
+        s_rumble_until = 0;
+        xbox_InputSetState(0, &v);
+        xbox_InputPadRumbleEnable(s_rumble);
+    }
+    if (s_pad_wait < 0 && s_pad_phase != 2) return;
+    {
+        int h = xbox_InputPadHeld();
+        if (s_pad_phase == 2) {
+            if (h < 0) { s_pad_phase = 0; xbox_InputPadCapture(0); }
+        } else if (h == -2 || !s_menu_open || s_page != PAGE_PAD) {
+            pad_wait_end();
+        } else if (s_pad_phase == 0) {
+            if (h == -1) s_pad_phase = 1;
+        } else if (h >= 0) {
+            int src[INPUT_PAD_CONTROL_COUNT];
+            pad_map_get(src);
+            src[s_pad_wait] = h;
+            pad_map_set(src);
+            pad_wait_end();
+        }
+    }
+}
+
+static void pad_line(int item, char *buf, size_t n)
+{
+    if (item < P_AXES) {
+        int src[INPUT_PAD_CONTROL_COUNT];
+        pad_map_get(src);
+        snprintf(buf, n, "%-18s %s", k_ctl_label[item],
+                 item == s_pad_wait ? "press a button..." : pad_button_label(src[item]));
+    } else if (item < P_RUMBLE) {
+        snprintf(buf, n, "%-23s < %s >", k_pad_axis_label[item - P_AXES],
+                 strstr(s_pad_invert, k_pad_axis[item - P_AXES]) ? "Inverted" : "Normal");
+    } else if (item == P_RUMBLE) {
+        snprintf(buf, n, "%-23s < %s >", "Rumble", s_rumble ? "On" : "Off");
+    } else if (item == P_TEST) {
+        snprintf(buf, n, xbox_InputPadHeld() == -2 ? "Test rumble  (no controller found)" : "Test rumble");
+    } else if (item == P_RESET) {
+        snprintf(buf, n, "Reset the controller to the defaults");
+    } else {
+        snprintf(buf, n, "Back");
+    }
+}
+
+/* ---- level select page ----
+ *
+ * The levels the disc's Game.txt lists. The switch itself is the game's own
+ * (recomp_manual.c, on the game's thread): booting a level directly instead
+ * would skip the setup its pause menu needs. */
+#define MAX_LEVELS 128
+static struct { char path[128], name[48]; } s_lv[MAX_LEVELS];
+static int s_lv_count = -1;
+extern int  vexx_level_request(const char *path);   /* 1 taken */
+extern int  vexx_level_state(void);                 /* 0 ready, 1 no game running, 2 paused, 3 changing */
+
+static void levels_load(void)
+{
+    extern const char *vexx_game_dir(void);
+    char file[MAX_PATH], line[256];
+    FILE *f;
+    if (s_lv_count >= 0) return;
+    s_lv_count = 0;
+    snprintf(file, sizeof file, "%s\\Game.txt", vexx_game_dir());
+    f = fopen(file, "r");
+    if (!f) return;
+    while (s_lv_count < MAX_LEVELS && fgets(line, sizeof line, f)) {
+        char *p, *e, *base, *w, *o;
+        if (strncmp(line, "*Level", 6) || !(p = strchr(line, '"')) || !(e = strchr(++p, '"'))) continue;
+        *e = 0;
+        if (e - p < 5 || (size_t)(e - p) >= sizeof s_lv[0].path || _stricmp(e - 4, ".atr")) continue;
+        _strlwr(p);
+        /* The six worlds: not the menus and HUD pieces, the two-player games
+         * (they need their match set up), cutscene stages or PS2 leftovers. */
+        if (!(w = strstr(p, "\\world")) || w[6] < '1' || w[6] > '6' || strstr(p, "ps2")
+            || strstr(p, "_bak") || strstr(p, "gate_cinema") || strstr(p, "gate_beta")) continue;
+        base = strrchr(p, '\\') + 1;
+        snprintf(s_lv[s_lv_count].path, sizeof s_lv[0].path, "%s", p);
+        snprintf(s_lv[s_lv_count].name, sizeof s_lv[0].name, "World %c   %.*s", w[6],
+                 (int)strlen(base) - 4, base);
+        o = s_lv[s_lv_count].name + 10;
+        if (*o >= 'a' && *o <= 'z') *o -= 32;
+        for (; *o; o++) if (*o == '_') *o = ' ';
+        s_lv_count++;
+    }
+    fclose(f);
+}
+
+static void level_line(int item, char *buf, size_t n)
+{
+    snprintf(buf, n, "%s", item < s_lv_count ? s_lv[item].name : "Back");
+}
+
+static int page_rows(void)
+{
+    return s_page == PAGE_KEYS ? C_COUNT : s_page == PAGE_PAD ? P_COUNT
+         : s_page == PAGE_LEVELS ? s_lv_count + 1 : M_COUNT;
+}
+
+static void page_open(int page)
+{
+    if (page == PAGE_LEVELS) levels_load();
+    s_page = page;
+    s_ctl_sel = s_ctl_top = 0;
+    s_bind_wait = -1;
+    s_menu_dirty = 1;
+}
+
+/* Leave now, as closing the window does. */
+static void app_quit(void)
+{
+    fprintf(stderr, "[GPU11] quit from the menu: exiting\n");
+    fflush(stdout);
+    fflush(stderr);
+    TerminateProcess(GetCurrentProcess(), 0);
+}
+
+/* Hand control c's keys to the input layer now and keep them in the ini. */
+static void key_apply(int c)
+{
+    const char *name = xbox_InputMap_ControlName(c);
+    char var[48] = "RECOMP_KEY_";
+    size_t n = strlen(var), i;
+    if (!name) return;
+    for (i = 0; name[i] && n + 1 < sizeof var; i++)
+        var[n++] = (char)(name[i] >= 'a' && name[i] <= 'z' ? name[i] - 32 : name[i]);
+    var[n] = 0;
+    _putenv_s(var, s_keys[c]);
+    settings_path();
+    WritePrivateProfileStringA("keys", name, s_keys[c], s_ini);
+    xbox_InputKeyboardReload();
+}
+
+/* The key (or mouse button) vk pressed for the control s_bind_wait. */
+static void key_bind(int vk)
+{
+    int c = s_bind_wait;
+    const char *kn = xbox_InputMap_KeyName(vk);
+    s_bind_wait = -1;
+    s_menu_dirty = 1;
+    if (c < 0 || c >= INPUT_CONTROL_COUNT || !kn) return;
+    if (s_bind_add && strcmp(s_keys[c], "none") && s_keys[c][0]) {
+        InputBindings b;
+        memset(&b, 0, sizeof b);
+        xbox_InputMap_BindingsParse(&b, c, s_keys[c]);
+        if (b.count[c] < INPUT_BINDINGS_PER_CONTROL) {
+            int k, have = 0;
+            for (k = 0; k < b.count[c]; k++) if (b.key[c][k] == vk) have = 1;
+            if (!have) b.key[c][b.count[c]++] = (uint8_t)vk;
+        }
+        if (!xbox_InputMap_BindingsFormat(&b, c, s_keys[c], sizeof s_keys[c]))
+            snprintf(s_keys[c], sizeof s_keys[c], "%s", kn);
+    } else {
+        snprintf(s_keys[c], sizeof s_keys[c], "%s", kn);
+    }
+    key_apply(c);
+}
+
+static void keys_reset_all(void)
+{
+    char def[INPUT_CONTROL_COUNT][64];
+    int c;
+    keys_defaults(def);
+    for (c = 0; c < INPUT_CONTROL_COUNT; c++) {
+        snprintf(s_keys[c], sizeof s_keys[c], "%s", def[c]);
+        key_apply(c);
+    }
+}
+
+static void key_diag_toggle(void)
+{
+    snprintf(s_key_diag, sizeof s_key_diag, "%s", strcmp(s_key_diag, "full") ? "full" : "round");
+    _putenv_s("RECOMP_KEY_DIAGONAL", s_key_diag);
+    settings_path();
+    WritePrivateProfileStringA("keys", "diagonal", s_key_diag, s_ini);
+    xbox_InputKeyboardReload();
+}
 
 /* Window width for one step of window_scale: 640 for 4:3, 853 for 16:9. */
 static int window_unit_w(void) { return s_set.aspect == ASPECT_16_9 ? 853 : 640; }
@@ -1382,6 +2044,10 @@ static void menu_change(int item, int dir)
         s_set.filter = (s_set.filter + FILT_COUNT + dir) % FILT_COUNT;
         s_pending_tex = 1;
         break;
+    case M_AA:
+        s_set.msaa = dir > 0 ? (s_set.msaa == 8 ? 1 : s_set.msaa * 2) : (s_set.msaa == 1 ? 8 : s_set.msaa / 2);
+        s_pending_targets = 1;
+        break;
     case M_VSYNC:
         s_set.vsync = !s_set.vsync;
         break;
@@ -1403,6 +2069,13 @@ static void menu_change(int item, int dir)
         s_set.aspect = (s_set.aspect + ASPECT_COUNT + dir) % ASPECT_COUNT;
         if (!s_set.fullscreen) win_apply_size();   /* 16:9 widens the window */
         break;
+    case M_VOLUME:
+        s_volume = clampi(s_volume + dir * 10, 0, 100);
+        xa2_set_volume(s_volume / 100.0f);
+        break;
+    case M_AUDIO:
+        s_surround = !s_surround;
+        break;
     default:
         return;
     }
@@ -1417,6 +2090,10 @@ static void menu_line(int item, char *buf, size_t n)
     switch (item) {
     case M_RES:    snprintf(buf, n, "Resolution scale   < %dx  (%dx%d) >", s_set.res_scale,
                             640 * s_set.res_scale, 480 * s_set.res_scale); break;
+    case M_AA:
+        if (s_set.msaa > 1) snprintf(buf, n, "Anti-aliasing      < %dx >", s_set.msaa);
+        else snprintf(buf, n, "Anti-aliasing      < Off >");
+        break;
     case M_FILTER: snprintf(buf, n, "Texture filtering  < %s >", fnames[s_set.filter]); break;
     case M_VSYNC:  snprintf(buf, n, "VSync              < %s >", s_set.vsync ? "On" : "Off"); break;
     case M_FPS:
@@ -1427,13 +2104,164 @@ static void menu_line(int item, char *buf, size_t n)
     case M_WSIZE:  snprintf(buf, n, "Window size        < %dx  (%dx%d) >", s_set.window_scale,
                             window_unit_w() * s_set.window_scale, 480 * s_set.window_scale); break;
     case M_ASPECT: snprintf(buf, n, "Aspect ratio       < %s >", s_set.aspect == ASPECT_STRETCH ? "Stretch to window"
-                                     : s_set.aspect == ASPECT_16_9 ? "16:9 (next start)" : "4:3"); break;
+                                     : s_set.aspect == ASPECT_16_9 ? "16:9" : "4:3"); break;
+    case M_VOLUME: snprintf(buf, n, "Sound volume       < %d%% >", s_volume); break;
+    case M_AUDIO: {
+        const char *now = getenv("RECOMP_AUDIO_SURROUND");
+        int live = now && *now && *now != '0';
+        snprintf(buf, n, "Sound output       < %s >%s", s_surround ? "Surround 5.1" : "Stereo",
+                 live != s_surround ? "  (next start)" : "");
+        break;
+    }
+    case M_CONTROLS: snprintf(buf, n, "Keyboard controls..."); break;
+    case M_PAD:    snprintf(buf, n, "Controller controls..."); break;
+    case M_LEVELS: snprintf(buf, n, "Level select..."); break;
+    case M_QUIT:   snprintf(buf, n, s_quit_armed ? "Quit to desktop?  Enter again to quit"
+                                                 : "Quit to desktop"); break;
     default:       snprintf(buf, n, "Close"); break;
     }
 }
 
+static void ctl_line(int item, char *buf, size_t n)
+{
+    if (item < INPUT_CONTROL_COUNT) {
+        if (item == s_bind_wait)
+            snprintf(buf, n, "%-18s %s", k_ctl_label[item], s_bind_add ? "add: press a key..." : "press a key...");
+        else
+            snprintf(buf, n, "%-18s %s", k_ctl_label[item], s_keys[item]);
+    } else if (item == C_DIAG) {
+        snprintf(buf, n, "%-18s < %s >", "Stick diagonals", strcmp(s_key_diag, "full") ? "Round" : "Full");
+    } else if (item == C_RESET) {
+        snprintf(buf, n, "Reset all keys to the defaults");
+    } else {
+        snprintf(buf, n, "Back");
+    }
+}
+
+/* Moving about a list page; 0 when vk is not one of those keys. */
+static int list_key(WPARAM vk)
+{
+    int n = page_rows();
+    switch (vk) {
+    case VK_UP:    s_ctl_sel = (s_ctl_sel + n - 1) % n; break;
+    case VK_DOWN:  s_ctl_sel = (s_ctl_sel + 1) % n; break;
+    case VK_PRIOR: s_ctl_sel = s_ctl_sel >= C_ROWS ? s_ctl_sel - C_ROWS : 0; break;
+    case VK_NEXT:  s_ctl_sel = s_ctl_sel + C_ROWS < n ? s_ctl_sel + C_ROWS : n - 1; break;
+    case VK_ESCAPE:
+    case VK_BACK:  page_open(PAGE_SETTINGS); break;
+    default: return 0;
+    }
+    if (s_ctl_sel < s_ctl_top) s_ctl_top = s_ctl_sel;
+    if (s_ctl_sel >= s_ctl_top + C_ROWS) s_ctl_top = s_ctl_sel - C_ROWS + 1;
+    s_menu_dirty = 1;
+    return 1;
+}
+
+static void ctl_key(WPARAM vk)
+{
+    switch (vk) {
+    case VK_RETURN:
+    case VK_SPACE:
+    case VK_RIGHT:
+        if (s_ctl_sel < INPUT_CONTROL_COUNT) {
+            s_bind_wait = s_ctl_sel;
+            s_bind_add = vk == VK_RIGHT;
+            xbox_InputKeysClear();
+        } else if (s_ctl_sel == C_DIAG) {
+            key_diag_toggle();
+        } else if (s_ctl_sel == C_RESET && vk != VK_RIGHT) {
+            keys_reset_all();
+        } else if (s_ctl_sel == C_BACK && vk != VK_RIGHT) {
+            page_open(PAGE_SETTINGS);
+        }
+        break;
+    case VK_LEFT:
+        if (s_ctl_sel == C_DIAG) key_diag_toggle();
+        break;
+    case VK_DELETE:
+        if (s_ctl_sel < INPUT_CONTROL_COUNT) {
+            snprintf(s_keys[s_ctl_sel], sizeof s_keys[s_ctl_sel], "none");
+            key_apply(s_ctl_sel);
+        }
+        break;
+    default:
+        break;
+    }
+    s_menu_dirty = 1;
+}
+
+static void pad_key(WPARAM vk)
+{
+    int enter = vk == VK_RETURN || vk == VK_SPACE, side = vk == VK_LEFT || vk == VK_RIGHT;
+    int src[INPUT_PAD_CONTROL_COUNT];
+    s_menu_dirty = 1;
+    if (s_ctl_sel < P_AXES) {
+        if (enter) {
+            if (xbox_InputPadHeld() == -2) return;       /* no controller to press */
+            s_pad_wait = s_ctl_sel;
+            s_pad_phase = 0;
+            xbox_InputPadCapture(1);
+        } else if (side) {                               /* or pick it from here */
+            pad_map_get(src);
+            src[s_ctl_sel] = (src[s_ctl_sel] + INPUT_PAD_CONTROL_COUNT + (vk == VK_RIGHT ? 1 : -1))
+                             % INPUT_PAD_CONTROL_COUNT;
+            pad_map_set(src);
+        } else if (vk == VK_DELETE) {
+            pad_map_get(src);
+            src[s_ctl_sel] = s_ctl_sel;
+            pad_map_set(src);
+        }
+    } else if (s_ctl_sel < P_RUMBLE) {
+        if (enter || side) pad_invert_toggle(s_ctl_sel - P_AXES);
+    } else if (s_ctl_sel == P_RUMBLE) {
+        if (enter || side) {
+            s_rumble = !s_rumble;
+            xbox_InputPadRumbleEnable(s_rumble);
+            settings_save();
+        }
+    } else if (s_ctl_sel == P_TEST) {
+        if (enter) {
+            XBOX_VIBRATION v;
+            v.wLeftMotorSpeed = v.wRightMotorSpeed = 0xC000;
+            xbox_InputPadRumbleEnable(1);
+            xbox_InputSetState(0, &v);
+            s_rumble_until = GetTickCount64() + 600;
+        }
+    } else if (s_ctl_sel == P_RESET) {
+        if (enter) {
+            s_pad_remap[0] = s_pad_invert[0] = 0;
+            pad_apply();
+        }
+    } else if (enter) {
+        page_open(PAGE_SETTINGS);
+    }
+}
+
+static void level_key(WPARAM vk)
+{
+    if (vk != VK_RETURN && vk != VK_SPACE) return;
+    if (s_ctl_sel >= s_lv_count) { page_open(PAGE_SETTINGS); return; }
+    if (vexx_level_request(s_lv[s_ctl_sel].path)) { s_page = PAGE_SETTINGS; s_menu_open = 0; }
+    s_menu_dirty = 1;
+}
+
 static void menu_key(WPARAM vk)
 {
+    if (s_page != PAGE_SETTINGS) {
+        if (s_pad_wait >= 0) {                  /* a key instead of a button: never mind */
+            pad_wait_end();
+            return;
+        }
+        if (list_key(vk)) return;
+        if (s_page == PAGE_KEYS) ctl_key(vk);
+        else if (s_page == PAGE_PAD) pad_key(vk);
+        else level_key(vk);
+        return;
+    }
+    if (vk != VK_RETURN && vk != VK_SPACE && s_quit_armed) {
+        s_quit_armed = 0;
+        s_menu_dirty = 1;
+    }
     switch (vk) {
     case VK_UP:     s_menu_sel = (s_menu_sel + M_COUNT - 1) % M_COUNT; s_menu_dirty = 1; break;
     case VK_DOWN:   s_menu_sel = (s_menu_sel + 1) % M_COUNT; s_menu_dirty = 1; break;
@@ -1442,6 +2270,13 @@ static void menu_key(WPARAM vk)
     case VK_RETURN:
     case VK_SPACE:
         if (s_menu_sel == M_CLOSE) s_menu_open = 0;
+        else if (s_menu_sel == M_QUIT) {
+            if (s_quit_armed) app_quit();
+            s_quit_armed = 1;
+            s_menu_dirty = 1;
+        } else if (s_menu_sel == M_CONTROLS) page_open(PAGE_KEYS);
+        else if (s_menu_sel == M_PAD) page_open(PAGE_PAD);
+        else if (s_menu_sel == M_LEVELS) page_open(PAGE_LEVELS);
         else menu_change(s_menu_sel, +1);
         break;
     case VK_ESCAPE: s_menu_open = 0; break;
@@ -1480,11 +2315,20 @@ static LRESULT CALLBACK win_proc(HWND h, UINT m, WPARAM w, LPARAM l)
         return 0;
     case WM_KEYDOWN:
     case WM_SYSKEYDOWN:
+        /* The controls page is waiting for a key: this one, whatever it is
+         * (Esc or F10 cancels). */
+        if (s_menu_open && s_bind_wait >= 0) {
+            if (first) {
+                if (w == VK_ESCAPE || w == VK_F10) { s_bind_wait = -1; s_menu_dirty = 1; }
+                else key_bind((int)w);
+            }
+            return 0;
+        }
         /* Comparison switches: F8 turns the register combiners off and on,
          * F9 the fourth texture stage. */
         if ((w == VK_F8 || w == VK_F9) && m == WM_KEYDOWN) {
             if (first) {
-                if (w == VK_F8) s_rc_off = !s_rc_off;
+                if (w == VK_F8) { s_rc_off = !s_rc_off; textures_flush(); }   /* G8B8 decodes differently */
                 else            s_rc_stage3 = !s_rc_stage3;
                 fprintf(stderr, "[GPU11] combiners %s, stage 3 %s\n",
                         s_rc_off ? "OFF" : "on", s_rc_stage3 ? "ON" : "off");
@@ -1524,6 +2368,7 @@ static LRESULT CALLBACK win_proc(HWND h, UINT m, WPARAM w, LPARAM l)
     case WM_MBUTTONDOWN: case WM_MBUTTONUP:
     case WM_XBUTTONDOWN: case WM_XBUTTONUP: {
         int down = 0, vk = xbox_InputWin32MouseVk(m, (uint32_t)w, &down);
+        if (vk && down && s_menu_open && s_bind_wait >= 0) key_bind(vk);
         if (vk && !s_menu_open) xbox_InputKeySet(vk, down);
         if (down) SetCapture(h);
         else if (!(w & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON | MK_XBUTTON1 | MK_XBUTTON2)))
@@ -1661,6 +2506,12 @@ static void win_pump(void)
         TranslateMessage(&msg);
         DispatchMessageA(&msg);
     }
+    pad_page_poll();
+    if (s_menu_open && s_page == PAGE_LEVELS) {     /* its status line follows the game */
+        static int was = -1;
+        int st = vexx_level_state();
+        if (st != was) { was = st; s_menu_dirty = 1; }
+    }
 }
 
 /* Keep the window responsive between flips (a long load draws without
@@ -1676,8 +2527,8 @@ static void win_pump_maybe(void)
 
 /* -- overlay: drawn with GDI into a DIB, uploaded, blended over the frame -- */
 
-#define OV_W 600
-#define OV_H 330
+#define OV_W 640
+#define OV_H 530       /* 15 rows of 28 from y = 50, two footer lines */
 static HDC                       s_ov_dc;
 static HBITMAP                   s_ov_bmp;
 static HFONT                     s_ov_font;
@@ -1727,20 +2578,59 @@ static int overlay_render(void)
         s_ov_px[(size_t)OV_W * 38 + k] = 0x00C08030u;
 
     SetTextColor(s_ov_dc, RGB(255, 255, 255));
-    TextOutA(s_ov_dc, 18, 10, "Vexx  -  Graphics settings", 26);
-    for (i = 0; i < M_COUNT; i++) {
-        int sel = i == s_menu_sel;
-        menu_line(i, line + 2, sizeof line - 2);
-        line[0] = sel ? '>' : ' ';
-        line[1] = ' ';
-        SetTextColor(s_ov_dc, sel ? RGB(255, 210, 60) : RGB(220, 220, 220));
-        TextOutA(s_ov_dc, 18, 50 + i * 28, line, (int)strlen(line));
+    if (s_page != PAGE_SETTINGS) {
+        const char *title = s_page == PAGE_KEYS ? "Vexx  -  Keyboard controls"
+                          : s_page == PAGE_PAD ? "Vexx  -  Controller controls" : "Vexx  -  Level select";
+        int rows = page_rows();
+        TextOutA(s_ov_dc, 18, 10, title, (int)strlen(title));
+        for (i = 0; i < C_ROWS && s_ctl_top + i < rows; i++) {
+            int item = s_ctl_top + i, sel = item == s_ctl_sel;
+            int wait = s_page == PAGE_KEYS ? item == s_bind_wait : s_page == PAGE_PAD && item == s_pad_wait;
+            if (s_page == PAGE_KEYS) ctl_line(item, line + 2, sizeof line - 2);
+            else if (s_page == PAGE_PAD) pad_line(item, line + 2, sizeof line - 2);
+            else level_line(item, line + 2, sizeof line - 2);
+            line[0] = sel ? '>' : ' ';
+            line[1] = ' ';
+            SetTextColor(s_ov_dc, wait ? RGB(120, 220, 255)
+                                  : sel ? RGB(255, 210, 60) : RGB(220, 220, 220));
+            TextOutA(s_ov_dc, 18, 50 + i * 28, line, (int)strlen(line));
+        }
+        SetTextColor(s_ov_dc, RGB(150, 160, 170));
+        if (s_page == PAGE_LEVELS) {
+            int st = vexx_level_state();
+            snprintf(line, sizeof line, st == 1 ? "Load a saved game or start a new one first"
+                                      : st == 2 ? "Leave the pause menu first"
+                                      : st == 3 ? "Changing level..." : "Enter: go to this level");
+            if (st == 1 || st == 2) SetTextColor(s_ov_dc, RGB(235, 150, 150));
+        } else if (s_page == PAGE_PAD)
+            snprintf(line, sizeof line, s_pad_wait >= 0 ? "Press a button on the controller   Esc: cancel"
+                                                        : "Enter: press a button   Left/Right: pick   Del: default");
+        else if (s_bind_wait >= 0)
+            snprintf(line, sizeof line, "Press a key or mouse button   Esc: cancel");
+        else
+            snprintf(line, sizeof line, "Enter: set key   Right: add a key   Del: clear");
+        TextOutA(s_ov_dc, 18, OV_H - 48, line, (int)strlen(line));
+        SetTextColor(s_ov_dc, RGB(150, 160, 170));
+        snprintf(line, sizeof line, s_page == PAGE_LEVELS ? "Esc: back   PgUp/PgDn: scroll"
+                                                          : "Esc: back   Changes apply now, saved to the ini");
+        TextOutA(s_ov_dc, 18, OV_H - 26, line, (int)strlen(line));
+    } else {
+        TextOutA(s_ov_dc, 18, 10, "Vexx  -  Settings", 17);
+        for (i = 0; i < M_COUNT; i++) {
+            int sel = i == s_menu_sel;
+            menu_line(i, line + 2, sizeof line - 2);
+            line[0] = sel ? '>' : ' ';
+            line[1] = ' ';
+            SetTextColor(s_ov_dc, sel ? RGB(255, 210, 60)
+                                  : i == M_QUIT ? RGB(235, 150, 150) : RGB(220, 220, 220));
+            TextOutA(s_ov_dc, 18, 50 + i * 28, line, (int)strlen(line));
+        }
+        SetTextColor(s_ov_dc, RGB(150, 160, 170));
+        snprintf(line, sizeof line, "Up/Down select   Left/Right change   F10/Esc close");
+        TextOutA(s_ov_dc, 18, OV_H - 48, line, (int)strlen(line));
+        snprintf(line, sizeof line, "Saved to vexx_settings.ini   F11: fullscreen");
+        TextOutA(s_ov_dc, 18, OV_H - 26, line, (int)strlen(line));
     }
-    SetTextColor(s_ov_dc, RGB(150, 160, 170));
-    snprintf(line, sizeof line, "Up/Down select   Left/Right change   F10/Esc close");
-    TextOutA(s_ov_dc, 18, OV_H - 50, line, (int)strlen(line));
-    snprintf(line, sizeof line, "Saved to vexx_settings.ini   F11: fullscreen");
-    TextOutA(s_ov_dc, 18, OV_H - 26, line, (int)strlen(line));
     GdiFlush();
     for (k = 0; k < (size_t)OV_W * OV_H; k++)        /* GDI leaves alpha 0: panel is ~90% opaque */
         s_ov_px[k] = (s_ov_px[k] & 0x00FFFFFFu) | 0xE6000000u;
@@ -1847,7 +2737,7 @@ static void present(void)
     ID3D11DeviceContext_ClearRenderTargetView(s_ctx, s_bb_rtv, black);
     t = front_target();
     if (t)
-        blit(t->srv, s_bb_rtv, x, y, w, h, s_set.filter == FILT_POINT, NULL);
+        blit(target_read(t), s_bb_rtv, x, y, w, h, s_set.filter == FILT_POINT, NULL);
     if (s_menu_open && (!s_menu_dirty || overlay_render()) && s_ov_srv) {
         float ui = s_bbh >= 1400 ? 2.0f : s_bbh >= 1000 ? 1.5f : 1.0f;
         float ow = OV_W * ui, oh = OV_H * ui;
@@ -1876,7 +2766,7 @@ static void be_clear(const Nv2aSurface *s, const Nv2aRenderState *r,
         c[1] = ((argb >> 8) & 0xFF) / 255.0f;
         c[2] = (argb & 0xFF) / 255.0f;
         c[3] = ((argb >> 24) & 0xFF) / 255.0f;
-        ID3D11DeviceContext_ClearRenderTargetView(s_ctx, t->rtv, c);
+        ID3D11DeviceContext_ClearRenderTargetView(s_ctx, target_rtv(t), c);
         t->dirty = 1;
         t->drawn_frame = s_frame;
     }
@@ -1885,7 +2775,9 @@ static void be_clear(const Nv2aSurface *s, const Nv2aRenderState *r,
         if (flags & 0x1) cf |= D3D11_CLEAR_DEPTH;
         if (flags & 0x2) cf |= D3D11_CLEAR_STENCIL;
         ID3D11DeviceContext_ClearDepthStencilView(s_ctx, dsv, cf,
-                                                  (float)(zstencil >> 8) / Z24_MAX,
+                                                  /* Z16 keeps its value in the low bits */
+                                                  (float)(r && r->zeta_bits == 16 ? zstencil & 0xFFFF
+                                                                                  : zstencil >> 8) / Z24_MAX,
                                                   (UINT8)(zstencil & 0xFF));
     }
     s_st.clears++;
@@ -1916,16 +2808,77 @@ static float depth_offset(const Nv2aRenderState *r, const Nv2aVertex *v)
 /* NV2A enums: GL_FRONT 0x404, GL_BACK 0x405, GL_FRONT_AND_BACK 0x408;
  * GL_CW 0x900, GL_CCW 0x901. Positions are y-down window pixels, so a
  * triangle that is CCW with y up has negative signed area here. */
-static int culled(const Nv2aRenderState *r, const Nv2aVertex *v)
+static int culled3(const Nv2aRenderState *r, const Nv2aVertex *a, const Nv2aVertex *b,
+                   const Nv2aVertex *c)
 {
     float area;
     int ccw, front;
     if (!s_cull || !r->cull_enable) return 0;
     if (r->cull_face == 0x408) return 1;
-    area = (v[1].x - v[0].x) * (v[2].y - v[0].y) - (v[2].x - v[0].x) * (v[1].y - v[0].y);
+    area = (b->x - a->x) * (c->y - a->y) - (c->x - a->x) * (b->y - a->y);
     ccw = area < 0.0f;
     front = (r->front_face == 0x900) ? !ccw : ccw;
     return r->cull_face == 0x404 ? front : !front;
+}
+
+static int culled(const Nv2aRenderState *r, const Nv2aVertex *v)
+{
+    return culled3(r, &v[0], &v[1], &v[2]);
+}
+
+/* An indexed batch as the plain triangle list the rest expects. */
+static int batch_expand(const Nv2aBatch *b, Nv2aBatch *out)
+{
+    static Nv2aVertex *s_ex;
+    static UINT cap;
+    UINT i;
+    if (b->count > cap) {
+        free(s_ex);
+        cap = b->count + 4096;
+        s_ex = (Nv2aVertex *)malloc(sizeof *s_ex * cap);
+        if (!s_ex) { cap = 0; return 0; }
+    }
+    for (i = 0; i < b->count; i++) s_ex[i] = b->vertices[b->indices[i]];
+    *out = *b;
+    out->vertices = s_ex;
+    out->vertex_count = b->count;
+    out->indices = NULL;
+    return 1;
+}
+
+/* Shadow map sampler: a bilinear compare of r / q with the four depths. */
+static ID3D11SamplerState *shadow_sampler(const Nv2aTexture *t, uint32_t func)
+{
+    static const D3D11_COMPARISON_FUNC k_cmp[8] = {     /* ref OP depth, both APIs */
+        D3D11_COMPARISON_NEVER, D3D11_COMPARISON_GREATER, D3D11_COMPARISON_EQUAL,
+        D3D11_COMPARISON_GREATER_EQUAL, D3D11_COMPARISON_LESS, D3D11_COMPARISON_NOT_EQUAL,
+        D3D11_COMPARISON_LESS_EQUAL, D3D11_COMPARISON_ALWAYS };
+    static struct { uint32_t func, au, av, border; ID3D11SamplerState *obj; } s_ss[16];
+    static int n;
+    D3D11_SAMPLER_DESC sd;
+    uint32_t border = t->color == 0x2C || t->color == 0x30 ? t->border & 0xFFFF : t->border >> 8;
+    uint32_t au = t->addr_u, av = t->addr_v;
+    int i;
+
+    if (!t->border_color) {             /* BORDER without a colour clamps */
+        if (au == 4) au = 3;
+        if (av == 4) av = 3;
+        border = 0;
+    }
+    for (i = 0; i < n; i++)
+        if (s_ss[i].func == func && s_ss[i].au == au && s_ss[i].av == av && s_ss[i].border == border)
+            return s_ss[i].obj;
+    if (n == 16) { ID3D11SamplerState_Release(s_ss[0].obj); s_ss[0] = s_ss[--n]; }
+    memset(&sd, 0, sizeof sd);
+    sd.Filter = D3D11_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT;
+    sd.AddressU = addr_mode(au);
+    sd.AddressV = addr_mode(av);
+    sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sd.ComparisonFunc = k_cmp[func & 7];
+    sd.BorderColor[0] = (float)border / Z24_MAX;
+    if (FAILED(ID3D11Device_CreateSamplerState(s_dev, &sd, &s_ss[n].obj))) return NULL;
+    s_ss[n].func = func; s_ss[n].au = au; s_ss[n].av = av; s_ss[n].border = border;
+    return s_ss[n++].obj;
 }
 
 /* ---- register combiners ------------------------------------------------
@@ -1949,7 +2902,8 @@ typedef struct {
     float    alpha_ref, pad2[3];
     float    c0[8][4], c1[8][4];
     float    fc0[4], fc1[4], fogc[4];
-    float    uvs[4][4];                 /* xy: coordinate -> normalised */
+    float    uvs[4][4];                 /* xy: coordinate -> normalised; zw: bump luminance */
+    float    bmat[4][4];                /* bump-env matrix: 00, 01, 11, 10 */
 } RcConsts;
 
 #define RC_KEY_WORDS 40
@@ -1971,20 +2925,25 @@ static ID3D11VertexShader *s_rc_vs;
 static ID3D11InputLayout  *s_rc_layout;
 static ID3D11Buffer       *s_rc_cb, *s_rc_vb;
 static UINT                s_rc_vb_cap, s_rc_vb_pos;
-static RcVertex           *s_rc_cpu;
-static UINT                s_rc_cpu_cap;
+static uint32_t           *s_rc_idx;    /* vertices of the triangles that are not culled */
+static float              *s_rc_zo;     /* and their depth offsets, when there are any */
+static UINT                s_rc_idx_cap;
+static ID3D11Buffer       *s_rc_ib;
+static UINT                s_rc_ib_cap, s_rc_ib_pos;
 static int                 s_rc_state;  /* 0 untried, 1 ready, -1 off */
 
 static const char k_rc_prelude[] =
 "cbuffer C : register(b0) {\n"
 "    uint alpha_test; uint alpha_func; uint pad0; uint pad1;\n"
 "    float alpha_ref; float3 pad2;\n"
-"    float4 c0[8]; float4 c1[8]; float4 fc0; float4 fc1; float4 fogcol; float4 uvs[4];\n"
+"    float4 c0[8]; float4 c1[8]; float4 fc0; float4 fc1; float4 fogcol; float4 uvs[4]; float4 bmat[4];\n"
 "};\n"
 "Texture2D tx0 : register(t0); Texture2D tx1 : register(t1);\n"
 "Texture2D tx2 : register(t2); Texture2D tx3 : register(t3);\n"
 "SamplerState sm0 : register(s0); SamplerState sm1 : register(s1);\n"
 "SamplerState sm2 : register(s2); SamplerState sm3 : register(s3);\n"
+"SamplerComparisonState sc0 : register(s4); SamplerComparisonState sc1 : register(s5);\n"
+"SamplerComparisonState sc2 : register(s6); SamplerComparisonState sc3 : register(s7);\n"
 "struct PSIn { float4 pos : SV_Position; float4 d0 : COLOR0; float4 d1 : COLOR1;\n"
 "    float fog : TEXCOORD4; float4 tc0 : TEXCOORD0; float4 tc1 : TEXCOORD1;\n"
 "    float4 tc2 : TEXCOORD2; float4 tc3 : TEXCOORD3; };\n"
@@ -2030,7 +2989,14 @@ static void em_alpha(const char *name, uint32_t byte)   /* .a, else .b */
        (byte & 0x10) ? "a" : "b", (byte >> 5) & 7);
 }
 
-static void rc_source(const Nv2aCombiner *rc, uint32_t bound, uint32_t clip_mode)
+/* `bound`: bit st, the stage has a texture; bit 4 + st, it is a depth buffer
+ * (shadow map); bit 8 + st, its blue and green are a bump map's signed (du, dv),
+ * uploaded with the sign bit flipped so that filtering crosses zero smoothly. */
+#define RC_SHADOW(st) (0x10u << (st))
+#define RC_BUMP(st)   (0x100u << (st))
+
+static void rc_source(const Nv2aCombiner *rc, uint32_t bound, uint32_t clip_mode,
+                      const uint32_t *bump_input)
 {
     uint32_t n = rc->control & 0xFF, flags = rc->control >> 8, s;
     int st, j;
@@ -2041,6 +3007,7 @@ static void rc_source(const Nv2aCombiner *rc, uint32_t bound, uint32_t clip_mode
     em("float4 ps_rc(PSIn i) : SV_Target {\nfloat4 R[16];\n");
     for (j = 0; j < 16; j++) em("R[%d] = 0.0;\n", j);
     em("R[3] = float4(fogcol.rgb, i.fog); R[4] = i.d0; R[5] = i.d1;\n");
+    em("float2 du[4]; du[0] = du[1] = du[2] = du[3] = 0.0;\n");
 
     for (st = 0; st < 4; st++) {
         uint32_t mode = (rc->stage_program >> (st * 5)) & 0x1F;
@@ -2049,6 +3016,10 @@ static void rc_source(const Nv2aCombiner *rc, uint32_t bound, uint32_t clip_mode
         } else if (mode >= 1 && mode <= 3) {       /* project 2D / 3D, cube */
             if (!(bound & (1u << st))) {
                 em("R[%d] = 1.0;\n", 8 + st);
+            } else if (bound & RC_SHADOW(st)) {    /* shadow map: compare r / q */
+                em("{ float q = i.tc%d.w != 0.0 ? i.tc%d.w : 1.0;\n", st, st);
+                em("R[%d] = tx%d.SampleCmpLevelZero(sc%d, i.tc%d.xy / q * uvs[%d].xy, "
+                   "saturate(i.tc%d.z / q / 16777215.0)); }\n", 8 + st, st, st, st, st, st);
             } else if (mode == 3) {                /* cube maps: as 2D */
                 em("R[%d] = tx%d.Sample(sm%d, i.tc%d.xy * uvs[%d].xy);\n", 8 + st, st, st, st, st);
             } else {
@@ -2062,9 +3033,24 @@ static void rc_source(const Nv2aCombiner *rc, uint32_t bound, uint32_t clip_mode
                 em("if (i.tc%d[%d] %s 0.0) discard;\n", st, j,
                    ((clip_mode >> (st * 4 + j)) & 1) ? ">=" : "<");
             em("R[%d] = 0.0;\n", 8 + st);
-        } else {                                   /* bump / dot: not modelled */
+        } else if ((mode == 6 || mode == 7) && st > 0 && bump_input[st] < (uint32_t)st) {
+            uint32_t in = bump_input[st];          /* bump-env, 7 with luminance */
+            if (bound & (1u << st))
+                em("{ float2 o = float2(bmat[%d].x * du[%u].x + bmat[%d].w * du[%u].y,\n"
+                   "                   bmat[%d].y * du[%u].x + bmat[%d].z * du[%u].y);\n"
+                   "R[%d] = tx%d.Sample(sm%d, (i.tc%d.xy + o) * uvs[%d].xy); }\n",
+                   st, in, st, in, st, in, st, in, 8 + st, st, st, st, st);
+            else
+                em("R[%d] = 1.0;\n", 8 + st);
+            if (mode == 7)
+                em("R[%d].rgb *= saturate(R[%u].r * uvs[%d].z + uvs[%d].w);\n", 8 + st, 8 + in, st, st);
+        } else {                                   /* dot products: not modelled */
             em("R[%d] = 0.0;\n", 8 + st);
         }
+        if (bound & RC_BUMP(st))                   /* undo the flipped sign bits */
+            em("du[%d] = (R[%d].bg * 255.0 - 128.0) / 127.0;\n"
+               "R[%d].gb = frac(R[%d].gb * (255.0 / 256.0) + 0.5) * (256.0 / 255.0);\n",
+               st, 8 + st, 8 + st, 8 + st);
     }
     if (rc->stage_program & 0x1F) em("R[12].a = R[8].a;\n");
     else                          em("R[12].a = 1.0;\n");
@@ -2181,18 +3167,22 @@ static int rc_init(void)
 static ID3D11PixelShader *rc_shader(const Nv2aBatch *b, uint32_t bound)
 {
     const Nv2aCombiner *rc = b->rc;
-    uint32_t key[RC_KEY_WORDS], n = rc->control & 0xFF, s, clip = 0;
+    uint32_t key[RC_KEY_WORDS], n = rc->control & 0xFF, s, clip = 0, mode, bump = 0;
     int k = 0, i, st;
     RcShader *e;
     ID3DBlob *psb;
 
     if (n > 8) n = 8;
-    for (st = 0; st < 4; st++)
-        if (((rc->stage_program >> (st * 5)) & 0x1F) == 5)
+    for (st = 0; st < 4; st++) {
+        mode = (rc->stage_program >> (st * 5)) & 0x1F;
+        if (mode == 5)
             clip = b->clip_plane_mode;
+        if (mode == 6 || mode == 7)
+            bump |= (b->bump_input[st] & 0xF) << (st * 4);
+    }
     memset(key, 0, sizeof key);
     key[k++] = rc->control; key[k++] = rc->stage_program; key[k++] = bound;
-    key[k++] = clip; key[k++] = rc->final0; key[k++] = rc->final1;
+    key[k++] = clip; key[k++] = bump; key[k++] = rc->final0; key[k++] = rc->final1;
     for (s = 0; s < n; s++) {
         key[k++] = rc->color_icw[s]; key[k++] = rc->alpha_icw[s];
         key[k++] = rc->color_ocw[s]; key[k++] = rc->alpha_ocw[s];
@@ -2208,7 +3198,7 @@ static ID3D11PixelShader *rc_shader(const Nv2aBatch *b, uint32_t bound)
     e = &s_rcs[s_nrcs++];
     memcpy(e->key, key, sizeof key);
     e->ps = NULL;
-    rc_source(rc, bound, clip);
+    rc_source(rc, bound, clip, b->bump_input);
     psb = compile_src(s_src, s_srclen, "ps_rc", s_ps_target);
     if (psb) {
         ID3D11Device_CreatePixelShader(s_dev, ID3D10Blob_GetBufferPointer(psb),
@@ -2222,27 +3212,35 @@ static ID3D11PixelShader *rc_shader(const Nv2aBatch *b, uint32_t bound)
 
 /* The view a stage samples and the factor that normalises its coordinates.
  * 0: nothing to sample (the combiners then see white). */
-static int stage_texture(const Nv2aTexture *t, const Nv2aSurface *s, StageTex *o)
+static int stage_texture(const Nv2aTexture *t, const Nv2aSurface *s, int bump, StageTex *o)
 {
     Target *rt;
     float tw, th;
 
-    /* Depth formats (shadow maps): depth never goes back to guest memory, so
-     * there is nothing real to sample. White reads as "lit". */
-    if (t->color >= 0x2A && t->color <= 0x31) return 0;
     tw = t->linear ? 1.0f : (float)t->width;    /* coordinate -> texels */
     th = t->linear ? 1.0f : (float)t->height;
+    /* Depth formats (shadow maps): our depth buffer, compared in the shader.
+     * Depth never goes back to guest memory, so when no buffer matches there
+     * is nothing real to sample; white then reads as "lit". */
+    if (t->color >= 0x2A && t->color <= 0x31) {
+        Depth *d = depth_as_texture(t);
+        if (!d) return 0;
+        o->srv = d->srv;
+        o->sx = tw / (float)d->gw;
+        o->sy = th / (float)d->gh;
+        return 2;
+    }
     rt = target_as_texture(t);
     if (rt && rt->va == s->color_va)
         rt = NULL;                              /* the surface being drawn: copy */
     if (rt) {
-        o->srv = rt->srv;
+        o->srv = target_read(rt);
         o->sx = tw / (float)rt->w;
         o->sy = th / (float)rt->h;
         s_st.rt_direct++;
         return 1;
     }
-    o->srv = texture_for(t);
+    o->srv = texture_for(t, bump);
     if (!o->srv) return 0;
     o->sx = tw / (float)t->width;
     o->sy = th / (float)t->height;
@@ -2286,6 +3284,32 @@ static void log_stage3(const Nv2aSurface *s, const Nv2aBatch *b)
 }
 
 /* Draw a batch through its combiners. 0: could not (draw it the old way). */
+/* Map room for `n` more items of a dynamic buffer used as a ring: appended
+ * without waiting, discarded when full (see be_draw). */
+static int rc_buffer(ID3D11Buffer **buf, UINT *cap, UINT *pos, UINT n, UINT least, UINT size,
+                     UINT bind, D3D11_MAPPED_SUBRESOURCE *m)
+{
+    if (n > *cap) {
+        D3D11_BUFFER_DESC bd;
+        if (*buf) ID3D11Buffer_Release(*buf);
+        *buf = NULL;
+        *pos = 0;
+        *cap = n < least ? least : n + 16384;
+        memset(&bd, 0, sizeof bd);
+        bd.ByteWidth = *cap * size;
+        bd.Usage = D3D11_USAGE_DYNAMIC;
+        bd.BindFlags = bind;
+        bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        if (FAILED(ID3D11Device_CreateBuffer(s_dev, &bd, NULL, buf))) {
+            *cap = 0;
+            return 0;
+        }
+    }
+    if (*pos + n > *cap) *pos = 0;
+    return SUCCEEDED(ID3D11DeviceContext_Map(s_ctx, (ID3D11Resource *)*buf, 0,
+                     *pos ? D3D11_MAP_WRITE_NO_OVERWRITE : D3D11_MAP_WRITE_DISCARD, 0, m));
+}
+
 static int be_draw_rc(const Nv2aSurface *s, const Nv2aBatch *b)
 {
     const Nv2aRenderState *r = b->state;
@@ -2296,21 +3320,29 @@ static int be_draw_rc(const Nv2aSurface *s, const Nv2aBatch *b)
     StageTex tex[4];
     RcConsts pc;
     Target *t;
-    uint32_t bound = 0;
-    float inv_w, inv_h, bf[4];
-    UINT i, n = 0, stride = sizeof(RcVertex), offset = 0;
+    uint32_t bound = 0, bumps = 0;
+    int got;
+    float inv_w, inv_h, bf[4], squeeze = flat_squeeze(s, b);
+    UINT i, n = 0, nv, stride = sizeof(RcVertex), offset = 0;
     D3D11_MAPPED_SUBRESOURCE m;
-    D3D11_MAP mode = D3D11_MAP_WRITE_NO_OVERWRITE;
     int st;
 
     if (s_rc_state == 0) rc_init();
     if (s_rc_state < 0) return 0;
 
     memset(tex, 0, sizeof tex);
+    for (st = 1; st < 4; st++) {    /* the stages bump-env stages read */
+        uint32_t mode7 = (rc->stage_program >> (st * 5)) & 0x1F;
+        if ((mode7 == 6 || mode7 == 7) && b->bump_input[st] < (uint32_t)st)
+            bumps |= 1u << b->bump_input[st];
+    }
     for (st = 0; st < 4; st++)      /* before binding: may read a target back */
         if (b->stage_tex[st] && (st < 3 || s_rc_stage3)
-            && stage_texture(b->stage_tex[st], s, &tex[st]))
+            && (got = stage_texture(b->stage_tex[st], s, (int)((bumps >> st) & 1u), &tex[st])) != 0) {
             bound |= 1u << st;
+            if (got == 2) bound |= RC_SHADOW(st);
+            else if (bumps & (1u << st)) bound |= RC_BUMP(st);
+        }
     if (s_rc_stage3 && (bound & 8u))
         log_stage3(s, b);
     ps = rc_shader(b, bound);
@@ -2318,27 +3350,47 @@ static int be_draw_rc(const Nv2aSurface *s, const Nv2aBatch *b)
     t = bind_target(s, r, &dsv);
     if (!t) return 1;
 
-    if (b->count > s_rc_cpu_cap) {
-        free(s_rc_cpu);
-        s_rc_cpu_cap = b->count + 1024;
-        s_rc_cpu = (RcVertex *)malloc(sizeof(RcVertex) * s_rc_cpu_cap);
-        if (!s_rc_cpu) { s_rc_cpu_cap = 0; return 1; }
+    if (b->count > s_rc_idx_cap) {
+        free(s_rc_idx);
+        free(s_rc_zo);
+        s_rc_idx_cap = b->count + 4096;
+        s_rc_idx = (uint32_t *)malloc(sizeof *s_rc_idx * s_rc_idx_cap);
+        s_rc_zo = (float *)malloc(sizeof *s_rc_zo * s_rc_idx_cap);
+        if (!s_rc_idx || !s_rc_zo) { s_rc_idx_cap = 0; return 1; }
     }
-    inv_w = 2.0f / (float)t->w;
-    inv_h = 2.0f / (float)t->h;
-    for (i = 0; i + 2 < b->count; i += 3) {
-        UINT k;
-        float zo;
-        if (culled(r, &b->vertices[i])) continue;
-        zo = depth_offset(r, &b->vertices[i]);
-        for (k = 0; k < 3; k++) {
-            const Nv2aVertex *v = &b->vertices[i + k];
-            RcVertex *o = &s_rc_cpu[n++];
+    if (b->indices) {
+        const uint32_t *ix = b->indices;
+        for (i = 0; i + 2 < b->count; i += 3) {
+            if (culled3(r, &b->vertices[ix[i]], &b->vertices[ix[i + 1]], &b->vertices[ix[i + 2]]))
+                continue;
+            s_rc_idx[n] = ix[i]; s_rc_idx[n + 1] = ix[i + 1]; s_rc_idx[n + 2] = ix[i + 2];
+            n += 3;
+        }
+        nv = b->vertex_count;
+    } else {
+        for (i = 0; i + 2 < b->count; i += 3) {
+            if (culled(r, &b->vertices[i])) continue;
+            s_rc_zo[n] = s_rc_zo[n + 1] = s_rc_zo[n + 2] = depth_offset(r, &b->vertices[i]);
+            s_rc_idx[n] = i; s_rc_idx[n + 1] = i + 1; s_rc_idx[n + 2] = i + 2;
+            n += 3;
+        }
+        nv = n;
+    }
+    if (!n) return 1;
+
+    if (!rc_buffer(&s_rc_vb, &s_rc_vb_cap, &s_rc_vb_pos, nv, 131072, sizeof(RcVertex),
+                   D3D11_BIND_VERTEX_BUFFER, &m)) return 1;
+    {
+        RcVertex *o = (RcVertex *)m.pData + s_rc_vb_pos;    /* written once, in order */
+        inv_w = 2.0f / (float)t->w;
+        inv_h = 2.0f / (float)t->h;
+        for (i = 0; i < nv; i++, o++) {
+            const Nv2aVertex *v = &b->vertices[b->indices ? i : s_rc_idx[i]];
             float w = (v->rhw > 1e-20f && isfinite(v->rhw)) ? 1.0f / v->rhw : 1.0f;
-            float z = (v->z + zo) / Z24_MAX;
+            float z = (v->z + (b->indices ? 0.0f : s_rc_zo[i])) / Z24_MAX;
             if (!isfinite(z) || z < 0.0f) z = 0.0f;
             if (z > 1.0f) z = 1.0f;
-            o->pos[0] = (v->x * inv_w - 1.0f) * w;
+            o->pos[0] = (flat_x(v->x, (float)t->w, squeeze) * inv_w - 1.0f) * w;
             o->pos[1] = (1.0f - v->y * inv_h) * w;
             o->pos[2] = z * w;
             o->pos[3] = w;
@@ -2348,32 +3400,13 @@ static int be_draw_rc(const Nv2aSurface *s, const Nv2aBatch *b)
             memcpy(o->tc, v->tc, sizeof o->tc);
         }
     }
-    if (!n) return 1;
-
-    if (n > s_rc_vb_cap) {
-        D3D11_BUFFER_DESC bd;
-        if (s_rc_vb) ID3D11Buffer_Release(s_rc_vb);
-        s_rc_vb = NULL;
-        s_rc_vb_pos = 0;
-        s_rc_vb_cap = n < 131072 ? 131072 : n + 16384;
-        memset(&bd, 0, sizeof bd);
-        bd.ByteWidth = s_rc_vb_cap * sizeof(RcVertex);
-        bd.Usage = D3D11_USAGE_DYNAMIC;
-        bd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
-        bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-        if (FAILED(ID3D11Device_CreateBuffer(s_dev, &bd, NULL, &s_rc_vb))) {
-            s_rc_vb_cap = 0;
-            return 1;
-        }
-    }
-    if (s_rc_vb_pos + n > s_rc_vb_cap)      /* ring, as for the plain path */
-        s_rc_vb_pos = 0;
-    if (s_rc_vb_pos == 0)
-        mode = D3D11_MAP_WRITE_DISCARD;
-    if (FAILED(ID3D11DeviceContext_Map(s_ctx, (ID3D11Resource *)s_rc_vb, 0, mode, 0, &m)))
-        return 1;
-    memcpy((RcVertex *)m.pData + s_rc_vb_pos, s_rc_cpu, sizeof(RcVertex) * n);
     ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)s_rc_vb, 0);
+    if (b->indices) {
+        if (!rc_buffer(&s_rc_ib, &s_rc_ib_cap, &s_rc_ib_pos, n, 524288, sizeof(uint32_t),
+                       D3D11_BIND_INDEX_BUFFER, &m)) return 1;
+        memcpy((uint32_t *)m.pData + s_rc_ib_pos, s_rc_idx, sizeof(uint32_t) * n);
+        ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)s_rc_ib, 0);
+    }
 
     memset(&pc, 0, sizeof pc);
     pc.alpha_test = !!r->alpha_test_enable;
@@ -2389,6 +3422,9 @@ static int be_draw_rc(const Nv2aSurface *s, const Nv2aBatch *b)
     for (st = 0; st < 4; st++) {
         pc.uvs[st][0] = tex[st].sx;
         pc.uvs[st][1] = tex[st].sy;
+        pc.uvs[st][2] = b->bump_lum[st][0];
+        pc.uvs[st][3] = b->bump_lum[st][1];
+        memcpy(pc.bmat[st], b->bump_mat[st], sizeof pc.bmat[st]);
     }
     ID3D11DeviceContext_UpdateSubresource(s_ctx, (ID3D11Resource *)s_rc_cb, 0, NULL, &pc, 0, 0);
 
@@ -2398,10 +3434,16 @@ static int be_draw_rc(const Nv2aSurface *s, const Nv2aBatch *b)
     ID3D11DeviceContext_VSSetShader(s_ctx, s_rc_vs, NULL, 0);
     ID3D11DeviceContext_PSSetShader(s_ctx, ps, NULL, 0);
     ID3D11DeviceContext_PSSetConstantBuffers(s_ctx, 0, 1, &s_rc_cb);
-    ID3D11DeviceContext_RSSetState(s_ctx, s_rs);
+    draw_rasterizer(r, t, squeeze);
     for (st = 0; st < 4; st++) {
         ID3D11SamplerState *smp;
         if (!(bound & (1u << st))) continue;
+        if (bound & RC_SHADOW(st)) {
+            ID3D11SamplerState *cmp = shadow_sampler(b->stage_tex[st], b->shadow_func);
+            ID3D11DeviceContext_PSSetShaderResources(s_ctx, st, 1, &tex[st].srv);
+            ID3D11DeviceContext_PSSetSamplers(s_ctx, 4 + st, 1, &cmp);
+            continue;
+        }
         smp = sampler(b->stage_tex[st]->addr_u, b->stage_tex[st]->addr_v);
         ID3D11DeviceContext_PSSetShaderResources(s_ctx, st, 1, &tex[st].srv);
         ID3D11DeviceContext_PSSetSamplers(s_ctx, st, 1, &smp);
@@ -2413,8 +3455,14 @@ static int be_draw_rc(const Nv2aSurface *s, const Nv2aBatch *b)
     ID3D11DeviceContext_OMSetBlendState(s_ctx, blend_state(r), bf, 0xFFFFFFFFu);
     ID3D11DeviceContext_OMSetDepthStencilState(s_ctx, depth_state(r, dsv != NULL),
                                                r->stencil_ref & 0xFF);
-    ID3D11DeviceContext_Draw(s_ctx, n, s_rc_vb_pos);
-    s_rc_vb_pos += n;
+    if (b->indices) {
+        ID3D11DeviceContext_IASetIndexBuffer(s_ctx, s_rc_ib, DXGI_FORMAT_R32_UINT, 0);
+        ID3D11DeviceContext_DrawIndexed(s_ctx, n, s_rc_ib_pos, (INT)s_rc_vb_pos);
+        s_rc_ib_pos += n;
+    } else {
+        ID3D11DeviceContext_Draw(s_ctx, n, s_rc_vb_pos);
+    }
+    s_rc_vb_pos += nv;
     t->dirty = 1;
     t->drawn_frame = s_frame;
     s_st.draws++;
@@ -2433,24 +3481,38 @@ static void be_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     PsConsts pc;
     float inv_w, inv_h, inv_tw = 1.0f, inv_th = 1.0f;
     UINT i, n = 0, stride = sizeof(GpuVertex), offset = 0;
-    float bf[4];
+    float bf[4], squeeze;
 
     if (!b->count || !device_init()) return;
     win_pump_maybe();
+    /* A depth offset is per triangle, so its vertices cannot be shared. */
+    if (b->indices && (r->offset_enable || !b->rc || s_rc_off)) {
+        Nv2aBatch x;
+        if (batch_expand(b, &x)) be_draw(s, &x);
+        return;
+    }
     if (b->rc && !s_rc_off && be_draw_rc(s, b)) return;
+    if (b->indices) {                         /* no shader for it: the plain path */
+        Nv2aBatch x;
+        if (!batch_expand(b, &x)) return;
+        x.rc = NULL;
+        be_draw(s, &x);
+        return;
+    }
 
+    squeeze = flat_squeeze(s, b);
     /* Decode the texture before binding: it may read back a target. */
     if (b->texture) {
         Target *rt = target_as_texture(b->texture);
         if (rt && rt->va == s->color_va)
             rt = NULL;                        /* sampling the surface being drawn: copy instead */
         if (rt) {
-            srv = rt->srv;                    /* texel UVs over the target's guest size */
+            srv = target_read(rt);               /* texel UVs over the target's guest size */
             inv_tw = 1.0f / (float)rt->w;
             inv_th = 1.0f / (float)rt->h;
             s_st.rt_direct++;
         } else {
-            srv = texture_for(b->texture);
+            srv = texture_for(b->texture, 0);
             if (srv) {
                 inv_tw = 1.0f / (float)b->texture->width;
                 inv_th = 1.0f / (float)b->texture->height;
@@ -2481,7 +3543,7 @@ static void be_draw(const Nv2aSurface *s, const Nv2aBatch *b)
             float z = (v->z + zo) / Z24_MAX;
             if (!isfinite(z) || z < 0.0f) z = 0.0f;
             if (z > 1.0f) z = 1.0f;
-            o->pos[0] = (v->x * inv_w - 1.0f) * w;
+            o->pos[0] = (flat_x(v->x, (float)t->w, squeeze) * inv_w - 1.0f) * w;
             o->pos[1] = (1.0f - v->y * inv_h) * w;
             o->pos[2] = z * w;
             o->pos[3] = w;
@@ -2541,7 +3603,7 @@ static void be_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     ID3D11DeviceContext_VSSetShader(s_ctx, s_vs, NULL, 0);
     ID3D11DeviceContext_PSSetShader(s_ctx, s_ps, NULL, 0);
     ID3D11DeviceContext_PSSetConstantBuffers(s_ctx, 0, 1, &s_cb);
-    ID3D11DeviceContext_RSSetState(s_ctx, s_rs);
+    draw_rasterizer(r, t, squeeze);
     if (srv) {
         ID3D11SamplerState *smp = sampler(b->texture->addr_u, b->texture->addr_v);
         ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 1, &srv);
@@ -2567,11 +3629,15 @@ static void be_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     }
 }
 
+/* Flips so far, for main.c's stall reporter. */
+volatile LONG vexx_flip_count;
+
 static void be_flip(void)
 {
     ULONGLONG now;
     int i;
 
+    InterlockedIncrement(&vexx_flip_count);
     if (!s_ready) return;
     if (s_port_window && !s_hwnd && !win_create()) {
         /* No window of our own: say how to get the toolkit's back. */
@@ -2613,7 +3679,7 @@ static void be_flip(void)
     }
 }
 
-static const Nv2aBackend k_backend = { be_clear, be_draw, be_flip };
+static const Nv2aBackend k_backend = { be_clear, be_draw, be_flip, 1 };
 
 /* Called from main.c before the game starts. */
 void vexx_gpu_backend_install(void)
@@ -2632,6 +3698,7 @@ void vexx_gpu_backend_install(void)
     if (GetFileAttributesA(s_ini) == INVALID_FILE_ATTRIBUTES)
         settings_save();                 /* first run: write the defaults where people can find them */
     settings_apply_env();
+    xa2_set_volume(s_volume / 100.0f);  /* kept until the audio device opens */
     e = getenv("VEXX_WINDOW");
     s_port_window = !(e && !strcmp(e, "toolkit"));
     nv2a_backend_register(&k_backend);

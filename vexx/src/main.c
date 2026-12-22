@@ -108,6 +108,7 @@ static char s_xbe_path[MAX_PATH];
 /* ── Forward declarations ──────────────────────────────────── */
 
 static BOOL load_xbe(const char *path, void **out_data, size_t *out_size);
+extern int recomp_dispatch_init(void);   /* generated (recomp_dispatch.c) */
 /* Background flusher for the buffered log (see WinMain). */
 static void log_flush_all(void)
 {
@@ -375,6 +376,9 @@ found:
     return TRUE;
 }
 
+/* For the settings menu's level list (nv2a_d3d11_backend.c). */
+const char *vexx_game_dir(void) { return s_game_dir; }
+
 /* This is a WIN32-subsystem exe, so when it is double-clicked stdout/stderr
  * are not connected to anything and every diagnostic -- including the crash
  * report from the VEH handler -- is silently thrown away. If nobody redirected
@@ -410,6 +414,22 @@ static void set_default_env(void)
         { "RECOMP_AC97_READY", "1" },      /* emulated MCPX sound chip */
         { "RECOMP_USB",        "1" },      /* emulated USB host with a pad on port 1 */
         { "RECOMP_KEYBOARD",   "1" },      /* keyboard drives that pad; XInput works too */
+        /* The console has one CPU and DirectSound's worker thread relies on it:
+         * DoWork pops streams off a list that the game thread frees from. On
+         * two host cores that raced (a freed stream still queued, garbage
+         * links, a crash in sub_001B17C0 / sub_001B1A20). DoWork runs as a DPC,
+         * so what has to hold is the console's rule for one: nothing else at
+         * DISPATCH_LEVEL runs beside it. The toolkit's gate enforces that and
+         * leaves the threads on their own cores. Pinning every guest thread
+         * to one core (RECOMP_GUEST_CPUS=one, the default before) only made
+         * the race rarer -- it still crashed once in 100 level loads -- and
+         * was slower. With the gate: 64 of 64 clean. */
+        { "RECOMP_DISPATCH_GATE", "1" },
+        /* Memory the game frees is used again. Off, as the toolkit has it, the
+         * 64 MB of contiguous memory drained a little with every level loaded,
+         * and after some ten the game stopped at "There's a problem with the
+         * disc you're using" (docs/status.md). */
+        { "RECOMP_CONTIG_RECLAIM", "1" },
         /* The executor's status report: hundreds of lines, written on the
          * thread that draws. Every 10 s by default, which is a regular
          * hitch in play; hourly here. Set it lower to debug. */
@@ -429,6 +449,115 @@ static void set_default_env(void)
         if (w && !strcmp(w, "toolkit") && !getenv("RECOMP_FB_WINDOW"))
             _putenv_s("RECOMP_FB_WINDOW", "1");
     }
+}
+
+/* Stall reporter.
+ *
+ * A freeze while loading (seen going from the hub into sundial1: the vblank
+ * and kernel reports carried on, no frame was ever drawn again, and the log
+ * said nothing about where the game was) leaves no crash report, because
+ * nothing crashed. When no frame has been presented for STALL_SECS, this
+ * writes the game thread's guest call chain and recent indirect calls to the
+ * log, once per stall, and again a minute later to show whether it moved.
+ * It only reads; the game keeps running. RECOMP_STALL_SECS=0 turns it off. */
+#define STALL_SECS_DEFAULT 20
+extern volatile LONG vexx_flip_count;          /* nv2a_d3d11_backend.c */
+static uint32_t *s_stall_esp;
+static uint32_t *s_stall_regs[6];
+
+static void stall_dump(unsigned secs)
+{
+    const uint8_t *mem = (const uint8_t *)g_xbox_mem_offset;
+    uint32_t esp = s_stall_esp ? *s_stall_esp : 0, i, k;
+    int shown = 0;
+
+    fprintf(stderr, "[STALL] no frame for %us; game thread esp=0x%08X "
+                    "eax=%08X ecx=%08X edx=%08X ebx=%08X esi=%08X edi=%08X\n",
+            secs, esp,
+            *s_stall_regs[0], *s_stall_regs[1], *s_stall_regs[2],
+            *s_stall_regs[3], *s_stall_regs[4], *s_stall_regs[5]);
+    {
+        extern volatile uint32_t g_icall_trace[16];
+        extern volatile uint32_t g_icall_trace_idx;
+        fprintf(stderr, "[STALL] recent ICALL targets:");
+        for (k = 0; k < 16; k++)
+            fprintf(stderr, " %08X", g_icall_trace[(g_icall_trace_idx + k) & 15]);
+        fprintf(stderr, "\n");
+    }
+    fprintf(stderr, "[STALL] guest return addresses, innermost first:\n");
+    for (i = 0; i < 1024 && esp && shown < 40; i++) {
+        uint32_t a = esp + i * 4, v;
+        if (a >= XBOX_STACK_TOP) break;
+        v = *(const uint32_t *)(mem + a);
+        if (v > g_xbox_code_lo && v < g_xbox_code_hi) {
+            fprintf(stderr, "    [esp+%-4u] 0x%08X\n", i * 4, v);
+            shown++;
+        }
+    }
+    fflush(stderr);
+}
+
+static DWORD WINAPI stall_thread(LPVOID arg)
+{
+    unsigned limit = (unsigned)(uintptr_t)arg, idle = 0, next = limit;
+    LONG last = vexx_flip_count;
+
+    for (;;) {
+        LONG now;
+        Sleep(1000);
+        now = vexx_flip_count;
+        if (now != last || now == 0) {    /* drawing, or not started yet */
+            if (idle >= limit)
+                fprintf(stderr, "[STALL] frames again after %us\n", idle);
+            last = now;
+            idle = 0;
+            next = limit;
+            continue;
+        }
+        if (++idle >= next) {
+            stall_dump(idle);
+            next = idle + 60;
+        }
+    }
+}
+
+/* Call from the thread that runs guest code (its registers are thread-local). */
+static void stall_start(void)
+{
+    const char *e = getenv("RECOMP_STALL_SECS");
+    unsigned secs = e && *e ? (unsigned)atoi(e) : STALL_SECS_DEFAULT;
+    HANDLE h;
+
+    if (!secs || !getenv("RECOMP_PB_EXEC"))
+        return;
+    s_stall_esp = &g_esp;
+    s_stall_regs[0] = &g_eax; s_stall_regs[1] = &g_ecx; s_stall_regs[2] = &g_edx;
+    s_stall_regs[3] = &g_ebx; s_stall_regs[4] = &g_esi; s_stall_regs[5] = &g_edi;
+    h = CreateThread(NULL, 0, stall_thread, (LPVOID)(uintptr_t)secs, 0, NULL);
+    if (h) {
+        SetThreadPriority(h, THREAD_PRIORITY_BELOW_NORMAL);
+        CloseHandle(h);
+    }
+}
+
+/* Tell Windows the game window draws at real pixels.
+ *
+ * Without this the process is DPI-unaware, and on a display scaled above
+ * 100% Windows gives it a smaller virtual screen and stretches the window
+ * itself. The picture looks right, but the Xbox Game Bar (and other capture
+ * tools) record the unscaled swap chain, so the game came out in a corner of
+ * the recording. Per-monitor v2 on Windows 10 1703 and later, the older
+ * system-wide call before that. Looked up at run time so the exe still starts
+ * on Windows 7. */
+static void init_dpi_awareness(void)
+{
+    typedef BOOL (WINAPI *SetCtxFn)(HANDLE);
+    HMODULE user = GetModuleHandleA("user32.dll");
+    SetCtxFn set_ctx = user ? (SetCtxFn)(void *)GetProcAddress(user, "SetProcessDpiAwarenessContext") : NULL;
+    /* DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 is ((HANDLE)-4) */
+    if (set_ctx && set_ctx((HANDLE)(intptr_t)-4))
+        return;
+    SetProcessDPIAware();
 }
 
 /* Recompiled entry point (generated by recomp pipeline) */
@@ -643,6 +772,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
     init_exe_dir();
     init_logging();
     set_default_env();
+    init_dpi_awareness();
 
     /* Log buffering. Unbuffered stdio made every log line its own write, and
      * RECOMP_PROFILE measured the game thread spending 75-80% of its time in
@@ -732,6 +862,18 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
     g_xbox_mem_offset = xbox_GetMemoryOffset();
     printf("Xbox memory mapped. Offset: 0x%llX\n", (unsigned long long)g_xbox_mem_offset);
 
+    /* Back the kernel thunk addresses (0xFE000000 + 4 * slot) with memory.
+     * The game's DirectSound worker thread keeps an imported kernel function
+     * address in edi, and DoWork's list walk can call a method that treats
+     * the caller's saved edi as an object and increments [edi + 4]. On the
+     * console that lands in kernel code, which is harmless; here the address
+     * is synthetic and unmapped, so it was an access violation at
+     * 0xFE00019C (sub_001B1A20). A zeroed page absorbs it. */
+    if (!VirtualAlloc((char *)g_xbox_mem_offset + 0xFE000000u, 0x10000,
+                      MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE))
+        fprintf(stderr, "[WARN] could not back the kernel thunk range (error %lu)\n",
+                GetLastError());
+
     /* Bring up the emulated APU.
      *
      * Gated on the same variable that unmaps its registers, because the two
@@ -818,6 +960,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
      * silently inert, and the one diagnostic that tells a hang from slowness
      * does nothing while appearing to be set. */
     xbox_WatchdogStart();
+
+    /* Log where the game thread is if frames stop (a freeze, not a crash). */
+    stall_start();
 
     /* Sampling profiler; does nothing unless RECOMP_PROFILE is set. */
     prof_start();

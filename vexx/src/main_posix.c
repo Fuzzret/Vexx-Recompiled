@@ -43,8 +43,10 @@
 
 #define VEXX_ENTRY_POINT 0x00111224
 
+#ifndef RECOMP_FIXED_REGS   /* else recomp_host_regs.h has them */
 extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_esp;
 extern RECOMP_TLS uint32_t g_ebx, g_esi, g_edi;
+#endif
 extern ptrdiff_t g_xbox_mem_offset;
 extern uint32_t g_xbox_code_lo, g_xbox_code_hi;
 
@@ -127,6 +129,26 @@ static void set_default_env(void)
         { "RECOMP_AC97_READY", "1" },
         { "RECOMP_USB",        "1" },
         { "RECOMP_KEYBOARD",   "1" },
+        /* Keeps DPCs and raised threads from running beside each other: without
+         * it the game sometimes crashes in DirectSound's DoWork (docs/status.md). */
+        { "RECOMP_DISPATCH_GATE", "1" },
+        /* Memory the game frees is used again. Off, as the toolkit has it, the
+         * 64 MB of contiguous memory drained a little with every level loaded,
+         * and after some ten the game stopped at "There's a problem with the
+         * disc you're using" (docs/status.md). */
+        { "RECOMP_CONTIG_RECLAIM", "1" },
+        /* The executor's report is hundreds of lines, written on the thread
+         * that draws: hourly instead of every 10 s. */
+        { "RECOMP_PB_REPORT_MS", "3600000" },
+        /* The GPU thread sleeps this long when it has nothing to do instead of
+         * spinning: a quarter of a handheld's CPU otherwise. */
+        { "RECOMP_GPU_NAP_US", "100" },
+        /* No log line for each file read and every 200 draws: thousands a
+         * minute, written to the SD card. */
+        { "RECOMP_LOG_BRIEF", "1" },
+        /* 3D sounds by delay and level alone. The full head filter is 31 taps
+         * an ear per voice, most of a slow core in a busy scene. "1": all of it. */
+        { "RECOMP_APU_HRTF", "simple" },
     };
     size_t i;
     if (getenv("VEXX_NO_DEFAULTS")) return;
@@ -404,6 +426,9 @@ int main(int argc, char **argv)
 
     (void)argc;
     (void)argv;
+#if defined(RECOMP_FIXED_REGS)
+    RECOMP_HOST_THREAD_INIT();
+#endif
 
     init_exe_dir();
     init_logging();

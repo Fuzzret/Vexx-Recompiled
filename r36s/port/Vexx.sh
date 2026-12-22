@@ -62,6 +62,25 @@ export RECOMP_KEYBOARD=0
 # short. The game handles Select+Start itself (hold it for a second) and
 # writes everything to the card before it exits.
 pm_platform_helper "$GAMEDIR/vexx" 2>/dev/null
+
+# Full clock speed while the game runs, and the old setting back afterwards:
+# the usual governors answer a frame's short bursts too late. VEXX_GOVERNOR=0
+# leaves the clocks alone (cooler, longer battery, slower).
+GOVS=""
+if [ "${VEXX_GOVERNOR:-1}" != "0" ]; then
+  for g in /sys/devices/system/cpu/cpufreq/policy*/scaling_governor /sys/class/devfreq/*gpu*/governor; do
+    [ -f "$g" ] || continue
+    old=$(cat "$g")
+    if echo performance | $ESUDO tee "$g" >/dev/null 2>&1; then
+      GOVS="$GOVS $g=$old"
+    fi
+  done
+fi
+
 ./vexx
+
+for e in $GOVS; do
+  echo "${e##*=}" | $ESUDO tee "${e%=*}" >/dev/null 2>&1
+done
 
 pm_finish

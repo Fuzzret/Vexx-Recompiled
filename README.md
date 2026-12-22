@@ -9,6 +9,7 @@ A static recompilation port of the original Xbox game **Vexx** (Acclaim, 2003), 
 | Path | Purpose |
 |------|---------|
 | `vexx/` | The game project: CMake build, `main.c` (Windows) and `main_posix.c` (Linux), hand-written recompiled functions (`recomp_manual.c`), NV2A renderers for Direct3D 11 (Windows) and OpenGL ES 3.0 (Linux) |
+| `installer/` | `VexxSetup.exe`: installs the game on Windows from a disc image alone |
 | `r36s/` | R36S / PortMaster build: Docker cross-build image, build script, launcher |
 | `patches/` | Local changes to XboxRecomp (apply to the upstream commit noted below) |
 | `01`–`04 *.ps1` | Setup, disassemble/recompile, build, and run scripts |
@@ -16,13 +17,19 @@ A static recompilation port of the original Xbox game **Vexx** (Acclaim, 2003), 
 
 `vexx/src/recomp/gen/` (generated C) is not tracked; regenerate it with script 02.
 
+## Installing on Windows
+
+`VexxSetup.exe` needs only your own disc image: choose the `.iso`, press
+Install, and it builds the game on your PC. See
+[installer/README.md](installer/README.md), also for how to build the setup.
+
 ## Building
 
 1. Run `01 xboxrecomp setup.ps1` to clone XboxRecomp next to `vexx/`.
-2. Check out upstream commit `f0f8a461496a4f23d9b0aeaa284b8d70ba7ab82b` and apply the patch:
+2. Check out upstream commit `e71693bb389e604cefd2f39dc35cc18b1a8ff5c2` and apply the patch:
    ```
    cd xboxrecomp
-   git checkout f0f8a461496a4f23d9b0aeaa284b8d70ba7ab82b
+   git checkout e71693bb389e604cefd2f39dc35cc18b1a8ff5c2
    git apply ../patches/xboxrecomp-local-changes.patch
    ```
 3. Put your game files in `xboxrecomp/game_files/` (`default.xbe`, `supertree*.tre`, `data/`).
@@ -34,6 +41,71 @@ The game starts with the settings it needs (GPU command execution, paced
 vblank, sound, USB pad, keyboard) even without script 04, so it can be
 launched by double-clicking. Anything set in the environment still wins, and
 `VEXX_NO_DEFAULTS=1` turns the defaults off.
+
+## PC controls
+
+The keyboard plays as an Xbox pad on port 1, and a real pad works at the same
+time. Defaults: Enter = Start, Backspace = Back, Z/X/C/V = A/B/X/Y, Q/E =
+White/Black, 1/3 = triggers, WASD = left stick, IJKL = right stick, arrows =
+D-pad, Shift/Ctrl = stick clicks. F11 or Alt+Enter toggles fullscreen.
+
+F10 opens the settings menu: graphics (with anti-aliasing and widescreen),
+sound volume, stereo or surround 5.1 output (applies at the next start) and
+**Quit to desktop** (press Enter twice). It is used with the keyboard. Changes
+apply at once and are saved to the ini. Its pages:
+
+- **Keyboard controls**: Enter sets a control's key (press the new key or
+  mouse button), Right adds another key, Del clears it.
+- **Controller controls**: Enter, then press the button that should do that
+  job; Left/Right pick it from the menu, Del puts the default back. Also
+  inverted sticks, rumble on or off, and a rumble test.
+- **Level select**: goes to any level of the six worlds. Load a saved game or
+  start a new one first; it changes level inside that game.
+
+Everything is in `vexx_settings.ini` beside `Vexx.exe` (written with the
+defaults on first run, and added to an older file at the next start):
+
+```
+; Up to four keys or mouse buttons per control, comma separated; "none" unbinds.
+; A comment must be on its own line.
+[keys]
+a=Z, Space
+start=Enter
+left_stick_up=W, Up
+right_trigger=Mouse1
+left_thumb=none
+; round: two stick keys at once is no faster than one. full: the old behaviour.
+diagonal=round
+
+[mouse]
+; look=1 makes the mouse move the camera (right stick); toggle frees / grabs it.
+look=1
+sensitivity=100
+invert_y=0
+toggle=F7
+
+; For a real pad:
+[controls]
+remap=a=b,b=a
+invert=right_y
+
+; volume: 0-100. output: stereo or surround (5.1; read at start).
+[audio]
+volume=100
+output=stereo
+```
+
+Controls: `dpad_up dpad_down dpad_left dpad_right start back left_thumb
+right_thumb a b x y black white left_trigger right_trigger left_stick_up/down/
+left/right right_stick_up/down/left/right`. Keys: `A`-`Z`, `0`-`9`, `F1`-`F12`,
+`Numpad0`-`9`, `Space`, `Enter`, `Backspace`, `Tab`, `Escape`, `Up`/`Down`/
+`Left`/`Right`, `Shift`/`LShift`/`RShift` (also Ctrl, Alt), punctuation names
+such as `Comma` or `Semicolon`, and `Mouse1`-`Mouse5`. A name the game does
+not understand is reported in `vexx_stderr.txt`. The window must have focus;
+the mouse is only captured while it does. The same bindings can be set with
+environment variables, e.g. `RECOMP_KEY_A="Space"`, which win over the ini at start (a
+change made in the F10 menu replaces them for that run).
+(Windows only for now: the Linux build still uses its fixed keys.)
 
 ## Linux and the R36S (work in progress)
 
@@ -67,19 +139,23 @@ PortMaster kit: launcher, readmes and the libraries some firmware lacks.
 It never holds game files or the `vexx` program itself, because the
 program is made from code generated from the game. Each player builds that
 part from their own disc; `ports/vexx/BUILD_THE_PROGRAM.txt` in the kit has
-the steps. On Windows, the release's source code and the numbered scripts
-are the kit.
+the steps. For Windows, `VexxSetup.exe` is built with
+`installer/build_installer.py` and added to the draft by hand; it holds no
+game code either.
 
 ### Widescreen
 
 `aspect` in `vexx_settings.ini` is `4:3` (default), `16:9` or `stretch`. The
-game asks the Xbox whether the TV is widescreen; it is told yes only for
-`16:9` and `stretch`, so a game that draws wider for a widescreen TV is not
-squeezed into a 4:3 box. Whether Vexx itself uses the flag has not been
-checked yet: if `16:9` shows a stretched picture, Vexx ignores it and `4:3`
-is the setting to use.
+game itself only draws 4:3. For the other two its cameras are widened, so you
+see more of the level at the sides, and flat things (menus, HUD, text,
+movies) are kept in shape in the middle. `stretch` fits the window, up to
+twice as wide as 4:3. It can be changed while playing, in the F10
+menu. Windows only for now.
 
-This has not run on a device yet. How fast the recompiled code runs on the
+### R36S status
+
+This has not run on a device yet, only in an emulator that says nothing about
+real speed. How fast the recompiled code runs on the
 R36S's Cortex-A35 cores is not known until it is tried.
 
 ## Screenshots

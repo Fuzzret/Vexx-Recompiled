@@ -18,6 +18,7 @@
  *   - Intercept D3D/audio calls for custom rendering or sound
  */
 
+#include <time.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <stddef.h>   /* ptrdiff_t */
@@ -55,8 +56,10 @@ typedef void (*recomp_func_t)(void);
 #else
 #  define VEXX_TLS _Thread_local
 #endif
+#ifndef RECOMP_FIXED_REGS   /* else recomp_host_regs.h has them */
 extern VEXX_TLS uint32_t g_eax, g_ecx, g_edx, g_esp;
 extern VEXX_TLS uint32_t g_ebx, g_esi, g_edi;
+#endif
 extern ptrdiff_t g_xbox_mem_offset;
 
 /* ── Vexx: XDK Direct3D fence semaphore ────────────────────── */
@@ -314,6 +317,20 @@ void recomp_icall_not_code_log(uint32_t va)
                     "(null or wild function pointer, at call #%llu)\n",
             va, (unsigned long long)hits[i],
             (unsigned long long)g_icall_count);
+    /* Who called: the return address is on top of the guest stack, the
+     * callers' below it (with some stale values between). */
+    {
+        uint32_t k, shown = 0, v;
+        fprintf(stderr, "[ICALL]   called from:");
+        for (k = 0; k < 400 && shown < 14; k++) {
+            v = vexx_guest_rd32(g_esp + k * 4);
+            if (v >= 0x11000u && v < 0x1FE000u) {
+                fprintf(stderr, " %08X", v);
+                shown++;
+            }
+        }
+        fprintf(stderr, "\n");
+    }
     fflush(stderr);
 }
 
@@ -341,4 +358,341 @@ void recomp_unimpl(const char *text, uint32_t va)
         fflush(stderr);
     }
     if (stop) abort();
+}
+
+/* ── Vexx: true widescreen ───────────────────────────────────
+ *
+ * The game has no 16:9 code: shown at 16:9 its picture is only stretched.
+ * Its cameras (0x1B4 bytes) hold the horizontal field of view in radians at
+ * +0xEC and derive the vertical one from it, the viewport (+0xD8..+0xE4, left
+ * top right bottom) and a pixel aspect (+0xE8).
+ *
+ * Widening tan(fov/2) by k and dividing the pixel aspect by k gives a view
+ * that is k times wider and exactly as tall, which the presenter's stretch
+ * then turns into square pixels again. The camera's stored values are only
+ * changed while the four functions that turn them into a projection or a
+ * visibility test run, and put back after, so game code that reads or animates
+ * a field of view never sees the wide one.
+ *
+ *   0x000115C0  makes a camera current: copies it to 0x24FCE8, sets matrices
+ *   0x0001A880  the cached projection scales (x at arg 0)
+ *   0x0001B3E0, 0x0001C1F0  sphere / box in view
+ */
+#include <math.h>
+extern float vexx_view_widen(void);           /* 1 = as made; nv2a_d3d11_backend.c */
+extern void sub_000115C0_gen(void);
+extern void sub_0001A880_gen(void);
+extern void sub_0001B3E0_gen(void);
+extern void sub_0001C1F0_gen(void);
+
+#define CAM_LEFT 0xD8u
+#define CAM_ASPECT 0xE8u
+#define CAM_FOV 0xECu
+#define VEXX_CUR_CAMERA 0x24FCE8u
+
+typedef struct { uint32_t cam, aspect, fov; } WideSave;
+static WideSave s_wide;                       /* the camera widened now; cam 0 = none */
+
+static void vexx_guest_wr32(uint32_t va, uint32_t v)
+{
+    *(volatile uint32_t *)((uintptr_t)va + g_xbox_mem_offset) = v;
+}
+static float vexx_rdf(uint32_t va) { union { uint32_t u; float f; } c; c.u = vexx_guest_rd32(va); return c.f; }
+static void vexx_wrf(uint32_t va, float f) { union { uint32_t u; float f; } c; c.f = f; vexx_guest_wr32(va, c.u); }
+
+/* How much wider this camera should see: only cameras drawing to the screen's
+ * 640-wide picture; shadow and reflection cameras draw to square textures. */
+static float cam_widen(uint32_t cam)
+{
+    float k = vexx_view_widen();
+    int w;
+    if (k == 1.0f || !vexx_is_ptr(cam)) return 1.0f;
+    w = (int)(vexx_guest_rd32(cam + CAM_LEFT + 8) - vexx_guest_rd32(cam + CAM_LEFT));
+    return w >= 600 ? k : 1.0f;
+}
+
+static WideSave wide_begin(uint32_t cam)
+{
+    WideSave old = s_wide;
+    float k, t;
+    if (old.cam == cam && cam) return old;    /* already wide */
+    k = cam_widen(cam);
+    s_wide.cam = 0;
+    if (k == 1.0f) return old;
+    s_wide.cam = cam;
+    s_wide.aspect = vexx_guest_rd32(cam + CAM_ASPECT);
+    s_wide.fov = vexx_guest_rd32(cam + CAM_FOV);
+    t = tanf(vexx_rdf(cam + CAM_FOV) * 0.5f);
+    vexx_wrf(cam + CAM_FOV, 2.0f * atanf(t * k));
+    vexx_wrf(cam + CAM_ASPECT, vexx_rdf(cam + CAM_ASPECT) / k);
+    return old;
+}
+
+static void wide_end(WideSave old)
+{
+    if (s_wide.cam && s_wide.cam != old.cam) {
+        vexx_guest_wr32(s_wide.cam + CAM_ASPECT, s_wide.aspect);
+        vexx_guest_wr32(s_wide.cam + CAM_FOV, s_wide.fov);
+    }
+    s_wide = old;
+}
+
+void sub_000115C0(void)
+{
+    uint32_t cam = vexx_guest_rd32(g_esp + 4);
+    WideSave old = wide_begin(cam), now = s_wide;
+    sub_000115C0_gen();
+    if (now.cam == cam && cam) {              /* its copy keeps the game's values */
+        vexx_guest_wr32(VEXX_CUR_CAMERA + CAM_ASPECT, now.aspect);
+        vexx_guest_wr32(VEXX_CUR_CAMERA + CAM_FOV, now.fov);
+    }
+    wide_end(old);
+}
+
+void sub_0001B3E0(void)
+{
+    WideSave old = wide_begin(g_ecx);
+    sub_0001B3E0_gen();
+    wide_end(old);
+}
+
+void sub_0001C1F0(void)
+{
+    WideSave old = wide_begin(g_ecx);
+    sub_0001C1F0_gen();
+    wide_end(old);
+}
+
+/* This one caches its result in the camera, so it always works on the game's
+ * own values and the answer is widened on the way out. */
+void sub_0001A880(void)
+{
+    uint32_t cam = g_esi, out = vexx_guest_rd32(g_esp + 4);
+    float k = cam_widen(cam);
+    WideSave w = s_wide;
+    if (w.cam == cam && cam) {
+        vexx_guest_wr32(cam + CAM_ASPECT, w.aspect);
+        vexx_guest_wr32(cam + CAM_FOV, w.fov);
+        s_wide.cam = 0;
+    }
+    sub_0001A880_gen();
+    if (w.cam == cam && cam) wide_begin(cam);
+    if (k != 1.0f) vexx_wrf(out, vexx_rdf(out) / k);
+}
+
+/* ── Vexx: Quit at high frame rates ────────────────────────────
+ *
+ * Quit -> Yes sometimes went back to the level. The pause screen's script
+ * resets the game's variables, which ends the pause, and 10 ms later loads the
+ * title level. The pause screen is put to sleep with it, so that last
+ * step only ever happened if it fell due in the same frame: always at 60 fps,
+ * never when a frame takes under 10 ms.
+ *
+ * 0x00056330 counts one timed step down (esi = the step: countdown at +4, runs
+ * left at +0x14; args: frame time, level). On a level told to close (+0x311)
+ * or to go to sleep (+0x312: it stays loaded, as the pause screen does), a
+ * step on its last run and due within one 60 fps frame runs now, exactly as
+ * it does at 60 fps.
+ */
+void sub_00056330_enter(void)
+{
+    uint32_t level = vexx_guest_rd32(g_esp + 8);
+    float dt = vexx_rdf(g_esp + 4), left;
+    if (!vexx_is_ptr(level) || !vexx_is_ptr(g_esi)
+        || !(vexx_guest_rd32(level + 0x310) & 0x00FFFF00u)
+        || vexx_guest_rd32(g_esi + 0x14) != 1)
+        return;
+    left = vexx_rdf(g_esi + 4);
+    if (left > dt && left <= 1.0f / 60.0f)
+        vexx_wrf(g_esi + 4, dt);
+}
+
+/* ── Vexx: the game runs ahead of the renderer ──────────────────
+ *
+ * D3D's KickOff (0x00191BD0, ecx = device) asks the memory controller to flush
+ * its write buffer (0x100410 bit 16), spins until that is done, and then moves
+ * DMA_PUT (+0x40 of the channel at +0x17BC). The flush takes nanoseconds on
+ * the console. Here the thread that draws answers it between commands, so
+ * every kickoff waited for whatever was being drawn. Memory is coherent here:
+ * there is nothing to flush, and the kickoff only has to move PUT. What does
+ * keep the game off data still in use, its fences and the ring's GET, is
+ * reported as the drawing gets there.
+ *
+ * With the game ahead, D3D_BlockOnTime (0x00191DD0) has real waits to do. For
+ * a fence 0x2000 bytes or more away it plants a software method in the ring
+ * and sleeps on the event its interrupt handler sets, which nothing here
+ * raises; for a nearer one it polls the fence. 0x00191A10 (its only caller is
+ * that wait) returns the distance: always near.
+ *
+ * VEXX_AHEAD=0: as before.
+ */
+static int vexx_ahead(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("VEXX_AHEAD"); on = !e || *e != '0'; }
+    return on;
+}
+
+extern void sub_00191A10_gen(void);
+#ifndef _WIN32
+/* The game polls the fence in a loop while it waits for the GPU thread. On a
+ * four-core handheld a core spent on that is heat and nothing else, so the
+ * wait is done here, asleep, and the loop finds the fence reached. Called from
+ * inside BlockOnTime after it has sent the commands: esi is the device and edi
+ * the fence. The limit only hands a stuck fence back to the game's own loop. */
+static void vexx_fence_wait(void)
+{
+    uint32_t seq = vexx_guest_rd32(g_esi + 0x2C), sema = vexx_guest_rd32(g_esi + VEXX_D3D_DEV_SEMA);
+    int i;
+    for (i = 0; i < 4000 && seq - g_edi < seq - vexx_guest_rd32(sema); i++) {
+        struct timespec ts = { 0, 60000 };
+        if (i < 4) continue;
+        nanosleep(&ts, NULL);
+    }
+}
+#else
+static void vexx_fence_wait(void) { }
+#endif
+
+void sub_00191A10(void)
+{
+    if (!vexx_ahead()) { sub_00191A10_gen(); return; }
+    vexx_fence_wait();
+    g_eax = 0;
+    g_esp += 4;
+}
+
+extern void sub_00191BD0_gen(void);
+extern void sub_0018DE40(void);
+void sub_00191BD0(void)
+{
+    uint32_t dev = g_ecx, flags = vexx_guest_rd32(dev + 8), put;
+    if (!vexx_ahead() || (flags & 0x2000)) { sub_00191BD0_gen(); return; }
+    put = vexx_guest_rd32(flags & 4 ? dev + 0x358 : dev) & 0x0FFFFFFFu;
+#ifndef _MSC_VER                                  /* the commands, then PUT; x86 keeps that order */
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+#endif
+    vexx_guest_wr32(vexx_guest_rd32(dev + 0x17BC) + 0x40, put);
+    if (vexx_guest_rd32(0x0019C0A0)) {
+        do { g_esp -= 4; vexx_guest_wr32(g_esp, 0x00191C3Du); sub_0018DE40(); } while (g_eax);
+        vexx_guest_wr32(dev + 8, vexx_guest_rd32(dev + 8) | 0x2000);
+    }
+    g_eax = dev; g_edx = put; g_ecx = dev;
+    g_esp += 4;
+}
+
+/* ── Vexx: level select (the F10 menu) ─────────────────────────
+ *
+ * The menu asks from the window's thread; the game's own per-frame update
+ * (0x00120850, ecx = the game object) picks it up and changes level the way
+ * the game does it itself: 0x0011FCD0 (ecx = game; args: level file, start
+ * point) closes every open level and queues the new one. Everything set up
+ * when the save was loaded stays, which is what the pause menu needs.
+ *
+ * Game object: +0x10/+0x14 the open levels (a level's name is at +0x2C),
+ * +0x2C the queued level's name, +0x184 the front end's variables, whose
+ * pause state is at [[+0x184]+4]+0x28 (0 = playing).
+ */
+#include <string.h>
+extern void sub_0011FCD0(void);
+static char s_level_path[160];
+static volatile long s_level_wanted;          /* 1 = s_level_path is ready */
+static volatile int s_level_state = 1;        /* 0 ready, 1 no game running, 2 paused, 3 changing */
+
+static char s_level_queued[96];               /* what the game has in line, for the log */
+
+int vexx_level_state(void) { return s_level_state; }
+
+int vexx_level_request(const char *path)
+{
+    if (s_level_state != 0 || s_level_wanted) {
+        fprintf(stderr, "[LEVEL] not now (state %d, pending %d, queued \"%s\")\n",
+                s_level_state, (int)s_level_wanted, s_level_queued);
+        return 0;
+    }
+    snprintf(s_level_path, sizeof s_level_path, "$\\%s", path);
+    s_level_wanted = 1;
+    return 1;
+}
+
+static int guest_str_has(uint32_t str, const char *what)
+{
+    char b[128];
+    int i;
+    if (!vexx_is_ptr(str)) return 0;
+    for (i = 0; i < (int)sizeof b - 1; i++) {
+        char ch = *(volatile char *)((uintptr_t)str + i + g_xbox_mem_offset);
+        if (!ch) break;
+        b[i] = (char)(ch >= 'A' && ch <= 'Z' ? ch + 32 : ch);
+    }
+    b[i] = 0;
+    return strstr(b, what) != NULL;
+}
+
+static int level_state_now(uint32_t game)
+{
+    uint32_t first = vexx_guest_rd32(game + 0x10), end = vexx_guest_rd32(game + 0x14), p, v;
+    int world = 0;
+    p = vexx_guest_rd32(game + 0x2C);
+    if (vexx_is_ptr(p) && vexx_guest_rd32(p - 8)) {
+        if (s_level_state != 3) {
+            int i;
+            for (i = 0; i < (int)sizeof s_level_queued - 1; i++)
+                if (!(s_level_queued[i] = *(volatile char *)((uintptr_t)p + i + g_xbox_mem_offset))) break;
+            fprintf(stderr, "[LEVEL] the game queued \"%s\"\n", s_level_queued);
+        }
+        return 3;
+    }
+    if (!vexx_is_ptr(first) || end <= first || end - first > 0x400) return 1;
+    for (p = first; p < end; p += 4) {
+        uint32_t lv = vexx_guest_rd32(p);
+        if (vexx_is_ptr(lv) && guest_str_has(vexx_guest_rd32(lv + 0x2C), "\\world")
+            && !guest_str_has(vexx_guest_rd32(lv + 0x2C), "gate_beta")) world = 1;
+    }
+    if (!world) return 1;
+    v = vexx_guest_rd32(game + 0x184);
+    if (!vexx_is_ptr(v) || !vexx_is_ptr(v = vexx_guest_rd32(v + 4))) return 1;
+    return vexx_guest_rd32(v + 0x28) ? 2 : 0;
+}
+
+void sub_00120850_enter(void)
+{
+    uint32_t game = g_ecx, sv[8], name, i;
+    s_level_state = level_state_now(game);
+    if (!s_level_wanted) return;
+    if (s_level_state != 0) {
+        if (s_level_state == 1) s_level_wanted = 0;
+        return;
+    }
+    fprintf(stderr, "[LEVEL] changing to %s\n", s_level_path);
+    fflush(stderr);
+    sv[0] = g_eax; sv[1] = g_ecx; sv[2] = g_edx; sv[3] = g_ebx; sv[4] = g_esi; sv[5] = g_edi; sv[6] = g_esp;
+    g_esp -= 256;                             /* the strings, below the caller's frame */
+    name = g_esp + 32;
+    for (i = 0; ; i++) {
+        *(volatile char *)((uintptr_t)name + i + g_xbox_mem_offset) = s_level_path[i];
+        if (!s_level_path[i]) break;
+    }
+    vexx_guest_wr32(g_esp + 16, 0);
+    i = g_esp + 16;
+    g_esp -= 4; vexx_guest_wr32(g_esp, i);    /* start point: "", the level's default */
+    g_esp -= 4; vexx_guest_wr32(g_esp, name);
+    g_esp -= 4; vexx_guest_wr32(g_esp, 0);    /* return address */
+    g_ecx = game;
+    sub_0011FCD0();
+    g_eax = sv[0]; g_ecx = sv[1]; g_edx = sv[2]; g_ebx = sv[3]; g_esi = sv[4]; g_edi = sv[5]; g_esp = sv[6];
+    s_level_state = 3;
+    s_level_wanted = 0;
+}
+
+/* Called where the game loads an x87 control word asking for single precision.
+ * The optimised generated code (tools/optimize_gen.py) leaves out the rounding
+ * that would take, because the game has not been seen to ask. */
+void recomp_fp_single_precision(void)
+{
+    static int said;
+    if (said) return;
+    said = 1;
+    fprintf(stderr, "[X87] the game set single precision; this build does not round for it\n");
+    fflush(stderr);
 }

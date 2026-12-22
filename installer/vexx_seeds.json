@@ -1,0 +1,26 @@
+[
+  {
+    "start": "0x00015730",
+    "note": "stream read wrapper (calls 0x15310, tail-jumps 0x151C0); runtime ICALL failure -> 'disc may be dirty or damaged'"
+  },
+  {
+    "start": "0x000261A0",
+    "note": "wrapper, jmp 0x261B0"
+  },
+  {
+    "start": "0x000261B0",
+    "note": "object release (mov esi,eax; ...)"
+  },
+  {
+    "start": "0x00120D50",
+    "note": "pool free; falls back to free() at 0xDDD20"
+  },
+  {
+    "start": "0x001F7460",
+    "note": "XPP: XDK memory-unit/peripheral driver init (pool tag 'MU__'), called from the startup initializer table; runtime ICALL failure"
+  },
+  {
+    "start": "0x00098030",
+    "note": "camera mode function after 0x97F80's jump table; reached only by the tail jmp at 0x97FA4"
+  }
+]
