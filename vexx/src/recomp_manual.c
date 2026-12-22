@@ -535,26 +535,29 @@ static int vexx_ahead(void)
 
 extern void sub_00191A10_gen(void);
 #ifndef _WIN32
-/* The game polls this in a loop while it waits for the GPU thread. On a
- * four-core handheld a core spent on that is heat and nothing else, so after
- * the first few polls each one sleeps a moment. */
-static unsigned s_fence_polls;
-static void vexx_fence_nap(void)
+/* The game polls the fence in a loop while it waits for the GPU thread. On a
+ * four-core handheld a core spent on that is heat and nothing else, so the
+ * wait is done here, asleep, and the loop finds the fence reached. Called from
+ * inside BlockOnTime after it has sent the commands: esi is the device and edi
+ * the fence. The limit only hands a stuck fence back to the game's own loop. */
+static void vexx_fence_wait(void)
 {
-    if (++s_fence_polls > 20) {
+    uint32_t seq = vexx_guest_rd32(g_esi + 0x2C), sema = vexx_guest_rd32(g_esi + VEXX_D3D_DEV_SEMA);
+    int i;
+    for (i = 0; i < 4000 && seq - g_edi < seq - vexx_guest_rd32(sema); i++) {
         struct timespec ts = { 0, 60000 };
+        if (i < 4) continue;
         nanosleep(&ts, NULL);
     }
 }
 #else
-static unsigned s_fence_polls;
-static void vexx_fence_nap(void) { }
+static void vexx_fence_wait(void) { }
 #endif
 
 void sub_00191A10(void)
 {
     if (!vexx_ahead()) { sub_00191A10_gen(); return; }
-    vexx_fence_nap();
+    vexx_fence_wait();
     g_eax = 0;
     g_esp += 4;
 }
@@ -570,7 +573,6 @@ void sub_00191BD0(void)
     __atomic_thread_fence(__ATOMIC_RELEASE);
 #endif
     vexx_guest_wr32(vexx_guest_rd32(dev + 0x17BC) + 0x40, put);
-    s_fence_polls = 0;
     if (vexx_guest_rd32(0x0019C0A0)) {
         do { g_esp -= 4; vexx_guest_wr32(g_esp, 0x00191C3Du); sub_0018DE40(); } while (g_eax);
         vexx_guest_wr32(dev + 8, vexx_guest_rd32(dev + 8) | 0x2000);
