@@ -3,7 +3,8 @@
 ## Needs you
 
 1. **Release the fix for crashes after level changes.** v0.1.0-beta.2 has the
-   fault; see `status.md`.
+   fault; see `status.md`. The installer built from this work was installed from
+   a test disc image and passed the level tour.
 2. **Play a long session** (an hour or more, through many levels and doors). If
    anything goes wrong, keep `vexx_log.txt` and `vexx_log_previous.txt`.
 3. **Try it on the R36S.** Build with `r36s/build.sh` (needs Docker), play five
@@ -15,8 +16,7 @@
 
 ## Before a release
 
-- Rebuild the installer and install from it once. It was not rebuilt after the
-  work of 2026-12-22.
+- Rebuild the installer and install from it once, after any further change.
 - Run `py -3 tools/level_tour.py`, once as it is and once with
   `--set vsync=0 --set fps_cap=0 --secs 2 --rounds 3`. The second hops quickly
   and is what found the level-change crash.
