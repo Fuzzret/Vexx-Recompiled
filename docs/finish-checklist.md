@@ -110,6 +110,8 @@ New this session, so untested in play:
 
 - [ ] 20 consecutive cold starts with no crash (section 2's first item)
 - [ ] 2-hour soak: memory flat, no growing frame times, no freeze
+      (2026-12-22: 90 minutes at 60 fps with flat memory, but nearly all of it
+      in the title and demo loop, so still to do in play)
 - [ ] Frame-rate table per level on the test machine and one faster one
 - [ ] Frame pacing: no 10-second hitches (the old status report fix), none
       from shader building on first sight of an effect (consider caching

@@ -5,7 +5,8 @@ Notes from the graphics and performance work on the Windows build
 
 ## Next step
 
-Take the next open item below.
+Run it on a real R36S and with a real controller; see
+[recommendations.md](recommendations.md).
 
 The flicker in Timberdale's starting room (fire, skylight, water, parts of the
 UI) is fixed, confirmed by play on 2026-12-19. The cause was in our push buffer reader, not the game. Recording every guest
@@ -29,8 +30,8 @@ follows it now; `tests/nv2a_pb_walk` covers both ways and the ring wrap.
 | No Quit to Desktop | F10 menu: Quit to desktop (Enter twice) |
 | Sound volume, surround and key remapping in a menu | F10 menu: volume (live), Stereo / Surround 5.1 (next start), Keyboard controls page |
 | Game Bar recording shows the game in a corner | Process is now DPI-aware (per-monitor v2). Confirm with a recording on a scaled display |
-| Game sometimes crashes when loading | The 2026-12-21 log shows a **freeze**, not a crash: hub -> `sundial1`, no frame again, no crash report. The stall reporter now logs the game thread's call chain after 20 s without a frame (`[STALL]`); needs that log from the next freeze |
-| Quit to Menu does nothing | The confirm screen starts on No (red X), so A twice cancels. Up, then A quits to the title: 5 of 6 tries. Once it resumed the level instead; cause unknown |
+| Game sometimes crashes when loading | One cause fixed 2026-12-22: GPU memory was never reused, so after about ten level loads the game stopped at "There's a problem with the disc you're using". The 2026-12-21 log shows a **freeze**, hub -> `sundial1`, no frame again; whether it had the same cause is not known. The stall reporter logs the game thread's call chain after 20 s without a frame (`[STALL]`); needs that log from the next freeze |
+| Quit to Menu does nothing | Fixed; 16 of 16 on 2026-12-22, each from a different level. The confirm screen starts on No (red X): Up, then A |
 | Water particles are black | Fixed (seen as black rings in `fish_pond` and `ruins`): they are a bump map that distorts the picture behind them, which was drawn as a plain texture. Confirm by play that these were the particles meant |
 | Hub doors open but their texture stays | Needs a screenshot |
 
@@ -57,14 +58,21 @@ follows it now; `tests/nv2a_pb_walk` covers both ways and the ring wrap.
 - **Not modelled:** dot-product texture modes and cube maps (sampled as 2D);
   no level uses either in the first seconds after loading. Bump-env, shadow
   maps and the game's own mip levels are done.
+- **Black screen after Quit to Menu, seen once** (2026-12-22), at the save
+  check after the title, in a build that reused all freed memory at once
+  (`RECOMP_HEAP_RECLAIM`). The same build crashed once while loading `ac3`, on
+  a stale texture number. The current build reuses only contiguous memory and
+  leaves freed pages alone for 10 s (`RECOMP_CONTIG_REST_MS`); neither has come
+  back in 41 level jumps and 16 quits, which is not proof.
 - **`w6_minigame_fighthar` crashes when booted directly** (null object in
   `sub_00164F30`): the arena expects a match set up from the menu. Not tried
   through the menu.
 - **`tests/nv2a_vsh` does not link**: its decoded test calls
   `vsh_run_fields` / `vsh_run_decoded`, which the interpreter no longer has
   since the v0.19 merge. The other graphics and interrupt tests pass.
-- **Linux and R36S:** the OpenGL ES renderer is unchanged and nothing here
-  has been compiled on Linux. See `r36s-optimization.md`.
+- **Linux and R36S:** built for arm64 and run in an emulated Cortex-A35 with
+  drawing stubbed out; never on a device. The OpenGL ES renderer was checked on
+  Windows through ANGLE. See `r36s-optimization.md`.
 
 - **Game speed** does not depend on the frame rate: the same 1.5 s walk covers
   the same distance at 60 and at about 144 flips/s.
@@ -115,6 +123,9 @@ git diff e71693b -- . ':!src/game' > ../patches/xboxrecomp-local-changes.patch
 | `RECOMP_FRAME_TRACE_METHODS=1` | Also log every method of a traced frame |
 | `RECOMP_VBLANK_HZ=N` | Guest vblank rate, default 60 (experiment only) |
 | `VEXX_GPU_SCISSOR=0` | Ignore the game's window clip (scissor) |
+| `RECOMP_CONTIG_RECLAIM=0` | Never reuse freed GPU memory (the old behaviour) |
+| `VEXX_GPU_CULL=0` | OpenGL ES: draw back faces too |
+| `VEXX_SHOT=<file.bmp>,N` | OpenGL ES: write a screenshot every N s |
 | `RECOMP_STALL_SECS=N` | Log the game thread's call chain after N s without a frame (default 20, 0 off) |
 | `RECOMP_AUDIO_SURROUND=1` | 5.1 output and surround reported to the game (`[audio] output=surround`) |
 

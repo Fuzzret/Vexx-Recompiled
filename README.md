@@ -146,7 +146,8 @@ menu. Windows only for now.
 
 ### R36S status
 
-This has not run on a device yet. How fast the recompiled code runs on the
+This has not run on a device yet, only in an emulator that says nothing about
+real speed. How fast the recompiled code runs on the
 R36S's Cortex-A35 cores is not known until it is tried.
 
 ## Screenshots

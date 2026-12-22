@@ -1,8 +1,78 @@
+diff --git a/docs/runtime/environment-variables.md b/docs/runtime/environment-variables.md
+index 0ea48b3..1609607 100644
+--- a/docs/runtime/environment-variables.md
++++ b/docs/runtime/environment-variables.md
+@@ -55,6 +55,8 @@ Opt-ins that change how the kernel layer behaves. Each fixes a class of titles;
+ |---|---|---|---|
+ | `RECOMP_SAVE_DIR=<dir>` | off | Root for the title's `UDATA`, `TDATA` and cache folders; created if missing. Absolute. Saves left in the game folder are then not used. | `kernel_path.c` |
+ | `RECOMP_HEAP_RECLAIM` | off | Gives freed guest heap back. | `xbox_memory_layout.c` |
++| `RECOMP_CONTIG_RECLAIM=1` | off | Uses freed contiguous memory again, without the heap changes of `RECOMP_HEAP_RECLAIM` (which implies it). Without either, a title that frees its GPU memory at each level change runs the 64 MB window dry. | `xbox_memory_layout.c` |
++| `RECOMP_CONTIG_REST_MS=<ms>` | `10000` | How long a freed contiguous page is left alone before it is used again, unless nothing else fits. | `xbox_memory_layout.c` |
+ | `RECOMP_HEAP_SPLIT=0` | on | Hands a freed heap block over whole on reuse instead of splitting one with 64 KB or more to spare. | `xbox_memory_layout.c` |
+ | `RECOMP_PHYS_RAM_ALIAS=0` | on | `MmGetPhysicalAddress` names a heap page below 64 MB by its own address again, instead of its alias in the first RAM mirror. | `xbox_memory_layout.c` |
+ | `RECOMP_EXT_VMA` | off | Extended virtual-memory areas above the mirrors. | `guest_vmem.c`, `xbox_memory_layout.c` |
 diff --git a/src/apu/apu_core.c b/src/apu/apu_core.c
-index e54497f..65fb033 100644
+index e54497f..d3faa3e 100644
 --- a/src/apu/apu_core.c
 +++ b/src/apu/apu_core.c
-@@ -948,9 +948,29 @@ void mcpx_apu_monitor_frame(MCPXAPUState *d)
+@@ -99,9 +99,45 @@ static inline uint32_t apu_mapped_ram(void)
+     return (uint32_t)(g_xbox_map_size ? g_xbox_map_size : g_xbox_total_ram);
+ }
+ 
++extern int xbox_PhysRamPageNamed(uint32_t pa);
++static uint8_t *apu_phys_resolve(uint32_t a);
++
++/* The pages the voice processor touched in the frame it is working on. It
++ * reads a few dozen fields per voice from the same page and every sample from
++ * one or two others, and the cases below cost more than the read. Only on the
++ * thread that asks for it, and only until it says the frame is over: a page
++ * can change hands between frames. */
++static RECOMP_TLS int t_pp_on;
++static RECOMP_TLS struct { uint32_t page; uint8_t *host; } t_pp[16];
++
++void mcpx_apu_phys_cache(int on)
++{
++    memset(t_pp, 0xFF, sizeof t_pp);
++    t_pp_on = on;
++}
++
+ uint8_t *mcpx_apu_phys(uint64_t addr)
+ {
+-    uint32_t a = (uint32_t)addr & 0x0FFFFFFFu;
++    uint32_t a = (uint32_t)addr & 0x0FFFFFFFu, page = a >> 12, i = page & 15u;
++    uint8_t *p;
++
++    if (!t_pp_on)
++        return apu_phys_resolve(a);
++    if (t_pp[i].page == page)
++        return t_pp[i].host + (a & 0xFFFu);
++    p = apu_phys_resolve(a);
++    /* Kept only when the whole page lives in one place. */
++    if (!xbox_PhysRamPageNamed(a)
++            && apu_phys_resolve(a & ~0xFFFu) == p - (a & 0xFFFu)
++            && apu_phys_resolve(a | 0xFFFu) == p + (0xFFFu - (a & 0xFFFu))) {
++        t_pp[i].page = page;
++        t_pp[i].host = p - (a & 0xFFFu);
++    }
++    return p;
++}
++
++static uint8_t *apu_phys_resolve(uint32_t a)
++{
+     uint32_t alias = xbox_PhysRamAlias();
+     /* A heap page's name: its alias in the first RAM mirror
+      * (xbox_PhysRamName), so it is RAM whatever the window holds at the same
+@@ -257,7 +293,9 @@ extern void xbox_IrqNoteUngated(int line);
+ #else
+ #  define APU_TLS __thread
+ #endif
++#ifndef RECOMP_FIXED_REGS   /* else recomp_host_regs.h has them */
+ extern APU_TLS uint32_t g_eax, g_ecx, g_edx, g_esp, g_ebx, g_esi, g_edi;
++#endif
+ extern APU_TLS uint32_t g_fs_base;
+ 
+ /* Call the connected service routine while the line is up, from the frame
+@@ -948,9 +986,29 @@ void mcpx_apu_monitor_frame(MCPXAPUState *d)
      if (xa2_is_active()) {
          if (!d->pace_stalled) {
              int q = hs_poll();
@@ -34,6 +104,16 @@ index e54497f..65fb033 100644
          }
          return;
      }
+@@ -1189,7 +1247,9 @@ static void se_frame(MCPXAPUState *d)
+     float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME];
+     memset(mixbins, 0, sizeof(mixbins));
+ 
++    mcpx_apu_phys_cache(1);
+     mcpx_apu_vp_frame(d, mixbins);
++    mcpx_apu_phys_cache(0);
+     mcpx_apu_dsp_frame(d, mixbins);
+     mcpx_apu_monitor_frame(d);
+ 
 diff --git a/src/apu/apu_dsp.c b/src/apu/apu_dsp.c
 index bd36f2a..cdf7c4e 100644
 --- a/src/apu/apu_dsp.c
@@ -137,8 +217,21 @@ index 1109d91..82df4c5 100644
      if (SDL_QueueAudio(g_dev, samples,
                         (Uint32)num_samples * SDLA_CHANNELS * sizeof(int16_t)) != 0) {
          fprintf(stderr, "[SDL2] SDL_QueueAudio failed: %s\n", SDL_GetError());
+diff --git a/src/apu/apu_shim.h b/src/apu/apu_shim.h
+index 3a3996f..ff2cbc5 100644
+--- a/src/apu/apu_shim.h
++++ b/src/apu/apu_shim.h
+@@ -100,6 +100,8 @@ static inline void qemu_thread_join(QemuThread *t) {
+ extern uint8_t *g_apu_ram_ptr; /* Set at init to point at Xbox 64MB RAM */
+ /* Where a physical address the title handed the APU lives. See apu_core.c. */
+ uint8_t *mcpx_apu_phys(uint64_t addr);
++/* 1: remember pages on this thread until 0 (one voice processor frame). */
++void mcpx_apu_phys_cache(int on);
+ /* Which case of mcpx_apu_phys resolved an address, for trace lines. */
+ const char *mcpx_apu_phys_class(uint64_t addr);
+ 
 diff --git a/src/apu/apu_state.h b/src/apu/apu_state.h
-index f17f75f..2d3202c 100644
+index f17f75f..63c2236 100644
 --- a/src/apu/apu_state.h
 +++ b/src/apu/apu_state.h
 @@ -21,6 +21,9 @@
@@ -163,7 +256,7 @@ index f17f75f..2d3202c 100644
          float hrir_coeff_cur[HRTF_NUM_TAPS];
          float hrir_coeff_tar[HRTF_NUM_TAPS];
      } ch[2];
-@@ -256,32 +259,73 @@ static inline void hrtf_filter_step_parameters(HrtfFilter *f) {
+@@ -256,35 +259,136 @@ static inline void hrtf_filter_step_parameters(HrtfFilter *f) {
      f->itd_cur = hrtf_filter_smooth_param(f->itd_cur, f->itd_tar);
  }
  
@@ -251,8 +344,71 @@ index f17f75f..2d3202c 100644
      }
  }
  
++/* The cheap version for small machines: the delay between the ears, which is
++ * what places a sound, and one gain per ear in place of the 31 taps that
++ * colour it. The set coefficients are normalised to a sum of 1, so a filter's
++ * level is somewhere between its root sum of squares (noise) and its plain sum
++ * (bass); the gain is nearer the latter, by measurement (Vexx's levels). */
++static inline float hrtf_simple_gain(const float *t)
++{
++    float s0 = 0, s1 = 0, s2 = 0, s3 = 0, q0 = 0, q1 = 0, q2 = 0, q3 = 0;
++    int k = 0;
++    for (; k + 4 <= HRTF_NUM_TAPS; k += 4) {
++        s0 += t[k];     q0 += t[k] * t[k];
++        s1 += t[k + 1]; q1 += t[k + 1] * t[k + 1];
++        s2 += t[k + 2]; q2 += t[k + 2] * t[k + 2];
++        s3 += t[k + 3]; q3 += t[k + 3] * t[k + 3];
++    }
++    for (; k < HRTF_NUM_TAPS; k++) { s0 += t[k]; q0 += t[k] * t[k]; }
++    return 0.8f * fabsf(s0 + s1 + s2 + s3) + 0.2f * sqrtf(q0 + q1 + q2 + q3);
++}
++
++/* buf holds the last HRTF_SIMPLE_PAST samples, oldest first, and then the
++ * frame's own; not the full filter's ring, which this mode never runs. */
++#define HRTF_SIMPLE_PAST (HRTF_MAX_DELAY_SAMPLES + 2)
++static inline void hrtf_filter_process_simple(HrtfFilter *f,
++                                              float in[][2],
++                                              float out[][2]) {
++    float itd0 = f->itd_cur, itd = itd0;
++    for (int ch = 0; ch < 2; ch++) {
++        float *buf = f->ch[ch].buf, *x = buf + HRTF_SIMPLE_PAST;
++        float *cur = &f->ch[ch].hrir_coeff_cur[0];   /* the smoothed gain */
++        float g = *cur, tar = hrtf_simple_gain(f->ch[ch].hrir_coeff_tar);
++        for (int n = 0; n < HRTF_SAMPLES_PER_FRAME; n++) x[n] = in[n][ch];
++        itd = itd0;
++        if (fabsf(g - tar) < 1.0e-5f && fabsf(itd - f->itd_tar) < 1.0e-3f) {
++            float d = ch == 0 ? f->itd_tar : -f->itd_tar, fr;
++            int di;
++            itd = f->itd_tar;
++            if (d < 0.0f) d = 0.0f;
++            di = (int)d;
++            fr = d - (float)di;
++            g = tar;
++            for (int n = 0; n < HRTF_SAMPLES_PER_FRAME; n++)
++                out[n][ch] = g * (x[n - di] + fr * (x[n - di - 1] - x[n - di]));
++        } else {
++            for (int n = 0; n < HRTF_SAMPLES_PER_FRAME; n++) {
++                float d;
++                int di;
++                itd = hrtf_filter_smooth_param(itd, f->itd_tar);
++                g = hrtf_filter_smooth_param(g, tar);
++                d = ch == 0 ? itd : -itd;
++                if (d < 0.0f) d = 0.0f;
++                di = (int)d;
++                out[n][ch] = g * (x[n - di] + (d - (float)di) * (x[n - di - 1] - x[n - di]));
++            }
++        }
++        *cur = g;
++        memmove(buf, buf + HRTF_SAMPLES_PER_FRAME, HRTF_SIMPLE_PAST * sizeof *buf);
++    }
++    f->itd_cur = itd;
++}
++
+ /* ============================================================
+  * ADPCM Decoder - from vp/adpcm.h
+  * ============================================================ */
 diff --git a/src/apu/apu_vp.c b/src/apu/apu_vp.c
-index 2f74341..9cfb076 100644
+index 2f74341..9c86a01 100644
 --- a/src/apu/apu_vp.c
 +++ b/src/apu/apu_vp.c
 @@ -126,7 +126,11 @@ static float clampf(float v, float mn, float mx)
@@ -268,15 +424,119 @@ index 2f74341..9cfb076 100644
  }
  
  /* ============================================================
-@@ -1735,6 +1739,8 @@ static void voice_process(MCPXAPUState *d,
+@@ -1510,19 +1514,29 @@ static int voice_resample(MCPXAPUState *d, uint16_t v, float samples[][2],
+     got = need > 0 ? voice_get_samples(d, v, src, need) : 0;
+     if (got < 0) got = 0;
+ 
+-    for (in = 0, out = 0; out < requested_num; out++) {
+-        while (f->rs_pos >= 1.0f) {
+-            if (in >= got) goto done;
+-            f->rs_last[0] = f->rs_next[0]; f->rs_last[1] = f->rs_next[1];
+-            f->rs_next[0] = src[in][0];    f->rs_next[1] = src[in][1];
+-            in++;
+-            f->rs_pos -= 1.0f;
++    {
++        /* In locals: a store to samples[] could be to *f for all the compiler
++         * knows, and every one of these was reloaded each step. */
++        float pos = f->rs_pos, l0 = f->rs_last[0], l1 = f->rs_last[1];
++        float n0 = f->rs_next[0], n1 = f->rs_next[1];
++
++        for (in = 0, out = 0; out < requested_num; out++) {
++            while (pos >= 1.0f) {
++                if (in >= got) goto done;
++                l0 = n0;         l1 = n1;
++                n0 = src[in][0]; n1 = src[in][1];
++                in++;
++                pos -= 1.0f;
++            }
++            samples[out][0] = l0 + pos * (n0 - l0);
++            samples[out][1] = l1 + pos * (n1 - l1);
++            pos += step;
+         }
+-        samples[out][0] = f->rs_last[0] + f->rs_pos * (f->rs_next[0] - f->rs_last[0]);
+-        samples[out][1] = f->rs_last[1] + f->rs_pos * (f->rs_next[1] - f->rs_last[1]);
+-        f->rs_pos += step;
+-    }
+ done:
++        f->rs_pos = pos;
++        f->rs_last[0] = l0; f->rs_last[1] = l1;
++        f->rs_next[0] = n0; f->rs_next[1] = n1;
++    }
+     if (out == 0 && got == 0) {
+         /* Nothing new and nothing left to interpolate: the voice has stopped
+          * or its stream is empty. voice_process treats 0 as an underrun and
+@@ -1538,6 +1552,30 @@ done:
+  * Voice processing (main per-voice function)
+  * ============================================================ */
+ 
++/* One voice's frame into one bin, the gain ramping. `in` is every other
++ * float: the two channels alternate. */
++#if defined(__GNUC__) && !defined(__clang__)
++__attribute__((optimize("O3")))
++#endif
++static void mix_add(float *__restrict out, const float *__restrict in, float g0, float step)
++{
++#if defined(__ARM_NEON) && defined(__aarch64__)
++    static const float ramp[4] = { 1.0f, 2.0f, 3.0f, 4.0f };
++    float32x4_t g = vaddq_f32(vdupq_n_f32(g0), vmulq_n_f32(vld1q_f32(ramp), step));
++    const float32x4_t dg = vdupq_n_f32(step * 4.0f);
++    for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i += 4, g = vaddq_f32(g, dg)) {
++        /* in[2 * i + 7] is the other channel's, except past the end */
++        float32x4_t a = vld1q_f32(in + 2 * i);
++        float32x4_t b = i + 4 < NUM_SAMPLES_PER_FRAME ? vld1q_f32(in + 2 * i + 4)
++            : (float32x4_t){ in[2 * i + 4], 0.0f, in[2 * i + 6], 0.0f };
++        vst1q_f32(out + i, vfmaq_f32(vld1q_f32(out + i), g, vuzp1q_f32(a, b)));
++    }
++#else
++    for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++)
++        out[i] += (g0 + step * (float)(i + 1)) * in[2 * i];
++#endif
++}
++
+ static void voice_process(MCPXAPUState *d,
+                           float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME],
+                           float sample_buf[NUM_SAMPLES_PER_FRAME][2],
+@@ -1700,18 +1738,23 @@ static void voice_process(MCPXAPUState *d,
+     }
+ 
+     /* HRTF processing for 3D voices. RECOMP_APU_HRTF=0 turns it off: it is
+-     * on by default (xemu's), and so far checked on one title. */
++     * on by default (xemu's), and so far checked on one title.
++     * RECOMP_APU_HRTF=simple keeps the delay between the ears and leaves out
++     * the filters, a fraction of the work. */
+     static int hrtf_on = -1;
+     if (hrtf_on < 0) {
+         const char *e = getenv("RECOMP_APU_HRTF");
+-        hrtf_on = !(e && e[0] == '0');
++        hrtf_on = e && e[0] == '0' ? 0 : e && e[0] == 's' ? 2 : 1;
+     }
+     if (v < MCPX_HW_MAX_3D_VOICES && g_config.audio.hrtf && hrtf_on) {
+         uint16_t hrtf_handle =
+             (uint16_t)voice_get_mask(d, v, NV_PAVS_VOICE_CFG_HRTF_TARGET,
+                                      NV_PAVS_VOICE_CFG_HRTF_TARGET_HANDLE);
+         if (hrtf_handle != HRTF_NULL_HANDLE) {
+-            hrtf_filter_process(&d->vp.filters[v].hrtf, samples, samples);
++            if (hrtf_on == 2)
++                hrtf_filter_process_simple(&d->vp.filters[v].hrtf, samples, samples);
++            else
++                hrtf_filter_process(&d->vp.filters[v].hrtf, samples, samples);
+             output_channels = 2;
+         }
+     }
+@@ -1735,10 +1778,9 @@ static void voice_process(MCPXAPUState *d,
          float g0 = f->gain_valid ? f->gain_prev[b] : g;
          float step = (g - g0) / NUM_SAMPLES_PER_FRAME;
          f->gain_prev[b] = g;
+-        for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
+-            mixbins[bin[b]][i] +=
+-                (g0 + step * (i + 1)) * samples[i][b % output_channels];
+-        }
 +        if (g == 0.0f && g0 == 0.0f)
 +            continue;                   /* silent in this bin, as most are */
-         for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
-             mixbins[bin[b]][i] +=
-                 (g0 + step * (i + 1)) * samples[i][b % output_channels];
++        mix_add(mixbins[bin[b]], &samples[0][b % output_channels], g0, step);
+     }
+     d->vp.filters[v].gain_valid = true;
+ 
 diff --git a/src/apu/apu_xaudio2.c b/src/apu/apu_xaudio2.c
 index b1df825..99a71f1 100644
 --- a/src/apu/apu_xaudio2.c
@@ -849,10 +1109,38 @@ index 260fa3f..66a6ecc 100644
   * Check if a controller is connected.
   */
 diff --git a/src/kernel/kernel_bridge.c b/src/kernel/kernel_bridge.c
-index 2c61727..5b695ae 100644
+index 2c61727..9380636 100644
 --- a/src/kernel/kernel_bridge.c
 +++ b/src/kernel/kernel_bridge.c
-@@ -3310,7 +3310,18 @@ static void kernel_gpu_trap_tick(void)
+@@ -46,12 +46,27 @@
+ #include <ctype.h>
+ #include <wctype.h>
+ 
++/* RECOMP_LOG_BRIEF=1: no log line for a file read or open that worked. They
++ * are thousands a minute, and a handheld writes them to its SD card. */
++static int bridge_log_brief(void)
++{
++    static int on = -1;
++
++    if (on < 0) {
++        const char *e = getenv("RECOMP_LOG_BRIEF");
++        on = e && e[0] == '1';
++    }
++    return on;
++}
++
+ /* Access to recompiled code registers. Per-thread: RECOMP_TLS comes from
+  * xbox_memory_layout.h and must match the definitions there -- a plain extern
+  * here binds to the TLS template rather than the calling thread's copy, which
+  * reads as every register being zero. */
++#ifndef RECOMP_FIXED_REGS   /* else recomp_host_regs.h has them */
+ extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_esp;
+ extern RECOMP_TLS uint32_t g_ebx, g_esi, g_edi;
++#endif
+ extern uint32_t g_xbox_code_lo, g_xbox_code_hi;
+ extern RECOMP_TLS uint32_t g_seh_ebp;
+ extern ptrdiff_t g_xbox_mem_offset;
+@@ -3310,7 +3325,18 @@ static void kernel_gpu_trap_tick(void)
  
  static uint64_t vblank_due(uint64_t t0_ns, uint64_t n)
  {
@@ -872,6 +1160,68 @@ index 2c61727..5b695ae 100644
  }
  
  static int kernel_vblank_tick_ns(uint64_t now_ns, uint64_t *next_due_ns)
+@@ -4337,7 +4363,7 @@ static NTSTATUS bridge_create_file_impl(
+             if (name.Buffer)
+                 xbox_missing_note(gpath, status, (uint32_t)access,
+                                   (uint32_t)disposition, (uint32_t)options, 0);
+-        } else if (ntcreate || xbox_missing_verbose())
++        } else if ((ntcreate && !bridge_log_brief()) || xbox_missing_verbose())
+             fprintf(stderr, "  [FILE] %s (disp %u opts 0x%X from 0x%08X) -> 0x%08X\n",
+                     gpath, (unsigned)disposition, (unsigned)options,
+                     g_xbox_kernel_caller, status);
+@@ -4851,7 +4877,7 @@ static void bridge_NtReadFile(void)
+     /* What a read actually delivered. A decoder that rejects its input cannot
+      * say whether the bytes were wrong or the read was, and the two look
+      * identical from inside the title -- the first bytes settle it. */
+-    {
++    if (!bridge_log_brief() || ios.Status) {
+         const uint8_t *p = (const uint8_t *)XBOX_TO_NATIVE(buffer_va);
+         uint32_t got = (uint32_t)ios.Information;
+         /* The offset matters as much as the length. A title streaming a pack
+diff --git a/src/kernel/kernel_hal.c b/src/kernel/kernel_hal.c
+index 38aeeaf..c9de844 100644
+--- a/src/kernel/kernel_hal.c
++++ b/src/kernel/kernel_hal.c
+@@ -133,7 +133,9 @@ static struct {
+     void *ra;
+     uint32_t guest_ra, guest_esp;   /* the host ra only ever names the bridge */
+ } s_holders[IRQL_HOLDERS];
++#ifndef RECOMP_FIXED_REGS   /* else recomp_host_regs.h has them */
+ extern RECOMP_TLS uint32_t g_esp;
++#endif
+ 
+ static void irql_holder_add(void *ra)
+ {
+@@ -476,9 +478,13 @@ static void irq_note_wait(int line, uint64_t posted_ns)
+  * keeps in these across a call is put back. g_fs_base stays: the
+  * routine runs on the holder's TIB, as on the console's one CPU (a device
+  * model's thread as holder: see irq_release_point). */
+-extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_ebx, g_esi, g_edi, g_ebp;
++#ifndef RECOMP_FIXED_REGS   /* else recomp_host_regs.h has them */
++extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_ebx, g_esi, g_edi;
++extern RECOMP_TLS int g_fp_top;
++#endif
++extern RECOMP_TLS uint32_t g_ebp;
+ extern RECOMP_TLS uint32_t g_seh_ebp, g_eflags;
+-extern RECOMP_TLS int g_df, g_fp_top, g_fp_cmp;
++extern RECOMP_TLS int g_df, g_fp_cmp;
+ extern RECOMP_TLS double g_fp_stack[8];
+ extern RECOMP_TLS uint16_t g_fp_control_word, g_fp_cc;
+ extern RECOMP_TLS RecompXmm g_xmm0, g_xmm1, g_xmm2, g_xmm3;
+diff --git a/src/kernel/kernel_rtl.c b/src/kernel/kernel_rtl.c
+index 79a2715..377ad3d 100644
+--- a/src/kernel/kernel_rtl.c
++++ b/src/kernel/kernel_rtl.c
+@@ -427,7 +427,9 @@ static CRITICAL_SECTION* xbox_cs_shadow(PRTL_CRITICAL_SECTION guest)
+  * pointer does not. */
+ extern ptrdiff_t g_xbox_mem_offset;
+ 
++#ifndef RECOMP_FIXED_REGS   /* else recomp_host_regs.h has them */
+ extern RECOMP_TLS uint32_t g_esp;
++#endif
+ extern uint32_t g_xbox_code_lo, g_xbox_code_hi;
+ 
+ /* A guest backtrace, printed where the guest is standing.
 diff --git a/src/kernel/kernel_xbox.c b/src/kernel/kernel_xbox.c
 index c2aece7..b78d86b 100644
 --- a/src/kernel/kernel_xbox.c
@@ -1178,7 +1528,7 @@ index 0000000..327f01d
 +
 +#endif /* NV2A_BACKEND_H */
 diff --git a/src/kernel/nv2a_pb_exec.c b/src/kernel/nv2a_pb_exec.c
-index fa82d87..40d7537 100644
+index fa82d87..abb9af3 100644
 --- a/src/kernel/nv2a_pb_exec.c
 +++ b/src/kernel/nv2a_pb_exec.c
 @@ -808,6 +808,41 @@ static void current_surface(Nv2aSurface *out)
@@ -1315,7 +1665,7 @@ index fa82d87..40d7537 100644
 -static void backend_flush(int textured)
 +/* One texture stage as a back end sees it. */
 +static void backend_tex(const Texture *t, Nv2aTexture *tex)
- {
++{
 +    tex->offset = t->offset;
 +    tex->width  = t->width;
 +    tex->height = t->height;
@@ -1337,7 +1687,7 @@ index fa82d87..40d7537 100644
 + * They run on pre-transformed batches as well: the GPU has no other way to
 + * colour a pixel. */
 +static int backend_wants_rc(void)
-+{
+ {
 +    static int no_rc = -1;
 +    if (no_rc < 0)
 +        no_rc = getenv("RECOMP_NO_COMBINERS") != NULL;
@@ -1930,7 +2280,7 @@ index fa82d87..40d7537 100644
  
      if (s_gpu.tris_drawn && (s_gpu.tris_drawn % 500) == 0)
          fprintf(stderr, "  [GPU] %u triangles rasterised\n", s_gpu.tris_drawn);
-@@ -3881,15 +4363,23 @@ static void frame_trace_flip(void)
+@@ -3881,20 +4363,40 @@ static void frame_trace_flip(void)
          return;
      }
      if (s_ftrace == 2) {
@@ -1955,7 +2305,95 @@ index fa82d87..40d7537 100644
          s_ftrace = 2;
          fprintf(stderr, "[FTRACE] frame begins (flip %u)\n", s_gpu.flips);
      }
-@@ -4723,7 +5213,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+ }
+ 
++/* RECOMP_LOG_BRIEF=1: no line for every so many draws (see kernel_bridge.c). */
++static int exec_log_brief(void)
++{
++    static int on = -1;
++
++    if (on < 0) {
++        const char *e = getenv("RECOMP_LOG_BRIEF");
++        on = e && e[0] == '1';
++    }
++    return on;
++}
++
+ /* Read once: asked for every method and every draw, and a getenv searches the
+  * whole environment. */
+ static int exec_verbose(void)
+@@ -3914,7 +4416,7 @@ static void draw_primitive(void)
+     if (!s_gpu.prim || !s_gpu.idx_count)
+         return;
+     s_gpu.draws++;
+-    if ((s_gpu.draws % 200) == 0)
++    if ((s_gpu.draws % 200) == 0 && !exec_log_brief())
+         fprintf(stderr, "  [GPU] draw #%u\n", s_gpu.draws);
+     s_gpu.verts += s_gpu.idx_count;
+ 
+@@ -4480,6 +4982,61 @@ int nv2a_pb_exec_constant_word(uint32_t method, uint32_t param)
+     return 1;
+ }
+ 
++/* The same short cut for a vertex program's words (0x0B00..0x0B7C) and the
++ * vertex array offsets and formats (0x1720..0x179C), the next most common. */
++int nv2a_pb_exec_setup_word(uint32_t method, uint32_t param)
++{
++    if (!s_exec_inited || s_ftrace == 2)
++        return 0;
++    s_reg[(method & 0x1FFCu) / 4] = param;
++    if (method < 0x0B80u) {
++        nv2a_vsh_program_word(param);
++    } else if (method < NV097_SET_VERTEX_DATA_ARRAY_FORMAT) {
++        s_gpu.attr[(method - NV097_SET_VERTEX_DATA_ARRAY_OFFSET) / 4].offset =
++            dma_resolve(param);
++    } else {
++        VertexAttr *a = &s_gpu.attr[(method - NV097_SET_VERTEX_DATA_ARRAY_FORMAT) / 4];
++        a->type   =  param        & 0x0F;
++        a->size   = (param >> 4)  & 0x0F;
++        if (a->size == 7)                   /* SIZE_3W */
++            a->size = 3;
++        a->stride = (param >> 8)  & 0xFF;
++    }
++    return 1;
++}
++
++/* Up to n words of an incrementing method, for a vertex program or its
++ * constants (0x0B00..0x0BFC); a lone NO_OPERATION of 0, which Vexx sends a
++ * thousand times a frame. Returns how many it took. */
++int nv2a_pb_exec_inc_run(uint32_t method, const uint32_t *p, uint32_t n)
++{
++    static int on = -1;
++
++    if (on < 0) {
++        const char *e = getenv("RECOMP_PB_CONST_FAST");
++        on = !(e && e[0] == '0');
++    }
++    if (!on || !s_exec_inited || s_ftrace == 2)
++        return 0;
++    if (method == NV097_NO_OPERATION && !*p) {
++        s_reg[NV097_NO_OPERATION / 4] = 0;
++        return 1;
++    }
++    if (method < 0x0B00u || method >= 0x0C00u)
++        return 0;
++    {
++        uint32_t end = method < 0x0B80u ? 0x0B80u : 0x0C00u;
++        if (n > (end - method) / 4)
++            n = (end - method) / 4;
++    }
++    memcpy(&s_reg[method / 4], p, n * 4);
++    if (method < 0x0B80u)
++        nv2a_vsh_program_words(p, n);
++    else
++        nv2a_vsh_constant_words(p, n);
++    return (int)n;
++}
++
+ /* A run of one method's words, without the general dispatch: the indices and
+  * inline vertices of a draw, most of what a title sends. The same is done with
+  * each of them as below. 0: not such a method, nothing done. */
+@@ -4723,7 +5280,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                      param, s_gpu.color_offset, s_gpu.clip_w, s_gpu.clip_h,
                      s_gpu.clear_color, 10);
          clear_surface(param);
@@ -6545,10 +6983,58 @@ index 0000000..a513bc7
 +    fflush(stderr);
 +}
 diff --git a/src/kernel/nv2a_pb_scan.c b/src/kernel/nv2a_pb_scan.c
-index a339477..0231a73 100644
+index a339477..b740424 100644
 --- a/src/kernel/nv2a_pb_scan.c
 +++ b/src/kernel/nv2a_pb_scan.c
-@@ -499,11 +499,171 @@ int nv2a_pb_dma_walk(void)
+@@ -44,6 +44,8 @@ static uint32_t s_tot_calls;
+  * the executor writes to guest memory. */
+ extern void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param);
+ extern int nv2a_pb_exec_constant_word(uint32_t method, uint32_t param);
++extern int nv2a_pb_exec_setup_word(uint32_t method, uint32_t param);
++extern int nv2a_pb_exec_inc_run(uint32_t method, const uint32_t *p, uint32_t n);
+ extern int nv2a_pb_exec_run(uint32_t method, const uint32_t *p, uint32_t n);
+ extern void nv2a_pb_exec_report(void);
+ 
+@@ -55,6 +57,9 @@ static void exec_word(uint32_t subch, uint32_t method, uint32_t param)
+     if (subch == 0 && method >= 0x0B80u && method < 0x0C00u
+             && nv2a_pb_exec_constant_word(method, param))
+         return;
++    if (subch == 0 && method >= 0x1720u && method < 0x17A0u
++            && nv2a_pb_exec_setup_word(method, param))
++        return;
+     nv2a_pb_exec_method(subch, method, param);
+ }
+ static int s_exec_enabled = -1;
+@@ -86,7 +91,13 @@ static uint16_t s_seen_slot[8][0x2000 / 4];
+ static void note(uint32_t subch, uint32_t method, uint32_t words)
+ {
+     uint16_t *slot = &s_seen_slot[subch & 7][(method & 0x1FFC) / 4];
++    static int wanted = -1;
+ 
++    /* The report this feeds is only ever printed under the trace. */
++    if (wanted < 0)
++        wanted = getenv("RECOMP_NV2A_TRACE") != NULL || getenv("RECOMP_PB_SCAN") != NULL;
++    if (!wanted)
++        return;
+     if (*slot) {
+         s_seen[*slot - 1].count += words;
+         return;
+@@ -295,6 +306,14 @@ static uint32_t exec_run(uint32_t subch, uint32_t method, int noninc, const uint
+ {
+     uint32_t n = left < PB_RUN_WORDS ? left : PB_RUN_WORDS;
+ 
++    if (!noninc && s_exec_enabled && !subch && n
++            && (method - 0x0B00u < 0x100u || method == 0x0100u)) {
++        uint32_t i;
++        n = (uint32_t)nv2a_pb_exec_inc_run(method, p, n);
++        for (i = 0; i < n; i++)
++            note(0, method + i * 4, 1);
++        return n;
++    }
+     if (!s_exec_enabled || !noninc || subch || n < 2 || !nv2a_pb_exec_run(method, p, n))
+         return 0;
+     note(subch, method, n);
+@@ -499,11 +518,171 @@ int nv2a_pb_dma_walk(void)
   * wrap is handled by the caller, which scans the two pieces separately.
   * Addresses are physical, like PUT's, and reach guest memory through the
   * contiguous window. */
@@ -6720,7 +7206,7 @@ index a339477..0231a73 100644
  static uint32_t pb_walk_segment(uint32_t va, uint32_t end_va, int in_call,
                                  uint32_t *jumps, uint32_t *unknown)
  {
-@@ -511,6 +671,25 @@ static uint32_t pb_walk_segment(uint32_t va, uint32_t end_va, int in_call,
+@@ -511,6 +690,25 @@ static uint32_t pb_walk_segment(uint32_t va, uint32_t end_va, int in_call,
      const uint32_t window_end = 0x80000000u + PB_RAM_BYTES;
      uint32_t words = 0;
  
@@ -6746,7 +7232,7 @@ index a339477..0231a73 100644
      while (va < end_va && words < 0x100000u) {
          uint32_t w;
  
-@@ -522,17 +701,31 @@ static uint32_t pb_walk_segment(uint32_t va, uint32_t end_va, int in_call,
+@@ -522,17 +720,31 @@ static uint32_t pb_walk_segment(uint32_t va, uint32_t end_va, int in_call,
          if (end_va > window_end)
              end_va = window_end;
          w = *(const uint32_t *)(mem + va);
@@ -6784,7 +7270,7 @@ index a339477..0231a73 100644
              continue;
          }
          if ((w & 0xFFFF0003u) == 0x00020000u) {  /* RETURN */
-@@ -541,13 +734,22 @@ static uint32_t pb_walk_segment(uint32_t va, uint32_t end_va, int in_call,
+@@ -541,13 +753,22 @@ static uint32_t pb_walk_segment(uint32_t va, uint32_t end_va, int in_call,
              continue;
          }
          if ((w & 3u) == 2u) {                    /* CALL */
@@ -6811,7 +7297,7 @@ index a339477..0231a73 100644
              continue;
          }
          if ((w & 0x00030003u) == 0u) {
-@@ -556,7 +758,8 @@ static uint32_t pb_walk_segment(uint32_t va, uint32_t end_va, int in_call,
+@@ -556,7 +777,8 @@ static uint32_t pb_walk_segment(uint32_t va, uint32_t end_va, int in_call,
              uint32_t method =  w & 0x1FFCu;
              int noninc = (w & 0xE0000000u) == 0x40000000u;
  
@@ -6821,7 +7307,7 @@ index a339477..0231a73 100644
                  uint32_t m = noninc ? method : method + i * 4;
                  uint32_t room = (end_va - va) / 4;
                  uint32_t n = exec_run(subch, m, noninc, (const uint32_t *)(mem + va),
-@@ -571,13 +774,87 @@ static uint32_t pb_walk_segment(uint32_t va, uint32_t end_va, int in_call,
+@@ -571,13 +793,87 @@ static uint32_t pb_walk_segment(uint32_t va, uint32_t end_va, int in_call,
                  words += n;
                  i += n - 1;
              }
@@ -6909,7 +7395,7 @@ index a339477..0231a73 100644
  void nv2a_pb_scan_segment(uint32_t start_va, uint32_t end_va)
  {
      uint32_t words, jumps = 0, unknown = 0;
-@@ -591,6 +868,8 @@ void nv2a_pb_scan_segment(uint32_t start_va, uint32_t end_va)
+@@ -591,6 +887,8 @@ void nv2a_pb_scan_segment(uint32_t start_va, uint32_t end_va)
          extern void nv2a_pb_exec_walk_begin(void);
          nv2a_pb_exec_walk_begin();      /* the flip hold's vblank */
      }
@@ -6918,7 +7404,7 @@ index a339477..0231a73 100644
      words = pb_walk_segment(start_va, end_va, 0, &jumps, &unknown);
  
      s_tot_words += words;
-@@ -622,24 +901,3 @@ static uint32_t pb_find_jump(uint32_t va, uint32_t end_va, uint32_t *after)
+@@ -622,24 +920,3 @@ static uint32_t pb_find_jump(uint32_t va, uint32_t end_va, uint32_t *after)
      }
      return 0;
  }
@@ -7496,7 +7982,7 @@ index 0000000..e3a16e2
 +    s_tot_segments++;
 +}
 diff --git a/src/kernel/nv2a_vsh_interp.c b/src/kernel/nv2a_vsh_interp.c
-index 7a90041..98d336f 100644
+index 7a90041..1b400d6 100644
 --- a/src/kernel/nv2a_vsh_interp.c
 +++ b/src/kernel/nv2a_vsh_interp.c
 @@ -30,6 +30,7 @@
@@ -7564,7 +8050,47 @@ index 7a90041..98d336f 100644
  
  void nv2a_vsh_set_constant_load(uint32_t index)
  {
-@@ -127,7 +136,9 @@ void nv2a_vsh_set_instruction(uint32_t slot, const uint32_t words[4])
+@@ -117,6 +126,39 @@ void nv2a_vsh_constant_word(uint32_t word)
+     }
+ }
+ 
++/* The two above for n words at once. */
++void nv2a_vsh_constant_words(const uint32_t *p, uint32_t n)
++{
++    while (n && s_const_word) {
++        nv2a_vsh_constant_word(*p++);
++        n--;
++    }
++    if (!vsh_dump_enabled())
++        while (n >= 4 && s_const_load < NV2A_VSH_CONSTANTS) {
++            memcpy(s_const[s_const_load++], p, 16);
++            p += 4;
++            n -= 4;
++        }
++    while (n--)
++        nv2a_vsh_constant_word(*p++);
++}
++
++void nv2a_vsh_program_words(const uint32_t *p, uint32_t n)
++{
++    while (n && s_load_word) {
++        nv2a_vsh_program_word(*p++);
++        n--;
++    }
++    while (n >= 4 && s_load_slot < NV2A_VSH_SLOTS
++           && !memcmp(s_program[s_load_slot], p, 16)) {   /* nearly always */
++        s_load_slot++;
++        p += 4;
++        n -= 4;
++    }
++    while (n--)
++        nv2a_vsh_program_word(*p++);
++}
++
+ void nv2a_vsh_set_constant(uint32_t index, const float v[4])
+ {
+     if (index < NV2A_VSH_CONSTANTS)
+@@ -127,7 +169,9 @@ void nv2a_vsh_set_instruction(uint32_t slot, const uint32_t words[4])
  {
      if (slot < NV2A_VSH_SLOTS) {
          memcpy(s_program[slot], words, sizeof s_program[slot]);
@@ -7575,7 +8101,7 @@ index 7a90041..98d336f 100644
      }
  }
  
-@@ -211,43 +222,91 @@ void nv2a_vsh_constant_component(uint32_t index, uint32_t comp, uint32_t word)
+@@ -211,43 +255,91 @@ void nv2a_vsh_constant_component(uint32_t index, uint32_t comp, uint32_t word)
  
  typedef struct { float v[4]; } vec4;
  
@@ -7694,7 +8220,7 @@ index 7a90041..98d336f 100644
          r.v[0] = -r.v[0]; r.v[1] = -r.v[1];
          r.v[2] = -r.v[2]; r.v[3] = -r.v[3];
      }
-@@ -345,15 +404,16 @@ static vec4 run_ilu(uint32_t op, vec4 c)
+@@ -345,15 +437,16 @@ static vec4 run_ilu(uint32_t op, vec4 c)
      return r;
  }
  
@@ -7715,7 +8241,7 @@ index 7a90041..98d336f 100644
          float c0 = outregs[3][k], c1 = outregs[4][k];
          out->d0[k] = c0 > 1.0f ? 1.0f : (c0 >= 0.0f ? c0 : 0.0f);
          out->d1[k] = c1 > 1.0f ? 1.0f : (c1 >= 0.0f ? c1 : 0.0f);
-@@ -365,273 +425,362 @@ static void vsh_finish(Nv2aVshOutput *out, const vec4 *opos,
+@@ -365,273 +458,362 @@ static void vsh_finish(Nv2aVshOutput *out, const vec4 *opos,
      memcpy(out->tex[3], outregs[12], sizeof out->tex[3]);
  }
  
@@ -8170,9 +8696,8 @@ index 7a90041..98d336f 100644
      }
 -    return 0;
 +    return NULL;                                 /* no end: leave it alone */
- }
- 
--static int vsh_run_fields(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out);
++}
++
 +static void jit_select(void)
 +{
 +    static int enabled = -1;
@@ -8237,8 +8762,9 @@ index 7a90041..98d336f 100644
 +    }
 +#endif
 +    return !s_cxt_write;
-+}
-+
+ }
+ 
+-static int vsh_run_fields(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out);
 +static int nv2a_vsh_interp_ref(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out);
  
  int nv2a_vsh_run(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out)
@@ -8301,7 +8827,7 @@ index 7a90041..98d336f 100644
  {
      static int dump = -1;
      static uint32_t dumped[16];
-@@ -661,19 +810,34 @@ static int vsh_run_fields(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out
+@@ -661,19 +843,34 @@ static int vsh_run_fields(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out
          }
      }
  
@@ -8345,7 +8871,7 @@ index 7a90041..98d336f 100644
          if (mac)
              mres = run_mac(mac, a, b, c, &a0);
          if (ilu)
-@@ -694,8 +858,8 @@ static int vsh_run_fields(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out
+@@ -694,8 +891,8 @@ static int vsh_run_fields(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out
              if (d) write_masked(d, &ires, ilu_mask);
          }
          if (omask) {
@@ -8356,7 +8882,7 @@ index 7a90041..98d336f 100644
                  if (s_cxt_write && oaddr < NV2A_VSH_CONSTANTS)
                      write_masked(s_const[oaddr], src, omask);
              } else if (oaddr == 0) {
-@@ -704,8 +868,8 @@ static int vsh_run_fields(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out
+@@ -704,8 +901,8 @@ static int vsh_run_fields(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out
                  write_masked(outregs[oaddr], src, omask);
              }
          }
@@ -8368,10 +8894,10 @@ index 7a90041..98d336f 100644
          }
      }
 diff --git a/src/kernel/nv2a_vsh_interp.h b/src/kernel/nv2a_vsh_interp.h
-index bacf505..34621d8 100644
+index bacf505..94da4d9 100644
 --- a/src/kernel/nv2a_vsh_interp.h
 +++ b/src/kernel/nv2a_vsh_interp.h
-@@ -37,6 +37,11 @@ typedef struct {
+@@ -37,11 +37,18 @@ typedef struct {
      float tex[4][4];
  } Nv2aVshOutput;
  
@@ -8383,7 +8909,14 @@ index bacf505..34621d8 100644
  void nv2a_vsh_set_load_slot(uint32_t slot);           /* _PROGRAM_LOAD      */
  void nv2a_vsh_program_word(uint32_t word);            /* _PROGRAM(i)        */
  void nv2a_vsh_set_start_slot(uint32_t slot);          /* _PROGRAM_START     */
-@@ -60,6 +65,10 @@ const float *nv2a_vsh_constant(uint32_t index);   /* for traces */
+ void nv2a_vsh_set_constant_load(uint32_t index);      /* _CONSTANT_LOAD     */
+ void nv2a_vsh_constant_word(uint32_t word);           /* _CONSTANT(i)       */
++void nv2a_vsh_program_words(const uint32_t *p, uint32_t n);
++void nv2a_vsh_constant_words(const uint32_t *p, uint32_t n);
+ void nv2a_vsh_set_cxt_write(uint32_t enable);         /* _CXT_WRITE_EN      */
+ 
+ /* Run the program from the start slot on one vertex. Inputs are the ten
+@@ -60,6 +67,10 @@ const float *nv2a_vsh_constant(uint32_t index);   /* for traces */
  /* One component of a constant, raw bits: the viewport methods write c[58]
   * (scale) and c[59] (offset) a word at a time rather than via _CONSTANT. */
  void nv2a_vsh_constant_component(uint32_t index, uint32_t comp, uint32_t word);
@@ -8394,11 +8927,185 @@ index bacf505..34621d8 100644
  void nv2a_vsh_set_instruction(uint32_t slot, const uint32_t words[4]);
  
  #endif
+diff --git a/src/kernel/recomp_host_regs.h b/src/kernel/recomp_host_regs.h
+new file mode 100644
+index 0000000..85f4f08
+--- /dev/null
++++ b/src/kernel/recomp_host_regs.h
+@@ -0,0 +1,46 @@
++/*
++ * The guest's integer registers in host registers (AArch64, GCC).
++ *
++ * As thread-locals every use of eax or esp is a load and every change a store.
++ * On a small in-order core that is most of what the generated code does. With
++ * RECOMP_FIXED_REGS the seven of them and the x87 stack pointer live in x19 to
++ * x26 for the whole life of a thread instead.
++ *
++ * Every C file that can sit between two pieces of guest code on the call stack
++ * has to be built the same way, or it would use those registers for its own
++ * values and show them to the guest. So the build passes this to all of them:
++ *
++ *     -DRECOMP_FIXED_REGS -include recomp_host_regs.h
++ *     -ffixed-x19 ... -ffixed-x27
++ *
++ * x27 holds where guest memory starts, so that [x27, w19, uxtw] is a guest
++ * load. As a constant the compiler folds it with every displacement and makes
++ * a new 64-bit constant for each. A thread has to load it before it runs any
++ * guest code: RECOMP_HOST_THREAD_INIT.
++ *
++ * Library code (libc, SDL, the GL driver) saves and restores x19-x28 as the
++ * ABI asks, and does not call into guest code. A signal handler sees the
++ * interrupted thread's values, which is what a crash report wants.
++ *
++ * setjmp/longjmp put back the values of the setjmp, so a runtime that uses
++ * recomp_guest_longjmp has to set the guest registers after the jump.
++ */
++#ifndef RECOMP_HOST_REGS_H
++#define RECOMP_HOST_REGS_H
++#if defined(RECOMP_FIXED_REGS) && !defined(__ASSEMBLER__)
++#if !defined(__aarch64__) || !defined(__GNUC__) || defined(__clang__)
++#error "RECOMP_FIXED_REGS is for GCC on AArch64"
++#endif
++/* No system header here: this comes before the file defines _GNU_SOURCE. */
++register __UINT32_TYPE__ g_eax __asm__("w19");
++register __UINT32_TYPE__ g_ecx __asm__("w20");
++register __UINT32_TYPE__ g_edx __asm__("w21");
++register __UINT32_TYPE__ g_ebx __asm__("w22");
++register __UINT32_TYPE__ g_esi __asm__("w23");
++register __UINT32_TYPE__ g_edi __asm__("w24");
++register __UINT32_TYPE__ g_esp __asm__("w25");
++register int      g_fp_top __asm__("w26");
++register __UINT64_TYPE__ g_guest_base __asm__("x27");
++#define RECOMP_HOST_THREAD_INIT() ((void)(g_guest_base = (__UINT64_TYPE__)RECOMP_FIXED_BASE))
++#endif
++#endif
+diff --git a/src/kernel/recomp_trace.c b/src/kernel/recomp_trace.c
+index 0b2d723..e747e93 100644
+--- a/src/kernel/recomp_trace.c
++++ b/src/kernel/recomp_trace.c
+@@ -18,8 +18,10 @@
+ 
+ #include "xbox_memory_layout.h"
+ 
++#ifndef RECOMP_FIXED_REGS   /* else recomp_host_regs.h has them */
+ extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_esp;
+ extern RECOMP_TLS uint32_t g_ebx, g_esi, g_edi;
++#endif
+ 
+ /* A run that recurses produces trace lines without limit, and the useful
+  * window is rarely the first few thousand. The budget stops a diagnostic from
 diff --git a/src/kernel/xbox_memory_layout.c b/src/kernel/xbox_memory_layout.c
-index 36739a1..b8d2638 100644
+index 36739a1..cbc0849 100644
 --- a/src/kernel/xbox_memory_layout.c
 +++ b/src/kernel/xbox_memory_layout.c
-@@ -1836,20 +1836,32 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
+@@ -588,6 +588,7 @@ static const struct { uint32_t offset; uint32_t idle_mask; } NV2A_IDLE[] = {
+ #define AC97_RR           0x02u
+ 
+ static void *g_ac97_page = NULL;      /* host address of the trapped page */
++static void *g_ac97_alias = NULL;     /* the same memory, writable (Linux), or NULL */
+ static void *g_ac97_veh  = NULL;
+ static RECOMP_TLS int s_ac97_stepping = 0;
+ 
+@@ -605,7 +606,8 @@ static void ac97_clear_reset_bits(void)
+     uint32_t off;
+ 
+     for (off = 0x10B; off < 0x180; off += 0x10) {
+-        volatile uint8_t *r = (volatile uint8_t *)((char *)g_ac97_page + off);
++        volatile uint8_t *r = (volatile uint8_t *)
++            ((char *)(g_ac97_alias ? g_ac97_alias : g_ac97_page) + off);
+         if (*r & AC97_RR)
+             *r = (uint8_t)(*r & ~AC97_RR);
+     }
+@@ -665,6 +667,9 @@ static LONG CALLBACK ac97_write_veh(PEXCEPTION_POINTERS ep)
+ #include "../platform/mmio_decode_x86_64.h"
+ #endif
+ #include <sys/mman.h>
++#if defined(__linux__)
++#include <sys/syscall.h>
++#endif
+ static size_t g_ac97_hsize;    /* host page: 16 KB on arm64 Darwin */
+ 
+ static uint64_t ac97_posix_rd(void *dev, uint32_t off, int size)
+@@ -694,6 +699,16 @@ int xbox_Ac97PosixFault(void *ucv, uintptr_t fault)
+     if (!g_ac97_page || fault < (uintptr_t)g_ac97_page
+             || fault >= (uintptr_t)g_ac97_page + g_ac97_hsize)
+         return 0;
++#if defined(__linux__) && defined(__aarch64__)
++    if (g_ac97_alias) {               /* write past the protection: nothing to open */
++        ok = mmio_emulate_a64((ucontext_t *)ucv,
++                              (uint32_t)(fault - (uintptr_t)g_ac97_page),
++                              g_ac97_alias, ac97_posix_rd, ac97_posix_wr);
++        if (ok)
++            ac97_clear_reset_bits();
++        return ok;
++    }
++#endif
+     /* One trap at a time. The page is open process-wide while the store is
+      * emulated, so a second thread trapping in that window would have its
+      * page closed under it by the first thread's mprotect and fault inside
+@@ -752,6 +767,28 @@ static void ac97_arm_write_trap(void)
+     g_ac97_hsize = (size_t)sysconf(_SC_PAGESIZE);
+     if (g_ac97_hsize < AC97_TRAP_BYTES)
+         g_ac97_hsize = AC97_TRAP_BYTES;
++#if defined(__linux__) && defined(SYS_memfd_create)
++    {
++        /* The page mapped twice, read-only where the title sees it and
++         * writable elsewhere, so that servicing a write does not have to open
++         * and close it: DirectSound's interrupt writes here a few hundred
++         * times a second. Without it the page is opened for each, as before. */
++        int fd = (int)syscall(SYS_memfd_create, "ac97", 0u);
++        if (fd >= 0) {
++            if (pwrite(fd, g_ac97_page, g_ac97_hsize, 0) == (ssize_t)g_ac97_hsize) {
++                void *w = mmap(NULL, g_ac97_hsize, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++                if (w != MAP_FAILED) {
++                    if (mmap(g_ac97_page, g_ac97_hsize, PROT_READ, MAP_SHARED | MAP_FIXED,
++                             fd, 0) == g_ac97_page)
++                        g_ac97_alias = w;
++                    else
++                        munmap(w, g_ac97_hsize);
++                }
++            }
++            close(fd);
++        }
++    }
++#endif
+     if (mprotect(g_ac97_page, g_ac97_hsize, PROT_READ) != 0) {
+         g_ac97_page = NULL;
+         fprintf(stderr, "  AC97: could not arm the bus-master write trap;"
+@@ -877,6 +914,32 @@ int xbox_PosixMmioFault(void *ucv, uintptr_t fault)
+ }
+ #endif
+ 
++/* A device register the generated code names outright, or may be pointing at:
++ * the device model is called instead of trapping into it. On POSIX a trap is a
++ * signal delivered and returned from, and DirectSound makes a few dozen per
++ * 3D voice per frame. Anything that is not a trapped register is memory. */
++uint32_t xbox_MmioRead32(uint32_t va)
++{
++    if (va >= MMIO_APU_BASE && va < MMIO_APU_END && g_apu_state)
++        return (uint32_t)mcpx_apu_mmio_read(g_apu_state, va - MMIO_APU_BASE, 4);
++    if (xbox_OhciOwnsAddress(va))
++        return xbox_OhciRead32(va);
++    return *(volatile uint32_t *)((uintptr_t)va + g_memory_offset);
++}
++
++void xbox_MmioWrite32(uint32_t va, uint32_t value)
++{
++    if (va >= MMIO_APU_BASE && va < MMIO_APU_END && g_apu_state)
++        mcpx_apu_mmio_write(g_apu_state, va - MMIO_APU_BASE, value, 4);
++    else if (xbox_OhciOwnsAddress(va))
++        xbox_OhciWrite32(va, value);
++    else if (g_ac97_alias && va - (XBOX_MCPX_BASE + AC97_NABM_OFFSET) < AC97_TRAP_BYTES - 3u) {
++        memcpy((char *)g_ac97_alias + (va - (XBOX_MCPX_BASE + AC97_NABM_OFFSET)), &value, 4);
++        ac97_clear_reset_bits();
++    } else
++        *(volatile uint32_t *)((uintptr_t)va + g_memory_offset) = value;
++}
++
+ /*
+  * Command words the DSP stub completes instantly. A bring-up probe, not a
+  * model.
+@@ -1836,20 +1899,32 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                           * wrap, not a rewind: the scan follows the JUMP the
                           * title left at the wrap. Without one, the ring is
                           * taken to start at the lowest PUT seen. */
@@ -8440,7 +9147,7 @@ index 36739a1..b8d2638 100644
                      }
                      /* Periodic, because what the title submits at init is not
                       * what it submits once it is drawing a menu, and the
-@@ -1924,7 +1936,26 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
+@@ -1924,7 +1999,26 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
          *(volatile uint32_t *)((uintptr_t)(XBOX_KERNEL_DATA_BASE + KDATA_TICK_COUNT)
                                 + g_memory_offset) = GetTickCount();
  
@@ -8460,7 +9167,7 @@ index 36739a1..b8d2638 100644
 +                if (nap_us < 0 || nap_us > 1000) nap_us = 0;
 +            }
 +            if (put != seen) { seen = put; idle = 0; }
-+            if (nap_us && ++idle > 40)
++            if (nap_us && ++idle > 16)
 +                xbox_HostSleepNs((uint64_t)nap_us * 1000u);
 +            else
 +                Sleep(0);  /* yield; the waiter is spinning on another core */
@@ -8468,6 +9175,441 @@ index 36739a1..b8d2638 100644
      }
      return 0;
  }
+@@ -1984,8 +2078,10 @@ RECOMP_TLS uint32_t g_fs_base = XBOX_TIB_MAIN;
+  * at is. Zero total means the image had no TLS directory. */
+ static uint32_t g_tls_template_va, g_tls_total, g_tls_thread_size = 64;
+ 
++#ifndef RECOMP_FIXED_REGS   /* else recomp_host_regs.h has them */
+ RECOMP_TLS uint32_t g_eax = 0, g_ecx = 0, g_edx = 0, g_esp = 0;
+ RECOMP_TLS uint32_t g_ebx = 0, g_esi = 0, g_edi = 0;
++#endif
+ 
+ #ifdef RECOMP_ABI_CHECK
+ /* Report a lifted function that returned without restoring ebx/esi/edi.
+@@ -2049,7 +2145,9 @@ void recomp_abi_violation_log(uint32_t va, uint32_t ebx0, uint32_t esi0,
+ /* SEH frame pointer bridge (see recomp_types.h for explanation) */
+ RECOMP_TLS uint32_t g_seh_ebp = 0;
+ RECOMP_TLS double g_fp_stack[8];
++#ifndef RECOMP_FIXED_REGS   /* else recomp_host_regs.h has them */
+ RECOMP_TLS int g_fp_top = 0;
++#endif
+ 
+ /* Set once at startup. The generated code reads it at the ret of every
+  * --force-return function, so it has to be cheap and it has to default to
+@@ -2065,7 +2163,9 @@ RECOMP_TLS uint16_t g_fp_cc = 0x4000;
+ 
+ /* Defined below, with the other guest registers. */
+ extern RECOMP_TLS uint32_t g_ebp;
++#ifndef RECOMP_FIXED_REGS   /* else recomp_host_regs.h has them */
+ extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_ebx, g_esi, g_edi;
++#endif
+ 
+ /* ---- non-local jumps ---------------------------------------------------
+  *
+@@ -2759,10 +2859,12 @@ void xbox_WatchdogStart(void)
+     /* Taken on the guest thread: g_esp is thread-local, so the watchdog has to
+      * be handed the address of the one that matters rather than reading its
+      * own, which is always zero. */
++#ifndef RECOMP_FIXED_REGS   /* in host registers they have no address */
+     s_watchdog_esp = &g_esp;
+     s_watchdog_regs[0] = &g_eax; s_watchdog_regs[1] = &g_ecx;
+     s_watchdog_regs[2] = &g_edx; s_watchdog_regs[3] = &g_ebx;
+     s_watchdog_regs[4] = &g_esi; s_watchdog_regs[5] = &g_edi;
++#endif
+     h = CreateThread(NULL, 0, xbox_watchdog_thread, NULL, 0, NULL);
+     if (h)
+         CloseHandle(h);
+@@ -2911,7 +3013,19 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
+             g_span_size = (size_t)1 << 32;
+             g_span_whole_window = 1;
+         }
++#ifdef RECOMP_FIXED_BASE
++        /* The generated code has the base address built in. */
++        g_span_base = VirtualAlloc((LPVOID)(uintptr_t)RECOMP_FIXED_BASE, g_span_size,
++                                   MEM_RESERVE, PAGE_NOACCESS);
++        if ((uintptr_t)g_span_base != (uintptr_t)RECOMP_FIXED_BASE) {
++            fprintf(stderr, "xbox_MemoryLayoutInit: the address this build needs"
++                            " (0x%llX) is taken\n",
++                    (unsigned long long)RECOMP_FIXED_BASE);
++            return FALSE;
++        }
++#else
+         g_span_base = VirtualAlloc(NULL, g_span_size, MEM_RESERVE, PAGE_NOACCESS);
++#endif
+         if (g_span_base) {
+             VirtualFree(g_span_base, g_memory_size, MEM_RELEASE);
+             g_memory_base = MapViewOfFileEx(g_mapping_handle,
+@@ -2950,6 +3064,10 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
+         }
+     }
+ 
++#ifdef RECOMP_FIXED_BASE
++    if ((uintptr_t)g_memory_base != (uintptr_t)RECOMP_FIXED_BASE)
++        g_memory_base = NULL;   /* a view elsewhere is no use to this build */
++#endif
+     if (!g_memory_base) {
+         fprintf(stderr, "xbox_MemoryLayoutInit: failed to map base view (%zu KB)\n",
+                 g_memory_size / 1024);
+@@ -4114,8 +4232,10 @@ static SRWLOCK g_heap_lock = SRWLOCK_INIT;
+ int xbox_HeapReclaimEnabled(void)
+ {
+     static int on = -1;
+-    if (on < 0)
+-        on = getenv("RECOMP_HEAP_RECLAIM") != NULL;
++    if (on < 0) {
++        const char *e = getenv("RECOMP_HEAP_RECLAIM");
++        on = e && strcmp(e, "0") != 0;
++    }
+     return on;
+ }
+ 
+@@ -4382,6 +4502,14 @@ void xbox_FreeThreadStack(uint32_t stack_top)
+ 
+ static uint8_t  g_contig_used[CONTIG_PAGES] = { CONTIG_RESERVED };
+                                                /* 1 = page belongs to a block */
++/* A freed page. It keeps a mark of its own rather than going back to 0,
++ * because the page map tells the device models whether a physical number names
++ * the window or RAM. The GPU and the APU run a little behind the title, so
++ * either can still touch a block just after its free; with the mark gone, the
++ * same number could name RAM, and a late write would land in the image. */
++#define CONTIG_FREED      3u
++#define CONTIG_TAKEN(q)   (g_contig_used[q] == 1u || g_contig_used[q] == CONTIG_RESERVED)
++static DWORD    g_contig_freed_at[CONTIG_PAGES]; /* GetTickCount at the free */
+ static uint32_t g_contig_len[CONTIG_PAGES];    /* pages, at a block's first page */
+ static uint32_t g_contig_pages_in_use;
+ static uint32_t g_contig_high = CONTIG_PAGE;   /* high-water mark, bytes */
+@@ -4438,7 +4566,7 @@ static void contig_take(uint32_t first, uint32_t n)
+     if (end > g_contig_high)
+         g_contig_high = end;
+     while (g_contig_first_free < CONTIG_PAGES
+-           && g_contig_used[g_contig_first_free])
++           && CONTIG_TAKEN(g_contig_first_free))
+         g_contig_first_free++;
+ }
+ 
+@@ -4467,9 +4595,39 @@ static int contig_avoid_image(void)
+     return on;
+ }
+ 
+-static int contig_page_free(uint32_t q, int avoid_image)
++/* RECOMP_CONTIG_RECLAIM=1 (or RECOMP_HEAP_RECLAIM): freed contiguous memory is
++ * used again. The first alone leaves the general heap as it was. */
++static int contig_reclaim(void)
++{
++    static int on = -1;
++    if (on < 0) {
++        const char *e = getenv("RECOMP_CONTIG_RECLAIM");
++        on = e ? atoi(e) != 0 : xbox_HeapReclaimEnabled();
++    }
++    return on;
++}
++
++/* How long a freed page rests before it is handed out again, unless nothing
++ * else fits. A title can still read a block for a moment after freeing it (a
++ * loading screen drawn on one thread while another unloads the level); on the
++ * console the timing hides that, and here untouched contents do. */
++static DWORD contig_rest_ms(void)
+ {
+-    if (g_contig_used[q])
++    static int ms = -1;
++    if (ms < 0) {
++        const char *e = getenv("RECOMP_CONTIG_REST_MS");
++        ms = e ? atoi(e) : 10000;
++        if (ms < 0) ms = 0;
++    }
++    return (DWORD)ms;
++}
++
++static int contig_page_free(uint32_t q, int avoid_image, int rest, DWORD now)
++{
++    if (CONTIG_TAKEN(q))
++        return 0;
++    if (rest && g_contig_used[q] == CONTIG_FREED
++            && now - g_contig_freed_at[q] < contig_rest_ms())
+         return 0;
+     return !(avoid_image && g_xbox_image_hi
+              && q >= g_xbox_image_lo / CONTIG_PAGE
+@@ -4480,6 +4638,7 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
+                                 uint32_t phys_lo, uint32_t phys_hi)
+ {
+     uint32_t n, align_pages, lo_page, limit, p, q, pass, result = 0;
++    DWORD now = GetTickCount();
+ 
+     if (alignment < CONTIG_PAGE) alignment = CONTIG_PAGE;
+     if (alignment & (alignment - 1)) {            /* round up to a power of 2 */
+@@ -4498,8 +4657,12 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
+ 
+     contig_lock();
+     if (lo_page < g_contig_first_free) lo_page = g_contig_first_free;
+-    for (pass = contig_avoid_image() ? 0 : 1; pass < 2 && !result; pass++) {
+-        int avoid = pass == 0;
++    /* 0, 1: pages freed a moment ago are left alone; 2, 3: they are not. Even
++     * passes keep out of the image's range as well. */
++    for (pass = 0; pass < 4 && !result; pass++) {
++        int avoid = (pass & 1) == 0, rest = pass < 2;
++        if (avoid && !contig_avoid_image())
++            continue;
+         p = (lo_page + align_pages - 1) & ~(align_pages - 1);
+         while ((uint64_t)p + n <= limit) {
+             /* A request free to go above 16 MB steps over the low reserve. */
+@@ -4508,7 +4671,7 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
+                 p = (CONTIG_LOW_RESERVE_END + align_pages - 1) & ~(align_pages - 1);
+                 continue;
+             }
+-            for (q = p; q < p + n && contig_page_free(q, avoid); q++)
++            for (q = p; q < p + n && contig_page_free(q, avoid, rest, now); q++)
+                 ;
+             if (q == p + n) {
+                 contig_take(p, n);
+@@ -4516,7 +4679,7 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
+                 break;
+             }
+             /* Skip the run that stopped us, then realign. */
+-            while (q < limit && !contig_page_free(q, avoid)) q++;
++            while (q < limit && !contig_page_free(q, avoid, rest, now)) q++;
+             p = (q + align_pages - 1) & ~(align_pages - 1);
+         }
+     }
+@@ -4526,7 +4689,7 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
+     } else {
+         uint32_t best = 0, run = 0;
+         for (q = 0; q < CONTIG_USABLE; q++) {
+-            run = g_contig_used[q] ? 0 : run + 1;
++            run = CONTIG_TAKEN(q) ? 0 : run + 1;
+             if (run > best) best = run;
+         }
+         fprintf(stderr, "  [CONTIG] arena exhausted (%u requested, align %u, "
+@@ -4575,8 +4738,8 @@ void xbox_ContiguousClaim(uint32_t va, uint32_t size)
+         return;
+     contig_lock();
+     for (q = first; q < first + n; q += run) {
+-        if (g_contig_used[q]) { run = 1; continue; }
+-        for (run = 0; q + run < first + n && !g_contig_used[q + run]; run++)
++        if (CONTIG_TAKEN(q)) { run = 1; continue; }
++        for (run = 0; q + run < first + n && !CONTIG_TAKEN(q + run); run++)
+             ;
+         contig_take(q, run);
+         g_contig_allocs++;
+@@ -4585,7 +4748,7 @@ void xbox_ContiguousClaim(uint32_t va, uint32_t size)
+     contig_unlock();
+ }
+ 
+-/* Release a block (RECOMP_HEAP_RECLAIM only). Returns 1 if va is in the
++/* Release a block (RECOMP_CONTIG_RECLAIM or RECOMP_HEAP_RECLAIM only). Returns 1 if va is in the
+  * window, 0 if this arena never handed it out -- the caller decides whether
+  * that is someone else's. */
+ int xbox_ContiguousFree(uint32_t va)
+@@ -4596,9 +4759,9 @@ int xbox_ContiguousFree(uint32_t va)
+     if (va < XBOX_CONTIG_BASE
+             || (uint64_t)va >= (uint64_t)XBOX_CONTIG_BASE + XBOX_CONTIG_SIZE)
+         return 0;
+-    /* Ours, but kept: without RECOMP_HEAP_RECLAIM contiguous memory is never
++    /* Ours, but kept: without contig_reclaim() contiguous memory is never
+      * reused, and 1 stops the caller handing it to the general heap. */
+-    if (!xbox_HeapReclaimEnabled())
++    if (!contig_reclaim())
+         return 1;
+     first = (va - XBOX_CONTIG_BASE) / CONTIG_PAGE;
+ 
+@@ -4613,7 +4776,13 @@ int xbox_ContiguousFree(uint32_t va)
+         }
+         return 0;
+     }
+-    memset(&g_contig_used[first], 0, n);
++    memset(&g_contig_used[first], CONTIG_FREED, n);
++    {
++        DWORD now = GetTickCount();
++        uint32_t q;
++        for (q = first; q < first + n; q++)
++            g_contig_freed_at[q] = now;
++    }
+     g_contig_len[first] = 0;
+     g_contig_pages_in_use -= n;
+     if (first < g_contig_first_free)
+@@ -4636,7 +4805,7 @@ uint32_t xbox_ContiguousBlockSize(uint32_t va)
+         return 0;
+     page = (va - XBOX_CONTIG_BASE) / CONTIG_PAGE;
+     contig_lock();
+-    if (g_contig_used[page] == 1) {             /* not the reserved page 0 */
++    if (g_contig_used[page] == 1u) {            /* not the reserved page 0 */
+         first = page;
+         while (first > 0 && !g_contig_len[first])
+             first--;
+@@ -4742,6 +4911,12 @@ void xbox_PhysNoteRamName(uint32_t va)
+     }
+ }
+ 
++/* Whether any byte of the page of `pa` may be such RAM. */
++int xbox_PhysRamPageNamed(uint32_t pa)
++{
++    return pa < XBOX_CONTIG_SIZE && g_phys_ram_named[pa / CONTIG_PAGE];
++}
++
+ /* Whether physical byte `pa` is RAM the title named, at byte precision.
+  *
+  * The page map says a heap page was named; a page is 4 KB and is shared.
+diff --git a/src/platform/win32_compat.c b/src/platform/win32_compat.c
+index deeb2c2..3781bc9 100644
+--- a/src/platform/win32_compat.c
++++ b/src/platform/win32_compat.c
+@@ -1042,6 +1042,9 @@ static DWORD_PTR process_mask_capture(void)
+ static void *thread_trampoline(void *arg)
+ {
+     w32_object *o = (w32_object *)arg;
++#if defined(RECOMP_FIXED_REGS)
++    RECOMP_HOST_THREAD_INIT();
++#endif
+     t_self_obj = o;
+     t_tid      = o->tid;
+ 
+@@ -1286,6 +1289,9 @@ static void *timer_thread(void *arg)
+ {
+     w32_object *o = (w32_object *)arg;
+     int once = (o->timer_period == 0);
++#if defined(RECOMP_FIXED_REGS)
++    RECOMP_HOST_THREAD_INIT();
++#endif
+ 
+     /* initial due time */
+     if (o->timer_due) Sleep(o->timer_due);
+@@ -1361,6 +1367,9 @@ struct w32_tp_args { PTP_SIMPLE_CALLBACK cb; PVOID ctx; };
+ static void *w32_tp_trampoline(void *arg)
+ {
+     struct w32_tp_args *a = (struct w32_tp_args *)arg;
++#if defined(RECOMP_FIXED_REGS)
++    RECOMP_HOST_THREAD_INIT();
++#endif
+     a->cb(NULL, a->ctx);
+     free(a);
+     return NULL;
+@@ -1546,6 +1555,12 @@ LPVOID VirtualAlloc(LPVOID address, SIZE_T size, DWORD allocationType, DWORD pro
+     int prot  = prot_from_page(protect);
+     int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+ 
++#if defined(MAP_NORESERVE)
++    /* Address space only. Without this Linux counts it as memory asked for,
++     * and a 2 GB span is refused on a machine with 1 GB. */
++    if (!(allocationType & MEM_COMMIT)) flags |= MAP_NORESERVE;
++#endif
++
+     /* MEM_COMMIT on a region already reserved by a prior VirtualAlloc:
+      * just adjust protection. */
+     if ((allocationType & MEM_COMMIT) && !(allocationType & MEM_RESERVE) && address) {
+@@ -1572,8 +1587,9 @@ LPVOID VirtualAlloc(LPVOID address, SIZE_T size, DWORD allocationType, DWORD pro
+     /* Remember the length: VirtualFree(MEM_RELEASE) is passed size 0 by every
+      * Win32 caller, and munmap cannot be called without one. */
+     view_register(p, size);
+-#if !defined(MAP_FIXED_NOREPLACE) && !defined(__APPLE__)
+-    /* Older kernels without MAP_FIXED_NOREPLACE: plain MAP_FIXED would silently
++#if !defined(__APPLE__)
++    /* Older kernels without MAP_FIXED_NOREPLACE (before 4.17, whatever the
++     * headers of the build machine say): plain MAP_FIXED would silently
+      * unmap whatever already lives there, so we pass the address as a hint and
+      * treat a different result as "taken". Apple goes through mach_map_fixed
+      * above, which reports that properly instead of inferring it. */
+@@ -1659,7 +1675,14 @@ VOID GetLocalTime(LPSYSTEMTIME st)
+ ULONGLONG GetTickCount64(void)
+ {
+     struct timespec ts;
++#if defined(CLOCK_MONOTONIC_COARSE)
++    /* The last scheduler tick, 1 to 10 ms ago; Win32's own is 10 to 16 ms
++     * coarse. The NV2A thread asks several times per pass, and reading the
++     * real counter is slow on small ARM cores. */
++    clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
++#else
+     clock_gettime(CLOCK_MONOTONIC, &ts);
++#endif
+     return (ULONGLONG)ts.tv_sec * 1000ULL + (ULONGLONG)ts.tv_nsec / 1000000ULL;
+ }
+ 
+diff --git a/src/usb/ohci.c b/src/usb/ohci.c
+index 94c6b17..86ff985 100644
+--- a/src/usb/ohci.c
++++ b/src/usb/ohci.c
+@@ -59,8 +59,10 @@ extern uint32_t xbox_GetConnectedInterrupt(uint32_t vector);
+ #else
+ #  define OHCI_TLS __thread
+ #endif
++#ifndef RECOMP_FIXED_REGS   /* else recomp_host_regs.h has them */
+ extern OHCI_TLS uint32_t g_eax, g_ecx, g_edx, g_esp;
+ extern OHCI_TLS uint32_t g_ebx, g_esi, g_edi;
++#endif
+ extern OHCI_TLS uint32_t g_fs_base;
+ extern uint32_t xbox_AllocThreadTib(void);
+ 
+@@ -1469,6 +1471,19 @@ static void ohci_write_split(void *dev, uint32_t off, uint64_t val, int size)
+ }
+ #endif
+ 
++uint32_t xbox_OhciRead32(uint32_t xbox_va)
++{
++    OhciController *hc = hc_for(xbox_va);
++    return hc ? (uint32_t)ohci_read(hc, xbox_va - hc->base, 4) : 0;
++}
++
++void xbox_OhciWrite32(uint32_t xbox_va, uint32_t value)
++{
++    OhciController *hc = hc_for(xbox_va);
++    if (hc)
++        ohci_write(hc, xbox_va - hc->base, value, 4);
++}
++
+ int xbox_OhciHandleMmio(void *ctx, uint32_t xbox_va)
+ {
+ #if defined(OHCI_TRAP_POSIX)
+diff --git a/src/usb/ohci.h b/src/usb/ohci.h
+index 8aa0b35..41a75a5 100644
+--- a/src/usb/ohci.h
++++ b/src/usb/ohci.h
+@@ -49,6 +49,11 @@ int  xbox_OhciOwnsAddress(uint32_t xbox_va);
+  * route to it) before it treats the fault as a crash. */
+ int  xbox_OhciHandleMmio(void *ctx, uint32_t xbox_va);
+ 
++/* The same registers without a trap, for a caller that knows the address is
++ * the controller's (xbox_MmioRead32/Write32). */
++uint32_t xbox_OhciRead32(uint32_t xbox_va);
++void     xbox_OhciWrite32(uint32_t xbox_va, uint32_t value);
++
+ /* Report counts at exit, so a run says whether the driver ever looked. */
+ void xbox_OhciReport(void);
+ 
+diff --git a/templates/runtime/recomp_types.h b/templates/runtime/recomp_types.h
+index d3433f0..997fee1 100644
+--- a/templates/runtime/recomp_types.h
++++ b/templates/runtime/recomp_types.h
+@@ -193,8 +193,10 @@ extern uint32_t g_xbox_code_hi;
+ #  define RECOMP_TLS _Thread_local
+ #endif
+ 
++#ifndef RECOMP_FIXED_REGS   /* else recomp_host_regs.h has them */
+ extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_esp;
+ extern RECOMP_TLS uint32_t g_ebx, g_esi, g_edi;
++#endif
+ 
+ /* Chunks of a function split by --split-functions: inlining them back into
+  * their dispatcher would rebuild the huge function the split avoids. */
+@@ -209,7 +211,9 @@ extern RECOMP_TLS uint32_t g_ebx, g_esi, g_edi;
+ /* x87 stack. Per-thread for the same reason the integer registers are:
+  * arguments are passed in st(0)/st(1) across call boundaries. */
+ extern RECOMP_TLS double g_fp_stack[8];
++#ifndef RECOMP_FIXED_REGS   /* else recomp_host_regs.h has them */
+ extern RECOMP_TLS int g_fp_top;
++#endif
+ 
+ /**
+  * SEH frame pointer bridge.
+@@ -669,7 +673,11 @@ void recomp_trace_esp(const char *name, const char *tag);
+  * uintptr_t cast preserves the overflow bits, landing us 4GB+ past
+  * our mapping and causing access violations.
+  */
++#ifdef RECOMP_FIXED_BASE   /* a constant: no load, and it folds into addresses */
++#define XBOX_PTR(addr) ((uintptr_t)(uint32_t)(addr) + (uintptr_t)RECOMP_FIXED_BASE)
++#else
+ #define XBOX_PTR(addr) ((uintptr_t)(uint32_t)(addr) + g_xbox_mem_offset)
++#endif
+ 
+ /** Read/write N bytes at a flat Xbox memory address. */
+ #define MEM8(addr)   (*(volatile uint8_t  *)XBOX_PTR(addr))
 diff --git a/tests/nv2a_pb_walk/nv2a_pb_walk_test.c b/tests/nv2a_pb_walk/nv2a_pb_walk_test.c
 index b7f6bfb..25b4fd8 100644
 --- a/tests/nv2a_pb_walk/nv2a_pb_walk_test.c
