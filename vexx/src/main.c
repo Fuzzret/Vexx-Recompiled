@@ -413,7 +413,12 @@ static void init_logging(void)
     HANDLE h = GetStdHandle(STD_ERROR_HANDLE);
     if (h == NULL || h == INVALID_HANDLE_VALUE || GetFileType(h) == FILE_TYPE_UNKNOWN) {
         char log_path[MAX_PATH];
+        char old_path[MAX_PATH];
         snprintf(log_path, sizeof(log_path), "%s\\vexx_log.txt", s_exe_dir);
+        /* The run before this one: after a crash people start the game again
+         * before they look for the log. */
+        snprintf(old_path, sizeof(old_path), "%s\\vexx_log_previous.txt", s_exe_dir);
+        MoveFileExA(log_path, old_path, MOVEFILE_REPLACE_EXISTING);
         freopen(log_path, "w", stdout);
         freopen(log_path, "a", stderr);
     }
@@ -458,6 +463,9 @@ static void set_default_env(void)
          * thread that draws. Every 10 s by default, which is a regular
          * hitch in play; hourly here. Set it lower to debug. */
         { "RECOMP_PB_REPORT_MS", "3600000" },
+        /* No log line for each file read and every 200 draws: thousands a
+         * minute, 600 KB of log. "0" brings them back. */
+        { "RECOMP_LOG_BRIEF", "1" },
     };
     size_t i;
 
