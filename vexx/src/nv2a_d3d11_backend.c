@@ -412,9 +412,110 @@ static ID3DBlob *compile_src(const char *src, size_t len, const char *entry, con
     return code;
 }
 
+/* ---- compiled shaders kept between runs ----
+ *
+ * The compiler takes tens of milliseconds a shader, and it runs when an effect
+ * is first drawn: a visible hitch, the same ones again in every session. The
+ * results are kept in vexx_shaders.bin beside the settings: a header, then one
+ * record after another, found by a hash of the shader's text, entry point and
+ * model. A changed generator gives other text, so old records are only unused.
+ * A file that makes no sense is started afresh; deleting it is harmless. */
+#define SHC_MAGIC 0x31435356u          /* "VSC1" */
+#define SHC_MAX   (16u << 20)
+typedef struct { uint64_t hash; uint32_t len, sum; } ShcRecord;
+static uint8_t *s_shc;                 /* the file as it was at the start */
+static size_t   s_shc_len;
+static char     s_shc_path[MAX_PATH];
+static int      s_shc_hits, s_shc_built;
+
+static uint64_t shc_hash(uint64_t h, const void *p, size_t n)
+{
+    const uint8_t *b = (const uint8_t *)p;
+    while (n--) h = (h ^ *b++) * 1099511628211ull;
+    return h;
+}
+
+static void shc_open(void)
+{
+    static const uint32_t magic = SHC_MAGIC;
+    const char *e = getenv("VEXX_SHADER_CACHE");
+    size_t at = 4, n;
+    char *slash;
+    FILE *f;
+
+    if (e && e[0] == '0') return;
+    snprintf(s_shc_path, sizeof s_shc_path, "%s", s_ini);
+    slash = strrchr(s_shc_path, '\\');
+    n = slash ? (size_t)(slash + 1 - s_shc_path) : 0;
+    if (n + 17 > sizeof s_shc_path) { s_shc_path[0] = 0; return; }
+    strcpy(s_shc_path + n, "vexx_shaders.bin");
+    f = fopen(s_shc_path, "rb");
+    if (f) {
+        s_shc = (uint8_t *)malloc(SHC_MAX);
+        if (s_shc) s_shc_len = fread(s_shc, 1, SHC_MAX, f);
+        fclose(f);
+        if (s_shc && s_shc_len >= 4 && s_shc_len < SHC_MAX && !memcmp(s_shc, &magic, 4)) {
+            while (at < s_shc_len) {
+                ShcRecord r;
+                if (s_shc_len - at < sizeof r) break;
+                memcpy(&r, s_shc + at, sizeof r);
+                if (!r.len || r.len > s_shc_len - at - sizeof r
+                    || r.sum != (uint32_t)shc_hash(r.hash, s_shc + at + sizeof r, r.len)) break;
+                at += sizeof r + r.len;
+            }
+            if (at == s_shc_len) return;
+        }
+        fprintf(stderr, "[GPU11] vexx_shaders.bin is damaged or full: starting a new one\n");
+    }
+    s_shc_len = 0;
+    f = fopen(s_shc_path, "wb");
+    if (!f) { s_shc_path[0] = 0; return; }      /* a folder we may not write to */
+    fwrite(&magic, 4, 1, f);
+    fclose(f);
+}
+
+static ID3DBlob *compile_kept(const char *src, size_t len, const char *entry, const char *target)
+{
+    ShcRecord r;
+    ID3DBlob *b = NULL;
+    size_t at;
+    uint64_t h = 14695981039346656037ull;
+
+    h = shc_hash(h, target, strlen(target) + 1);
+    h = shc_hash(h, entry, strlen(entry) + 1);
+    h = shc_hash(h, src, len);
+    for (at = 4; at + sizeof r <= s_shc_len; at += sizeof r + r.len) {
+        memcpy(&r, s_shc + at, sizeof r);
+        if (r.hash == h && SUCCEEDED(D3DCreateBlob(r.len, &b))) {
+            memcpy(ID3D10Blob_GetBufferPointer(b), s_shc + at + sizeof r, r.len);
+            s_shc_hits++;
+            return b;
+        }
+    }
+    b = compile_src(src, len, entry, target);
+    if (b && s_shc_path[0]) {
+        size_t n = ID3D10Blob_GetBufferSize(b);
+        uint8_t *rec = (uint8_t *)malloc(sizeof r + n);
+        FILE *f = rec ? fopen(s_shc_path, "ab") : NULL;
+        if (f) {                        /* one write: a second copy may be running */
+            r.hash = h;
+            r.len = (uint32_t)n;
+            memcpy(rec + sizeof r, ID3D10Blob_GetBufferPointer(b), n);
+            r.sum = (uint32_t)shc_hash(h, rec + sizeof r, n);
+            memcpy(rec, &r, sizeof r);
+            setvbuf(f, NULL, _IONBF, 0);
+            fwrite(rec, 1, sizeof r + n, f);
+            fclose(f);
+        }
+        free(rec);
+    }
+    s_shc_built++;
+    return b;
+}
+
 static ID3DBlob *compile(const char *entry, const char *target)
 {
-    return compile_src(k_hlsl, sizeof(k_hlsl) - 1, entry, target);
+    return compile_kept(k_hlsl, sizeof(k_hlsl) - 1, entry, target);
 }
 
 static int device_setup(void);
@@ -479,6 +580,7 @@ static int device_setup(void)
 
     s_vs_target = got >= D3D_FEATURE_LEVEL_11_0 ? "vs_5_0" : "vs_4_0";
     s_ps_target = got >= D3D_FEATURE_LEVEL_11_0 ? "ps_5_0" : "ps_4_0";
+    shc_open();
     vsb = compile("vs_main", s_vs_target);
     psb = compile("ps_main", s_ps_target);
     if (!vsb || !psb) { s_failed = 1; return 0; }
@@ -3229,7 +3331,7 @@ static int rc_init(void)
     s_rc_state = -1;
     if (e && e[0] == '0') return 0;
     s_rc_stage3 = !((e = getenv("VEXX_GPU_RC_T3")) && e[0] == '0');
-    vsb = compile_src(k_rc_prelude, sizeof(k_rc_prelude) - 1, "vs_rc", s_vs_target);
+    vsb = compile_kept(k_rc_prelude, sizeof(k_rc_prelude) - 1, "vs_rc", s_vs_target);
     if (!vsb) return 0;
     ID3D11Device_CreateVertexShader(s_dev, ID3D10Blob_GetBufferPointer(vsb),
                                     ID3D10Blob_GetBufferSize(vsb), NULL, &s_rc_vs);
@@ -3253,7 +3355,8 @@ static ID3D11PixelShader *rc_shader(const Nv2aBatch *b, uint32_t bound)
 {
     const Nv2aCombiner *rc = b->rc;
     uint32_t key[RC_KEY_WORDS], n = rc->control & 0xFF, s, clip = 0, mode, bump = 0;
-    int k = 0, i, st;
+    int k = 0, i, st, built;
+    double t0;
     RcShader *e;
     ID3DBlob *psb;
 
@@ -3284,14 +3387,17 @@ static ID3D11PixelShader *rc_shader(const Nv2aBatch *b, uint32_t bound)
     memcpy(e->key, key, sizeof key);
     e->ps = NULL;
     rc_source(rc, bound, clip, b->bump_input);
-    psb = compile_src(s_src, s_srclen, "ps_rc", s_ps_target);
+    t0 = now_ms();
+    built = s_shc_built;
+    psb = compile_kept(s_src, s_srclen, "ps_rc", s_ps_target);
     if (psb) {
         ID3D11Device_CreatePixelShader(s_dev, ID3D10Blob_GetBufferPointer(psb),
                                        ID3D10Blob_GetBufferSize(psb), NULL, &e->ps);
         ID3D10Blob_Release(psb);
     }
-    fprintf(stderr, "[GPU11] combiner program %d: %u stages, textures %05X%s\n",
-            s_nrcs, n, rc->stage_program, e->ps ? "" : " FAILED");
+    if (built != s_shc_built || !e->ps)
+        fprintf(stderr, "[GPU11] combiner program %d: %u stages, textures %05X, %.0f ms%s\n",
+                s_nrcs, n, rc->stage_program, now_ms() - t0, e->ps ? "" : " FAILED");
     return e->ps;
 }
 
