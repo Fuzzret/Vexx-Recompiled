@@ -48,7 +48,7 @@ if(VEXX_FIXED_REGS AND CMAKE_C_COMPILER_ID STREQUAL "GNU"
         AND CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
     add_compile_definitions(RECOMP_FIXED_REGS RECOMP_FIXED_BASE=0x1000000000)
     add_compile_options("SHELL:-include \"${XBOXRECOMP_DIR}/src/kernel/recomp_host_regs.h\"")
-    foreach(reg RANGE 19 26)
+    foreach(reg RANGE 19 27)
         add_compile_options(-ffixed-x${reg})
     endforeach()
 endif()

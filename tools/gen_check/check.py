@@ -28,6 +28,8 @@ def prepare(gen, out, count):
         if f == 'recomp_types.h':
             text = re.sub(r'(?s)#ifdef RECOMP_FIXED_BASE.*?#else\n(.*?)#endif', r'\1', text)
             text = text.replace('va >= 0xFD000000u', '0')
+            text = re.sub(r'#define XBOX_PTR_D\(addr, d\).*',
+                          '#define XBOX_PTR_D(addr, d) test_ptr((uint32_t)(addr) + (uint32_t)(d))', text)
             text, n = re.subn(r'#define XBOX_PTR\(addr\).*', 'uintptr_t test_ptr(uint32_t addr);\nvoid test_call(uint32_t va);\n'
                               'void test_push(void);\nvoid test_pop(void);\nint test_slot(int i);\n'
                               '#define XBOX_PTR(addr) test_ptr((uint32_t)(addr))', text)

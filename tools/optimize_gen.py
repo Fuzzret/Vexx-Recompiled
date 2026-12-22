@@ -551,6 +551,28 @@ TYPES = [
 ]
 
 
+DISP = re.compile(r'\b(S?MEM(?:8|16|32|64)|MEMF|MEMD)\(([^()]*?[^()\s]) ([+-]) (0x[0-9A-Fa-f]+|\d+)\)')
+
+
+def displacements(text):
+    """MEM32(eax + 0x28) -> MEM32_D(eax, 0x28).
+
+    x86 adds the displacement in 32 bits, which the host can only do with an
+    instruction of its own; added in 64 bits it is part of the load. The two
+    differ when the sum wraps, so when the pointer itself lies within the
+    displacement of 0 or of 4 GB. Neither end is memory a game can use. Large
+    displacements are left alone: there the constant is the pointer and the
+    register an index, which may well be negative.
+    """
+    def sub(m):
+        d = int(m[4], 0)
+        if d == 0 or d >= 0x1000 or not re.search(r'[a-z_]', m[2]):
+            return m[0]
+        STAT['small displacements'] += 1
+        return '%s_D(%s, %s%s)' % (m[1], m[2], '-' if m[3] == '-' else '', m[4])
+    return DISP.sub(sub, text)
+
+
 def types_header(text):
     if 'RECOMP_FIXED_REGS' not in text:
         for old, regs in TYPES:
@@ -558,10 +580,28 @@ def types_header(text):
             if regs:
                 new = '#ifndef RECOMP_FIXED_REGS   /* else recomp_host_regs.h has them */\n%s\n#endif' % old
             else:
-                new = ('#ifdef RECOMP_FIXED_BASE   /* a constant: no load, and it folds into addresses */\n'
-                       '#define XBOX_PTR(addr) ((uintptr_t)(uint32_t)(addr) + (uintptr_t)RECOMP_FIXED_BASE)\n'
+                new = ('#ifdef RECOMP_FIXED_BASE   /* in a register: see recomp_host_regs.h */\n'
+                       '#define XBOX_PTR(addr) ((uintptr_t)(uint32_t)(addr) + (uintptr_t)g_guest_base)\n'
                        '#else\n%s\n#endif' % old)
             text = text.replace(old, new)
+    # Guest memory is volatile unless a build says otherwise (-DRECOMP_MEM_VOL=).
+    old = '/** Read/write N bytes at a flat Xbox memory address. */'
+    assert text.count(old) == 1
+    text = text.replace(old, '''#ifndef RECOMP_MEM_VOL
+#define RECOMP_MEM_VOL volatile
+#endif
+''' + old)
+    text, n = re.subn(r'\(\*\(volatile (\w+ *\*\)XBOX_PTR)', r'(*(RECOMP_MEM_VOL \1', text)
+    assert n == 9, n
+    # The same with a small displacement kept apart, for the host's addressing
+    # mode: see displacements().
+    disp = ''.join('#define %s_D(addr, d) (*(RECOMP_MEM_VOL %s *)XBOX_PTR_D(addr, d))\n' % (m, t)
+                   for m, t in (('MEM8', 'uint8_t'), ('MEM16', 'uint16_t'), ('MEM32', 'uint32_t'),
+                                ('SMEM8', 'int8_t'), ('SMEM16', 'int16_t'), ('SMEM32', 'int32_t'),
+                                ('SMEM64', 'int64_t'), ('MEMF', 'float'), ('MEMD', 'double')))
+    old = '/** Signed memory reads. */'
+    assert text.count(old) == 1
+    text = text.replace(old, '#define XBOX_PTR_D(addr, d) (XBOX_PTR(addr) + (intptr_t)(d))\n' + disp + '\n' + old)
     old = '#define RECOMP_FP_PC(x) ('
     assert text.count(old) == 1
     # Rounding every result to 24 bits is for a game that sets the x87 to
@@ -605,7 +645,7 @@ def main():
         crlf = '\r\n' in text
         text = text.replace('\r\n', '\n')
         if re.match(r'recomp_\d+\.c$', f):
-            text = convert(text)
+            text = displacements(convert(text))
             text = re.sub(r'(?m)^(\s*g_fp_control_word = [^;]*;)', r'\1 RECOMP_FP_CW_CHECK();', text)
         elif f == 'recomp_types.h':
             text = types_header(text)

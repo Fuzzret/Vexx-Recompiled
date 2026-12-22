@@ -421,6 +421,9 @@ int main(int argc, char **argv)
 
     (void)argc;
     (void)argv;
+#if defined(RECOMP_FIXED_REGS)
+    RECOMP_HOST_THREAD_INIT();
+#endif
 
     init_exe_dir();
     init_logging();
