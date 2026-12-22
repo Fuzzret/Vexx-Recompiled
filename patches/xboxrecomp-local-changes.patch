@@ -1208,6 +1208,69 @@ index 38aeeaf..c9de844 100644
  extern RECOMP_TLS double g_fp_stack[8];
  extern RECOMP_TLS uint16_t g_fp_control_word, g_fp_cc;
  extern RECOMP_TLS RecompXmm g_xmm0, g_xmm1, g_xmm2, g_xmm3;
+diff --git a/src/kernel/kernel_path.c b/src/kernel/kernel_path.c
+index b23dcb9..b7120ef 100644
+--- a/src/kernel/kernel_path.c
++++ b/src/kernel/kernel_path.c
+@@ -38,6 +38,19 @@ static int match_prefix(const char* path, const char* prefix)
+     return i;
+ }
+ 
++/* RECOMP_LOG_BRIEF=1: no line for every path translated. A title that streams
++ * from its cache opens the same few files thousands of times a level. */
++static int path_log_brief(void)
++{
++    static int on = -1;
++
++    if (on < 0) {
++        const char *e = getenv("RECOMP_LOG_BRIEF");
++        on = e && e[0] == '1';
++    }
++    return on;
++}
++
+ /* A device-path translation rule, shared by both backends. */
+ typedef struct {
+     const char* prefix;     /* Xbox path prefix (backslash form)         */
+@@ -599,8 +612,10 @@ BOOL xbox_translate_path(const char* xbox_path, xbox_host_char* host_path_buf, D
+     }
+ 
+     if (xbox_partition_device_path(xbox_path, host_path_buf, buf_size)) {
+-        fprintf(stderr, "  [PATH] %s -> partition image\n", xbox_path);
+-        fflush(stderr);
++        if (!path_log_brief()) {
++            fprintf(stderr, "  [PATH] %s -> partition image\n", xbox_path);
++            fflush(stderr);
++        }
+         return TRUE;
+     }
+ 
+@@ -622,8 +637,10 @@ BOOL xbox_translate_path(const char* xbox_path, xbox_host_char* host_path_buf, D
+ translate:
+     if (g_xbox_path_hook)
+         g_xbox_path_hook(xbox_path);
+-    fprintf(stderr, "  [PATH] %s\n", xbox_path);
+-    fflush(stderr);
++    if (!path_log_brief()) {
++        fprintf(stderr, "  [PATH] %s\n", xbox_path);
++        fflush(stderr);
++    }
+     {
+         WCHAR remainder_wide[MAX_PATH];
+         MultiByteToWideChar(CP_ACP, 0, remainder, -1, remainder_wide, MAX_PATH);
+@@ -912,8 +929,10 @@ BOOL xbox_translate_path(const char* xbox_path, xbox_host_char* host_path_buf, D
+         if (digit) {
+             snprintf(host_path_buf, buf_size, "%s/Partition%c.img",
+                      s_save_dir, digit);
+-            fprintf(stderr, "  [PATH] %s -> partition image\n", xbox_path);
+-            fflush(stderr);
++            if (!path_log_brief()) {
++                fprintf(stderr, "  [PATH] %s -> partition image\n", xbox_path);
++                fflush(stderr);
++            }
+             return TRUE;
+         }
+     }
 diff --git a/src/kernel/kernel_rtl.c b/src/kernel/kernel_rtl.c
 index 79a2715..377ad3d 100644
 --- a/src/kernel/kernel_rtl.c
@@ -7982,7 +8045,7 @@ index 0000000..e3a16e2
 +    s_tot_segments++;
 +}
 diff --git a/src/kernel/nv2a_vsh_interp.c b/src/kernel/nv2a_vsh_interp.c
-index 7a90041..1b400d6 100644
+index 7a90041..0810ce6 100644
 --- a/src/kernel/nv2a_vsh_interp.c
 +++ b/src/kernel/nv2a_vsh_interp.c
 @@ -30,6 +30,7 @@
@@ -8241,7 +8304,7 @@ index 7a90041..1b400d6 100644
          float c0 = outregs[3][k], c1 = outregs[4][k];
          out->d0[k] = c0 > 1.0f ? 1.0f : (c0 >= 0.0f ? c0 : 0.0f);
          out->d1[k] = c1 > 1.0f ? 1.0f : (c1 >= 0.0f ? c1 : 0.0f);
-@@ -365,273 +458,362 @@ static void vsh_finish(Nv2aVshOutput *out, const vec4 *opos,
+@@ -365,273 +458,367 @@ static void vsh_finish(Nv2aVshOutput *out, const vec4 *opos,
      memcpy(out->tex[3], outregs[12], sizeof out->tex[3]);
  }
  
@@ -8619,6 +8682,7 @@ index 7a90041..1b400d6 100644
 +    case 12: cmp_ps(1, 0, 2); e_mem(0, 0x54, 1, R9, KOFF(K_ONE));         /* sge */
 +             mov_x(0, 1); break;
 +    case 13:                                                    /* arl */
++        store(RDX, ST(mres), 0);         /* an output write gets the source */
 +        e_mem(0xF3, 0x58, 0, R9, KOFF(K_BIAS));
 +        e_rr(0xF3, 0x2C, 0, 0);                                 /* cvttss2si eax */
 +        e_rr(0xF3, 0x2A, 3, 0);                                 /* cvtsi2ss xmm3 */
@@ -8673,6 +8737,10 @@ index 7a90041..1b400d6 100644
 -            const vec4 *src = d->from_ilu ? &ires : &mres;
 -            if (!d->to_o) {                               /* to c[] */
 +            int res = d->from_ilu ? ST(ires) : ST(mres);
++            if (!(d->from_ilu ? d->ilu : d->mac)) {  /* that unit is idle: 0, */
++                e_rr(0, 0x57, 0, 0);                 /* not what it did last  */
++                store(RDX, res, 0);
++            }
 +            if (!d->out_o) {
                  if (s_cxt_write && d->oaddr < NV2A_VSH_CONSTANTS)
 -                    write_masked(s_const[d->oaddr], src, d->omask);
@@ -8827,7 +8895,7 @@ index 7a90041..1b400d6 100644
  {
      static int dump = -1;
      static uint32_t dumped[16];
-@@ -661,19 +843,34 @@ static int vsh_run_fields(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out
+@@ -661,19 +848,34 @@ static int vsh_run_fields(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out
          }
      }
  
@@ -8871,7 +8939,7 @@ index 7a90041..1b400d6 100644
          if (mac)
              mres = run_mac(mac, a, b, c, &a0);
          if (ilu)
-@@ -694,8 +891,8 @@ static int vsh_run_fields(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out
+@@ -694,8 +896,8 @@ static int vsh_run_fields(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out
              if (d) write_masked(d, &ires, ilu_mask);
          }
          if (omask) {
@@ -8882,7 +8950,7 @@ index 7a90041..1b400d6 100644
                  if (s_cxt_write && oaddr < NV2A_VSH_CONSTANTS)
                      write_masked(s_const[oaddr], src, omask);
              } else if (oaddr == 0) {
-@@ -704,8 +901,8 @@ static int vsh_run_fields(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out
+@@ -704,8 +906,8 @@ static int vsh_run_fields(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out
                  write_masked(outregs[oaddr], src, omask);
              }
          }
@@ -8995,7 +9063,7 @@ index 0b2d723..e747e93 100644
  /* A run that recurses produces trace lines without limit, and the useful
   * window is rarely the first few thousand. The budget stops a diagnostic from
 diff --git a/src/kernel/xbox_memory_layout.c b/src/kernel/xbox_memory_layout.c
-index 36739a1..cbc0849 100644
+index 36739a1..139a0e5 100644
 --- a/src/kernel/xbox_memory_layout.c
 +++ b/src/kernel/xbox_memory_layout.c
 @@ -588,6 +588,7 @@ static const struct { uint32_t offset; uint32_t idle_mask; } NV2A_IDLE[] = {
@@ -9263,7 +9331,7 @@ index 36739a1..cbc0849 100644
      return on;
  }
  
-@@ -4382,6 +4502,14 @@ void xbox_FreeThreadStack(uint32_t stack_top)
+@@ -4382,11 +4502,21 @@ void xbox_FreeThreadStack(uint32_t stack_top)
  
  static uint8_t  g_contig_used[CONTIG_PAGES] = { CONTIG_RESERVED };
                                                 /* 1 = page belongs to a block */
@@ -9278,7 +9346,26 @@ index 36739a1..cbc0849 100644
  static uint32_t g_contig_len[CONTIG_PAGES];    /* pages, at a block's first page */
  static uint32_t g_contig_pages_in_use;
  static uint32_t g_contig_high = CONTIG_PAGE;   /* high-water mark, bytes */
-@@ -4438,7 +4566,7 @@ static void contig_take(uint32_t first, uint32_t n)
+ static uint32_t g_contig_first_free = 1;       /* no free page below this */
+ static uint32_t g_contig_allocs, g_contig_frees;
++static uint32_t g_contig_turn[CONTIG_PAGES];   /* times a page was handed out or freed */
++static volatile uint32_t g_contig_turns;       /* changes whenever any of those does */
+ static uint32_t g_contig_peak_pages;
+ static DWORD    g_contig_t0;
+ static volatile LONG g_contig_lock;
+@@ -4430,6 +4560,11 @@ static void contig_take(uint32_t first, uint32_t n)
+ {
+     uint32_t end = (first + n) * CONTIG_PAGE;
+ 
++    uint32_t q;
++
++    for (q = first; q < first + n; q++)
++        g_contig_turn[q]++;
++    g_contig_turns++;
+     memset(&g_contig_used[first], 1, n);
+     g_contig_len[first] = n;
+     g_contig_pages_in_use += n;
+@@ -4438,7 +4573,7 @@ static void contig_take(uint32_t first, uint32_t n)
      if (end > g_contig_high)
          g_contig_high = end;
      while (g_contig_first_free < CONTIG_PAGES
@@ -9287,7 +9374,7 @@ index 36739a1..cbc0849 100644
          g_contig_first_free++;
  }
  
-@@ -4467,9 +4595,39 @@ static int contig_avoid_image(void)
+@@ -4467,9 +4602,39 @@ static int contig_avoid_image(void)
      return on;
  }
  
@@ -9295,7 +9382,8 @@ index 36739a1..cbc0849 100644
 +/* RECOMP_CONTIG_RECLAIM=1 (or RECOMP_HEAP_RECLAIM): freed contiguous memory is
 + * used again. The first alone leaves the general heap as it was. */
 +static int contig_reclaim(void)
-+{
+ {
+-    if (g_contig_used[q])
 +    static int on = -1;
 +    if (on < 0) {
 +        const char *e = getenv("RECOMP_CONTIG_RECLAIM");
@@ -9309,8 +9397,7 @@ index 36739a1..cbc0849 100644
 + * loading screen drawn on one thread while another unloads the level); on the
 + * console the timing hides that, and here untouched contents do. */
 +static DWORD contig_rest_ms(void)
- {
--    if (g_contig_used[q])
++{
 +    static int ms = -1;
 +    if (ms < 0) {
 +        const char *e = getenv("RECOMP_CONTIG_REST_MS");
@@ -9329,7 +9416,7 @@ index 36739a1..cbc0849 100644
          return 0;
      return !(avoid_image && g_xbox_image_hi
               && q >= g_xbox_image_lo / CONTIG_PAGE
-@@ -4480,6 +4638,7 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
+@@ -4480,6 +4645,7 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
                                  uint32_t phys_lo, uint32_t phys_hi)
  {
      uint32_t n, align_pages, lo_page, limit, p, q, pass, result = 0;
@@ -9337,7 +9424,7 @@ index 36739a1..cbc0849 100644
  
      if (alignment < CONTIG_PAGE) alignment = CONTIG_PAGE;
      if (alignment & (alignment - 1)) {            /* round up to a power of 2 */
-@@ -4498,8 +4657,12 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
+@@ -4498,8 +4664,12 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
  
      contig_lock();
      if (lo_page < g_contig_first_free) lo_page = g_contig_first_free;
@@ -9352,7 +9439,7 @@ index 36739a1..cbc0849 100644
          p = (lo_page + align_pages - 1) & ~(align_pages - 1);
          while ((uint64_t)p + n <= limit) {
              /* A request free to go above 16 MB steps over the low reserve. */
-@@ -4508,7 +4671,7 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
+@@ -4508,7 +4678,7 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
                  p = (CONTIG_LOW_RESERVE_END + align_pages - 1) & ~(align_pages - 1);
                  continue;
              }
@@ -9361,7 +9448,7 @@ index 36739a1..cbc0849 100644
                  ;
              if (q == p + n) {
                  contig_take(p, n);
-@@ -4516,7 +4679,7 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
+@@ -4516,7 +4686,7 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
                  break;
              }
              /* Skip the run that stopped us, then realign. */
@@ -9370,7 +9457,7 @@ index 36739a1..cbc0849 100644
              p = (q + align_pages - 1) & ~(align_pages - 1);
          }
      }
-@@ -4526,7 +4689,7 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
+@@ -4526,7 +4696,7 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
      } else {
          uint32_t best = 0, run = 0;
          for (q = 0; q < CONTIG_USABLE; q++) {
@@ -9379,7 +9466,7 @@ index 36739a1..cbc0849 100644
              if (run > best) best = run;
          }
          fprintf(stderr, "  [CONTIG] arena exhausted (%u requested, align %u, "
-@@ -4575,8 +4738,8 @@ void xbox_ContiguousClaim(uint32_t va, uint32_t size)
+@@ -4575,8 +4745,8 @@ void xbox_ContiguousClaim(uint32_t va, uint32_t size)
          return;
      contig_lock();
      for (q = first; q < first + n; q += run) {
@@ -9390,7 +9477,7 @@ index 36739a1..cbc0849 100644
              ;
          contig_take(q, run);
          g_contig_allocs++;
-@@ -4585,7 +4748,7 @@ void xbox_ContiguousClaim(uint32_t va, uint32_t size)
+@@ -4585,7 +4755,7 @@ void xbox_ContiguousClaim(uint32_t va, uint32_t size)
      contig_unlock();
  }
  
@@ -9399,7 +9486,7 @@ index 36739a1..cbc0849 100644
   * window, 0 if this arena never handed it out -- the caller decides whether
   * that is someone else's. */
  int xbox_ContiguousFree(uint32_t va)
-@@ -4596,9 +4759,9 @@ int xbox_ContiguousFree(uint32_t va)
+@@ -4596,9 +4766,9 @@ int xbox_ContiguousFree(uint32_t va)
      if (va < XBOX_CONTIG_BASE
              || (uint64_t)va >= (uint64_t)XBOX_CONTIG_BASE + XBOX_CONTIG_SIZE)
          return 0;
@@ -9411,7 +9498,7 @@ index 36739a1..cbc0849 100644
          return 1;
      first = (va - XBOX_CONTIG_BASE) / CONTIG_PAGE;
  
-@@ -4613,7 +4776,13 @@ int xbox_ContiguousFree(uint32_t va)
+@@ -4613,7 +4783,14 @@ int xbox_ContiguousFree(uint32_t va)
          }
          return 0;
      }
@@ -9421,12 +9508,13 @@ index 36739a1..cbc0849 100644
 +        DWORD now = GetTickCount();
 +        uint32_t q;
 +        for (q = first; q < first + n; q++)
-+            g_contig_freed_at[q] = now;
++            g_contig_freed_at[q] = now, g_contig_turn[q]++;
++        g_contig_turns++;
 +    }
      g_contig_len[first] = 0;
      g_contig_pages_in_use -= n;
      if (first < g_contig_first_free)
-@@ -4636,7 +4805,7 @@ uint32_t xbox_ContiguousBlockSize(uint32_t va)
+@@ -4636,7 +4813,7 @@ uint32_t xbox_ContiguousBlockSize(uint32_t va)
          return 0;
      page = (va - XBOX_CONTIG_BASE) / CONTIG_PAGE;
      contig_lock();
@@ -9435,7 +9523,39 @@ index 36739a1..cbc0849 100644
          first = page;
          while (first > 0 && !g_contig_len[first])
              first--;
-@@ -4742,6 +4911,12 @@ void xbox_PhysNoteRamName(uint32_t va)
+@@ -4647,6 +4824,31 @@ uint32_t xbox_ContiguousBlockSize(uint32_t va)
+     return result;
+ }
+ 
++/* Whether the pages of [va, va + size) changed hands since: a number that is
++ * different after any of them was allocated or freed. size 0: the same for
++ * the whole window, without the lock, to ask first. For a renderer that keeps
++ * its own copy of a surface: once the title has freed the surface, writing the
++ * copy back destroys whatever was loaded there since. */
++uint32_t xbox_ContiguousTurnover(uint32_t va, uint32_t size)
++{
++    uint32_t q, end, sum = 0;
++
++    if (!size)
++        return g_contig_turns;
++    if (va < XBOX_CONTIG_BASE
++            || (uint64_t)va >= (uint64_t)XBOX_CONTIG_BASE + XBOX_CONTIG_SIZE)
++        return 0;
++    q = (va - XBOX_CONTIG_BASE) / CONTIG_PAGE;
++    end = (uint32_t)(((uint64_t)(va - XBOX_CONTIG_BASE) + size + CONTIG_PAGE - 1)
++                     / CONTIG_PAGE);
++    if (end > CONTIG_PAGES) end = CONTIG_PAGES;
++    contig_lock();
++    for (; q < end; q++)
++        sum += g_contig_turn[q];
++    contig_unlock();
++    return sum;
++}
++
+ /* High-water mark of the window: everything below it was, at some point,
+  * memory a MmAllocateContiguousMemory call returned.
+  *
+@@ -4742,6 +4944,12 @@ void xbox_PhysNoteRamName(uint32_t va)
      }
  }
  
@@ -9448,6 +9568,20 @@ index 36739a1..cbc0849 100644
  /* Whether physical byte `pa` is RAM the title named, at byte precision.
   *
   * The page map says a heap page was named; a page is 4 KB and is shared.
+diff --git a/src/kernel/xbox_memory_layout.h b/src/kernel/xbox_memory_layout.h
+index 60f52db..8648606 100644
+--- a/src/kernel/xbox_memory_layout.h
++++ b/src/kernel/xbox_memory_layout.h
+@@ -215,6 +215,9 @@ void xbox_ContiguousClaim(uint32_t va, uint32_t size);
+ int xbox_ContiguousFree(uint32_t va);
+ /* Bytes from va to the end of its block, 0 if va is not allocated. */
+ uint32_t xbox_ContiguousBlockSize(uint32_t va);
++/* A number that changes when any page of the range is allocated or freed
++ * (size 0: any page at all, lock-free). */
++uint32_t xbox_ContiguousTurnover(uint32_t va, uint32_t size);
+ /* High-water mark (never decreases) and current usage, in bytes. */
+ uint32_t xbox_ContiguousAllocatedBytes(void);
+ /* One byte per 4 KB page of the window, nonzero while the page is allocated
 diff --git a/src/platform/win32_compat.c b/src/platform/win32_compat.c
 index deeb2c2..3781bc9 100644
 --- a/src/platform/win32_compat.c
@@ -9610,11 +9744,94 @@ index d3433f0..997fee1 100644
  
  /** Read/write N bytes at a flat Xbox memory address. */
  #define MEM8(addr)   (*(volatile uint8_t  *)XBOX_PTR(addr))
+diff --git a/tests/apu_lifecycle/test_main.c b/tests/apu_lifecycle/test_main.c
+index 67ea977..e39164d 100644
+--- a/tests/apu_lifecycle/test_main.c
++++ b/tests/apu_lifecycle/test_main.c
+@@ -41,6 +41,8 @@ unsigned xa2_underruns(void)   { return 0; }
+ int  xa2_queued_samples(void)  { return 0; }
+ uint64_t xa2_samples_played(void) { return 0; }
+ void xa2_expect_drain(void)    {}
++int  xa2_channels(void)        { return 2; }
++void xa2_set_volume(float v)   { (void)v; }
+ int  xa2_submit_samples(const int16_t *s, int n) { (void)s; (void)n; return 1; }
+ 
+ #define FAKE_RAM   (256u << 10)
+diff --git a/tests/apu_monitor/test_main.c b/tests/apu_monitor/test_main.c
+index 32c110f..f1787ac 100644
+--- a/tests/apu_monitor/test_main.c
++++ b/tests/apu_monitor/test_main.c
+@@ -44,6 +44,8 @@ unsigned xa2_underruns(void) { return 0; }
+ uint64_t xa2_samples_played(void) { return dev_head; }
+ int  xa2_queued_samples(void) { return (int)(dev_tail - dev_head); }
+ void xa2_expect_drain(void)  {}
++int  xa2_channels(void)      { return 2; }
++void xa2_set_volume(float v) { (void)v; }
+ int  xa2_submit_samples(const int16_t *s, int n)
+ {
+     got_calls++;
+diff --git a/tests/memory_regressions/test_main.c b/tests/memory_regressions/test_main.c
+index c79aeff..ff53f02 100644
+--- a/tests/memory_regressions/test_main.c
++++ b/tests/memory_regressions/test_main.c
+@@ -231,8 +231,12 @@ int main(int argc, char **argv)
+         printf("unknown mode '%s'\n", mode);
+         return 2;
+     }
+-    if (reclaim)
++    if (reclaim) {
+         set_env("RECOMP_HEAP_RECLAIM", "1");
++        /* Freed blocks rest for 10 s before they are used again; the checks
++         * ask for them back at once. */
++        set_env("RECOMP_CONTIG_REST_MS", "0");
++    }
+     if (ext)
+         set_env("RECOMP_EXT_VMA", "1");
+     if (avoid)
+diff --git a/tests/nv2a_pb_segment/nv2a_pb_segment_test.c b/tests/nv2a_pb_segment/nv2a_pb_segment_test.c
+index 543f7fb..6d7d15f 100644
+--- a/tests/nv2a_pb_segment/nv2a_pb_segment_test.c
++++ b/tests/nv2a_pb_segment/nv2a_pb_segment_test.c
+@@ -51,6 +51,17 @@ int nv2a_pb_exec_run(uint32_t method, const uint32_t *p, uint32_t n)
+     (void)method; (void)p; (void)n;
+     return 0;
+ }
++/* The bulk paths, declined as well. */
++int nv2a_pb_exec_setup_word(uint32_t method, uint32_t param)
++{
++    (void)method; (void)param;
++    return 0;
++}
++int nv2a_pb_exec_inc_run(uint32_t method, const uint32_t *p, uint32_t n)
++{
++    (void)method; (void)p; (void)n;
++    return 0;
++}
+ void nv2a_pb_exec_report(void) {}
+ void xbox_Nv2aAckBusyBits(void) {}
+ void nv2a_pb_exec_walk_begin(void) {}
 diff --git a/tests/nv2a_pb_walk/nv2a_pb_walk_test.c b/tests/nv2a_pb_walk/nv2a_pb_walk_test.c
-index b7f6bfb..25b4fd8 100644
+index b7f6bfb..33f5230 100644
 --- a/tests/nv2a_pb_walk/nv2a_pb_walk_test.c
 +++ b/tests/nv2a_pb_walk/nv2a_pb_walk_test.c
-@@ -72,6 +72,8 @@ void nv2a_pb_exec_walk_begin(void) {}       /* the flip hold's vblank sample */
+@@ -66,12 +66,25 @@ int nv2a_pb_exec_run(uint32_t method, const uint32_t *p, uint32_t n)
+     s_runs++;
+     return 1;
+ }
++/* The bulk paths, declined as well. */
++int nv2a_pb_exec_setup_word(uint32_t method, uint32_t param)
++{
++    (void)method; (void)param;
++    return 0;
++}
++int nv2a_pb_exec_inc_run(uint32_t method, const uint32_t *p, uint32_t n)
++{
++    (void)method; (void)p; (void)n;
++    return 0;
++}
+ void nv2a_pb_exec_report(void) {}
+ void xbox_Nv2aAckBusyBits(void) {}
+ void nv2a_pb_exec_walk_begin(void) {}       /* the flip hold's vblank sample */
  
  void nv2a_pb_resync(uint32_t get_phys);
  void nv2a_pb_scan(uint32_t put_phys);
@@ -9623,7 +9840,7 @@ index b7f6bfb..25b4fd8 100644
  
  static int s_fail;
  #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); s_fail = 1; } } while (0)
-@@ -269,6 +271,43 @@ int main(void)
+@@ -269,6 +282,43 @@ int main(void)
          expect(n0, 0x0710, 61);
      }
  
@@ -9667,6 +9884,153 @@ index b7f6bfb..25b4fd8 100644
      if (!s_fail)
          printf("nv2a pushbuffer walk: ok\n");
      return s_fail;
+diff --git a/tests/nv2a_vsh/CMakeLists.txt b/tests/nv2a_vsh/CMakeLists.txt
+index dd206dc..ff97630 100644
+--- a/tests/nv2a_vsh/CMakeLists.txt
++++ b/tests/nv2a_vsh/CMakeLists.txt
+@@ -8,7 +8,7 @@ if(NOT WIN32)
+ endif()
+ add_test(NAME nv2a-vsh-epilogue COMMAND nv2a-vsh-test)
+ 
+-# The decoded runner against the field() loop, on random programs.
++# The x86-64 compiler against the interpreter, on random programs.
+ add_executable(nv2a-vsh-decoded-test nv2a_vsh_decoded_test.c)
+ target_include_directories(nv2a-vsh-decoded-test PRIVATE ../../src/kernel)
+ if(MSVC)
+diff --git a/tests/nv2a_vsh/nv2a_vsh_decoded_test.c b/tests/nv2a_vsh/nv2a_vsh_decoded_test.c
+index b52dd7d..da24e89 100644
+--- a/tests/nv2a_vsh/nv2a_vsh_decoded_test.c
++++ b/tests/nv2a_vsh/nv2a_vsh_decoded_test.c
+@@ -1,11 +1,12 @@
+-/* The decoded vertex-program runner against the field() loop it replaces.
++/* The x86-64 vertex-program compiler against the interpreter it stands in for.
+  *
+  * Includes the interpreter itself, so both runners can be called directly:
+  * random programs (every MAC and ILU op, every source mux, swizzles, negates,
+  * a0-relative constants, every output register) on random inputs must give
+- * byte-identical outputs, including after the program, a single instruction
++ * the same bits in every output (any NaN equals any other), including after the program, a single instruction
+  * or the start slot changes between runs. Then both are timed on one
+- * program of typical length; the times are printed, not checked. */
++ * program of typical length; the times are printed, not checked. Where there
++ * is no compiler (not Windows x64) this only checks that programs run. */
+ #include "../../src/kernel/nv2a_vsh_interp.c"
+ 
+ #include <time.h>
+@@ -59,6 +60,24 @@ static void random_inputs(float in[NV2A_VSH_INPUTS][4])
+             in[i][k] = rndf();
+ }
+ 
++/* As the executor does it: prepare after every upload, then run. */
++static int run_compiled(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out)
++{
++    nv2a_vsh_prepare();
++    return nv2a_vsh_run(in, out);
++}
++
++static int same(const Nv2aVshOutput *a, const Nv2aVshOutput *b)
++{
++    const float *x = (const float *)a, *y = (const float *)b;
++    size_t i;
++
++    for (i = 0; i < sizeof *a / sizeof(float); i++)
++        if (memcmp(&x[i], &y[i], sizeof(float)) != 0 && !(x[i] != x[i] && y[i] != y[i]))
++            return 0;
++    return 1;
++}
++
+ static int compare_once(const float in[NV2A_VSH_INPUTS][4], const char *what)
+ {
+     Nv2aVshOutput a, b;
+@@ -66,10 +85,10 @@ static int compare_once(const float in[NV2A_VSH_INPUTS][4], const char *what)
+ 
+     memset(&a, 0xA5, sizeof a);
+     memset(&b, 0xA5, sizeof b);
+-    ra = vsh_run_fields(in, &a);
+-    rb = vsh_run_decoded(in, &b);
+-    if (ra != rb || (ra && memcmp(&a, &b, sizeof a) != 0)) {
+-        printf("FAIL (%s): fields %d pos %g %g %g %g, decoded %d pos %g %g %g %g\n",
++    ra = nv2a_vsh_interp_ref(in, &a);
++    rb = run_compiled(in, &b);
++    if (ra != rb || (ra && !same(&a, &b))) {
++        printf("FAIL (%s): interpreter %d pos %g %g %g %g, compiled %d pos %g %g %g %g\n",
+                what, ra, a.pos[0], a.pos[1], a.pos[2], a.pos[3],
+                rb, b.pos[0], b.pos[1], b.pos[2], b.pos[3]);
+         return 1;
+@@ -106,7 +125,7 @@ int main(void)
+             random_inputs(in);
+             fails += compare_once(in, "random program");
+         }
+-        /* One instruction replaced in place: the decoded copy must follow. */
++        /* One instruction replaced in place: the compiled copy must follow. */
+         {
+             uint32_t w[4];
+             random_ins(w, len == 1);
+@@ -135,6 +154,14 @@ int main(void)
+         random_inputs(in);
+         fails += compare_once(in, "method upload");
+     }
++#ifdef NV_VSH_JIT
++    if (!s_jit_fn) {
++        puts("FAIL: the last program was not compiled");
++        fails++;
++    }
++#else
++    puts("no compiler on this machine: both sides are the interpreter");
++#endif
+     if (fails) {
+         printf("FAIL: %d mismatches\n", fails);
+         return 1;
+@@ -164,18 +191,19 @@ int main(void)
+         t0 = now_s();
+         for (i = 0; i < n; i++) {
+             in[0][0] = (float)(i & 255);
+-            vsh_run_fields(in, &o);
++            nv2a_vsh_interp_ref(in, &o);
+             sink += o.pos[0];
+         }
+         tf = now_s() - t0;
++        nv2a_vsh_prepare();
+         t0 = now_s();
+         for (i = 0; i < n; i++) {
+             in[0][0] = (float)(i & 255);
+-            vsh_run_decoded(in, &o);
++            nv2a_vsh_run(in, &o);
+             sink += o.pos[0];
+         }
+         td = now_s() - t0;
+-        printf("24-instruction program: field() loop %.1f ns/vertex, decoded %.1f ns/vertex (%.2fx)\n",
++        printf("24-instruction program: interpreter %.1f ns/vertex, compiled %.1f ns/vertex (%.2fx)\n",
+                tf * 1e9 / n, td * 1e9 / n, tf / td);
+         (void)sink;
+     }
+diff --git a/tests/xaudio2/test_main.c b/tests/xaudio2/test_main.c
+index d4583c7..9930e86 100644
+--- a/tests/xaudio2/test_main.c
++++ b/tests/xaudio2/test_main.c
+@@ -61,6 +61,14 @@ static void STDMETHODCALLTYPE destroy_master(IXAudio2MasteringVoice *voice)
+     master_destroys++;
+ }
+ 
++static HRESULT STDMETHODCALLTYPE set_volume(IXAudio2MasteringVoice *voice, float volume, UINT32 set)
++{
++    (void)set;
++    CHECK(voice == &master);
++    CHECK(volume >= 0.0f && volume <= 1.0f);
++    return S_OK;
++}
++
+ static void STDMETHODCALLTYPE destroy_source(IXAudio2SourceVoice *voice)
+ {
+     CHECK(voice == &source);
+@@ -159,6 +167,7 @@ static void check_init_failures(HRESULT com_hr)
+ int main(void)
+ {
+     master_vtable.DestroyVoice = destroy_master;
++    master_vtable.SetVolume = set_volume;
+     source_vtable.DestroyVoice = destroy_source;
+     master.lpVtbl = &master_vtable;
+     source.lpVtbl = &source_vtable;
 diff --git a/tools/recomp/translator.py b/tools/recomp/translator.py
 index b4664f6..463ea84 100644
 --- a/tools/recomp/translator.py

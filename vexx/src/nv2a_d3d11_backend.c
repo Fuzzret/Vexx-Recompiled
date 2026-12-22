@@ -130,7 +130,7 @@ typedef struct {
     int res_scale;      /* 1..4: internal resolution multiplier */
     int filter;         /* FILT_* */
     int vsync;          /* 0/1 */
-    int fps_cap;        /* 0 = uncapped, else 30/60/120 */
+    int fps_cap;        /* 0 = uncapped, else frames a second */
     int fullscreen;     /* 0/1 (borderless) */
     int window_scale;   /* 1..4: windowed client size = 640x480 * this */
     int aspect;         /* ASPECT_* */
@@ -412,9 +412,110 @@ static ID3DBlob *compile_src(const char *src, size_t len, const char *entry, con
     return code;
 }
 
+/* ---- compiled shaders kept between runs ----
+ *
+ * The compiler takes tens of milliseconds a shader, and it runs when an effect
+ * is first drawn: a visible hitch, the same ones again in every session. The
+ * results are kept in vexx_shaders.bin beside the settings: a header, then one
+ * record after another, found by a hash of the shader's text, entry point and
+ * model. A changed generator gives other text, so old records are only unused.
+ * A file that makes no sense is started afresh; deleting it is harmless. */
+#define SHC_MAGIC 0x31435356u          /* "VSC1" */
+#define SHC_MAX   (16u << 20)
+typedef struct { uint64_t hash; uint32_t len, sum; } ShcRecord;
+static uint8_t *s_shc;                 /* the file as it was at the start */
+static size_t   s_shc_len;
+static char     s_shc_path[MAX_PATH];
+static int      s_shc_hits, s_shc_built;
+
+static uint64_t shc_hash(uint64_t h, const void *p, size_t n)
+{
+    const uint8_t *b = (const uint8_t *)p;
+    while (n--) h = (h ^ *b++) * 1099511628211ull;
+    return h;
+}
+
+static void shc_open(void)
+{
+    static const uint32_t magic = SHC_MAGIC;
+    const char *e = getenv("VEXX_SHADER_CACHE");
+    size_t at = 4, n;
+    char *slash;
+    FILE *f;
+
+    if (e && e[0] == '0') return;
+    snprintf(s_shc_path, sizeof s_shc_path, "%s", s_ini);
+    slash = strrchr(s_shc_path, '\\');
+    n = slash ? (size_t)(slash + 1 - s_shc_path) : 0;
+    if (n + 17 > sizeof s_shc_path) { s_shc_path[0] = 0; return; }
+    strcpy(s_shc_path + n, "vexx_shaders.bin");
+    f = fopen(s_shc_path, "rb");
+    if (f) {
+        s_shc = (uint8_t *)malloc(SHC_MAX);
+        if (s_shc) s_shc_len = fread(s_shc, 1, SHC_MAX, f);
+        fclose(f);
+        if (s_shc && s_shc_len >= 4 && s_shc_len < SHC_MAX && !memcmp(s_shc, &magic, 4)) {
+            while (at < s_shc_len) {
+                ShcRecord r;
+                if (s_shc_len - at < sizeof r) break;
+                memcpy(&r, s_shc + at, sizeof r);
+                if (!r.len || r.len > s_shc_len - at - sizeof r
+                    || r.sum != (uint32_t)shc_hash(r.hash, s_shc + at + sizeof r, r.len)) break;
+                at += sizeof r + r.len;
+            }
+            if (at == s_shc_len) return;
+        }
+        fprintf(stderr, "[GPU11] vexx_shaders.bin is damaged or full: starting a new one\n");
+    }
+    s_shc_len = 0;
+    f = fopen(s_shc_path, "wb");
+    if (!f) { s_shc_path[0] = 0; return; }      /* a folder we may not write to */
+    fwrite(&magic, 4, 1, f);
+    fclose(f);
+}
+
+static ID3DBlob *compile_kept(const char *src, size_t len, const char *entry, const char *target)
+{
+    ShcRecord r;
+    ID3DBlob *b = NULL;
+    size_t at;
+    uint64_t h = 14695981039346656037ull;
+
+    h = shc_hash(h, target, strlen(target) + 1);
+    h = shc_hash(h, entry, strlen(entry) + 1);
+    h = shc_hash(h, src, len);
+    for (at = 4; at + sizeof r <= s_shc_len; at += sizeof r + r.len) {
+        memcpy(&r, s_shc + at, sizeof r);
+        if (r.hash == h && SUCCEEDED(D3DCreateBlob(r.len, &b))) {
+            memcpy(ID3D10Blob_GetBufferPointer(b), s_shc + at + sizeof r, r.len);
+            s_shc_hits++;
+            return b;
+        }
+    }
+    b = compile_src(src, len, entry, target);
+    if (b && s_shc_path[0]) {
+        size_t n = ID3D10Blob_GetBufferSize(b);
+        uint8_t *rec = (uint8_t *)malloc(sizeof r + n);
+        FILE *f = rec ? fopen(s_shc_path, "ab") : NULL;
+        if (f) {                        /* one write: a second copy may be running */
+            r.hash = h;
+            r.len = (uint32_t)n;
+            memcpy(rec + sizeof r, ID3D10Blob_GetBufferPointer(b), n);
+            r.sum = (uint32_t)shc_hash(h, rec + sizeof r, n);
+            memcpy(rec, &r, sizeof r);
+            setvbuf(f, NULL, _IONBF, 0);
+            fwrite(rec, 1, sizeof r + n, f);
+            fclose(f);
+        }
+        free(rec);
+    }
+    s_shc_built++;
+    return b;
+}
+
 static ID3DBlob *compile(const char *entry, const char *target)
 {
-    return compile_src(k_hlsl, sizeof(k_hlsl) - 1, entry, target);
+    return compile_kept(k_hlsl, sizeof(k_hlsl) - 1, entry, target);
 }
 
 static int device_setup(void);
@@ -479,6 +580,7 @@ static int device_setup(void)
 
     s_vs_target = got >= D3D_FEATURE_LEVEL_11_0 ? "vs_5_0" : "vs_4_0";
     s_ps_target = got >= D3D_FEATURE_LEVEL_11_0 ? "ps_5_0" : "ps_4_0";
+    shc_open();
     vsb = compile("vs_main", s_vs_target);
     psb = compile("ps_main", s_ps_target);
     if (!vsb || !psb) { s_failed = 1; return 0; }
@@ -600,6 +702,35 @@ static void blit(ID3D11ShaderResourceView *src, ID3D11RenderTargetView *dst,
     ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 1, &none);
 }
 
+extern uint32_t xbox_ContiguousTurnover(uint32_t va, uint32_t size);
+
+/* ---- surfaces the title has freed ---- */
+
+/* A target or depth buffer stands for guest memory, and the title frees that
+ * memory when it leaves a level. Kept past that, a dirty one was read back
+ * over whatever had been loaded there since (a 256 x 256 picture across the
+ * next level's texture records: crashes and wrong textures), and could be
+ * sampled in place of a new texture at the same address. So each remembers
+ * how often its pages had changed hands when it was made. */
+typedef struct { uint32_t all, own; } Owner;
+
+static uint32_t owner_bytes(uint32_t pitch, uint32_t h) { return pitch && h ? pitch * h : 1; }
+
+static void owner_note(Owner *o, uint32_t va, uint32_t bytes)
+{
+    o->all = xbox_ContiguousTurnover(0, 0);     /* first: a change in between is looked at again */
+    o->own = xbox_ContiguousTurnover(va, bytes);
+}
+
+static int owner_gone(Owner *o, uint32_t va, uint32_t bytes)
+{
+    uint32_t all = xbox_ContiguousTurnover(0, 0);
+    if (all == o->all) return 0;
+    if (xbox_ContiguousTurnover(va, bytes) != o->own) return 1;
+    o->all = all;
+    return 0;
+}
+
 /* ---- render targets (one per guest colour surface) -------------------- */
 
 /* A guest surface is w x h pixels; its render target is rw x rh = w x h times
@@ -621,6 +752,7 @@ typedef struct {
     int                       ms_dirty;
     int                       dirty;
     uint64_t                  last_used, drawn_frame;
+    Owner                     owner;
 } Target;
 
 typedef struct {
@@ -630,6 +762,7 @@ typedef struct {
     ID3D11DepthStencilView   *dsv;
     ID3D11ShaderResourceView *srv;         /* depth, for shadow maps */
     uint64_t                  last_used;
+    Owner                     owner;
 } Depth;
 
 #define MAX_TARGETS 12
@@ -649,6 +782,26 @@ static void target_release(Target *t)
     if (t->resolve) ID3D11Texture2D_Release(t->resolve);
     if (t->staging) ID3D11Texture2D_Release(t->staging);
     memset(t, 0, sizeof *t);
+}
+
+static void depth_release(Depth *d)
+{
+    if (d->dsv) ID3D11DepthStencilView_Release(d->dsv);
+    if (d->srv) ID3D11ShaderResourceView_Release(d->srv);
+    if (d->tex) ID3D11Texture2D_Release(d->tex);
+    memset(d, 0, sizeof *d);
+}
+
+/* Let go of what the title has freed. Only where no Target or Depth is held. */
+static void drop_freed(void)
+{
+    int i;
+    for (i = 0; i < MAX_TARGETS; i++)
+        if (s_tg[i].tex && owner_gone(&s_tg[i].owner, s_tg[i].va, owner_bytes(s_tg[i].pitch, s_tg[i].h)))
+            target_release(&s_tg[i]);
+    for (i = 0; i < MAX_DEPTHS; i++)
+        if (s_dp[i].tex && owner_gone(&s_dp[i].owner, s_dp[i].va, owner_bytes(s_dp[i].gw * 2, s_dp[i].gh)))
+            depth_release(&s_dp[i]);
 }
 
 static void readback(Target *t);
@@ -755,6 +908,7 @@ static Target *target_for(const Nv2aSurface *s)
         return NULL;
     }
     while (sc > 1 && (w * sc > 8192 || h * sc > 8192)) sc--;
+    drop_freed();
     for (i = 0; i < MAX_TARGETS; i++) {
         t = &s_tg[i];
         if (t->tex && t->va == s->color_va && t->w == w && t->h == h && t->bpp == bpp
@@ -829,6 +983,7 @@ static Target *target_for(const Nv2aSurface *s)
     }
     victim->last_used = ++s_use_clock;
     victim->dirty = 0;
+    owner_note(&victim->owner, victim->va, owner_bytes(victim->pitch, h));
     target_seed(victim);
     return victim;
 }
@@ -852,12 +1007,7 @@ static ID3D11DepthStencilView *depth_for(uint32_t zeta_va, const Target *t)
         if (!d->tex) { victim = d; break; }
         if (!victim || d->last_used < victim->last_used) victim = d;
     }
-    if (victim->tex) {
-        ID3D11DepthStencilView_Release(victim->dsv);
-        if (victim->srv) ID3D11ShaderResourceView_Release(victim->srv);
-        ID3D11Texture2D_Release(victim->tex);
-        memset(victim, 0, sizeof *victim);
-    }
+    if (victim->tex) depth_release(victim);
     {
         D3D11_TEXTURE2D_DESC td;
         D3D11_DEPTH_STENCIL_VIEW_DESC dd;
@@ -894,6 +1044,7 @@ static ID3D11DepthStencilView *depth_for(uint32_t zeta_va, const Target *t)
     }
     victim->va = zeta_va; victim->w = w; victim->h = h;
     victim->gw = t->w; victim->gh = t->h; victim->samples = t->samples;
+    owner_note(&victim->owner, zeta_va, owner_bytes(t->w * 2, t->h));    /* 16 bits at least */
     victim->last_used = ++s_use_clock;
     return victim->dsv;
 }
@@ -920,6 +1071,10 @@ static void readback(Target *t)
     uint32_t x, y;
     double t0 = now_ms();
 
+    if (owner_gone(&t->owner, t->va, owner_bytes(t->pitch, t->h))) {
+        t->dirty = 0;                   /* not its memory any more */
+        return;
+    }
     target_read(t);
     if (t->resolve) {
         blit(t->srv, t->resolve_rtv, 0, 0, (float)t->w, (float)t->h, 0, NULL);
@@ -962,11 +1117,7 @@ static void targets_flush(void)
         target_release(&s_tg[i]);
     }
     for (i = 0; i < MAX_DEPTHS; i++) {
-        if (!s_dp[i].tex) continue;
-        ID3D11DepthStencilView_Release(s_dp[i].dsv);
-        if (s_dp[i].srv) ID3D11ShaderResourceView_Release(s_dp[i].srv);
-        ID3D11Texture2D_Release(s_dp[i].tex);
-        memset(&s_dp[i], 0, sizeof s_dp[i]);
+        if (s_dp[i].tex) depth_release(&s_dp[i]);
     }
 }
 
@@ -1876,9 +2027,11 @@ static void levels_load(void)
         if (e - p < 5 || (size_t)(e - p) >= sizeof s_lv[0].path || _stricmp(e - 4, ".atr")) continue;
         _strlwr(p);
         /* The six worlds: not the menus and HUD pieces, the two-player games
-         * (they need their match set up), cutscene stages or PS2 leftovers. */
+         * (they need their match set up), cutscene stages or PS2 leftovers,
+         * nor training_level_portal, a joining piece that is black alone. */
         if (!(w = strstr(p, "\\world")) || w[6] < '1' || w[6] > '6' || strstr(p, "ps2")
-            || strstr(p, "_bak") || strstr(p, "gate_cinema") || strstr(p, "gate_beta")) continue;
+            || strstr(p, "_bak") || strstr(p, "gate_cinema") || strstr(p, "gate_beta")
+            || strstr(p, "training_level_portal")) continue;
         base = strrchr(p, '\\') + 1;
         snprintf(s_lv[s_lv_count].path, sizeof s_lv[0].path, "%s", p);
         snprintf(s_lv[s_lv_count].name, sizeof s_lv[0].name, "World %c   %.*s", w[6],
@@ -2031,10 +2184,23 @@ static void win_set_fullscreen(int on)
     s_resize_pending = 1;
 }
 
+static int display_hz(void);
+
+/* The caps the menu steps through, in order: the usual ones, and half the
+ * display's rate where that is above 60. 60 on a 144 Hz display shows frames for
+ * two refreshes and three by turns; 72 is even. */
+static int cap_list(int caps[5])
+{
+    int half = (display_hz() + 1) / 2, n = 0;
+    caps[n++] = 0; caps[n++] = 30; caps[n++] = 60;
+    if (half > 61 && half < 119) caps[n++] = half;
+    caps[n++] = 120;
+    return n;
+}
+
 static void menu_change(int item, int dir)
 {
-    static const int caps[] = { 0, 30, 60, 120 };
-    int i;
+    int caps[5], i, n;
     switch (item) {
     case M_RES:
         s_set.res_scale = (s_set.res_scale - 1 + 4 + dir) % 4 + 1;
@@ -2052,9 +2218,10 @@ static void menu_change(int item, int dir)
         s_set.vsync = !s_set.vsync;
         break;
     case M_FPS:
-        for (i = 0; i < 4 && caps[i] != s_set.fps_cap; i++) {}
-        if (i == 4) i = 2;
-        s_set.fps_cap = caps[(i + 4 + dir) % 4];
+        n = cap_list(caps);
+        for (i = 0; i < n && caps[i] != s_set.fps_cap; i++) {}
+        if (i == n) i = 2;
+        s_set.fps_cap = caps[(i + n + dir) % n];
         s_next_frame.QuadPart = 0;
         break;
     case M_FULL:
@@ -2086,7 +2253,7 @@ static void menu_change(int item, int dir)
 static void menu_line(int item, char *buf, size_t n)
 {
     static const char *const fnames[FILT_COUNT] = { "Point (sharp)", "Bilinear", "Anisotropic 4x", "Anisotropic 16x" };
-    char cap[16];
+    char cap[48];
     switch (item) {
     case M_RES:    snprintf(buf, n, "Resolution scale   < %dx  (%dx%d) >", s_set.res_scale,
                             640 * s_set.res_scale, 480 * s_set.res_scale); break;
@@ -2097,7 +2264,8 @@ static void menu_line(int item, char *buf, size_t n)
     case M_FILTER: snprintf(buf, n, "Texture filtering  < %s >", fnames[s_set.filter]); break;
     case M_VSYNC:  snprintf(buf, n, "VSync              < %s >", s_set.vsync ? "On" : "Off"); break;
     case M_FPS:
-        if (s_set.fps_cap) snprintf(cap, sizeof cap, "%d fps", s_set.fps_cap);
+        if (s_set.fps_cap) snprintf(cap, sizeof cap, "%d fps%s", s_set.fps_cap,
+                                    s_set.fps_cap > 60 && s_set.fps_cap == (display_hz() + 1) / 2 ? ", even on this display" : "");
         else snprintf(cap, sizeof cap, "Uncapped");
         snprintf(buf, n, "Frame rate cap     < %s >", cap); break;
     case M_FULL:   snprintf(buf, n, "Display mode       < %s >", s_set.fullscreen ? "Fullscreen" : "Windowed"); break;
@@ -2687,23 +2855,90 @@ static int display_hz(void)
     return hz;
 }
 
+/* Presents that wait for a display that is not refreshing.
+ *
+ * With the monitor asleep or the PC locked, Present(1) blocks for about 250 ms,
+ * and the game crawled at 4 frames a second with its sound starved. After
+ * three such waits in a row the timer paces the frames instead, and VSync is
+ * tried again now and then: one long wait says the display is still off.
+ * The first few presents of a try only fill the empty queue and return at once,
+ * so it takes several quick ones to say that it is back. */
+#define BLIND_WAIT_MS  100.0
+#define BLIND_RETRY_MS 20000        /* a try costs about half a second */
+static int s_blind;                    /* pacing without the display */
+
+/* Refreshes each frame stays up, when that alone gives the wanted rate: 1 with
+ * no cap or one at the display's rate, 2 for 30 on 60 Hz, 60 on 120 Hz or 72 on
+ * 144 Hz, up to the 4 that Present takes. 0: the rate does not divide (60 on
+ * 144 Hz), so the timer paces and frames stay up for unequal times. A display
+ * said to be 143 or 59 Hz is a rounded-down 143.9 or 59.9. */
+static int vsync_interval(void)
+{
+    int hz, k, off;
+    if (!s_set.vsync || s_blind) return 0;
+    if (s_set.fps_cap <= 0) return 1;
+    hz = display_hz();
+    if (!hz) return 0;
+    if (s_set.fps_cap >= hz - 1) return 1;
+    k = (hz + s_set.fps_cap / 2) / s_set.fps_cap;
+    off = hz - k * s_set.fps_cap;
+    return k <= 4 && off >= -k && off <= 1 ? k : 0;
+}
+
+static void present_chain(void)
+{
+    static ULONGLONG retry;
+    static int slow, quick;
+    LARGE_INTEGER a, b;
+    int wait = s_set.vsync && (!s_blind || GetTickCount64() >= retry);
+    int every = vsync_interval();
+
+    QueryPerformanceCounter(&a);
+    IDXGISwapChain_Present(s_chain, wait ? (every ? every : 1) : 0, 0);
+    if (!s_set.vsync) { s_blind = slow = 0; return; }
+    if (!wait) return;
+    QueryPerformanceCounter(&b);
+    if ((double)(b.QuadPart - a.QuadPart) * 1000.0 / (double)s_qpf.QuadPart < BLIND_WAIT_MS) {
+        if (s_blind && ++quick < 8) return;
+        if (s_blind) fprintf(stderr, "[GPU11] the display is back: VSync again\n");
+        s_blind = slow = quick = 0;
+        return;
+    }
+    if (!s_blind && ++slow < 3) return;
+    if (!s_blind) fprintf(stderr, "[GPU11] the display is not refreshing (asleep or locked): timer pacing\n");
+    s_blind = 1;
+    quick = 0;
+    retry = GetTickCount64() + BLIND_RETRY_MS;
+}
+
+/* Windows does not count a gamepad as someone being there, so the screen went
+ * to sleep in the middle of play. Says so while ours is the active window. */
+static void keep_display_awake(void)
+{
+    static ULONGLONG next;
+    ULONGLONG now = GetTickCount64();
+    if (now < next) return;
+    next = now + 20000;
+    if (s_hwnd && GetForegroundWindow() == s_hwnd)
+        SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+}
+
 static void frame_cap(void)
 {
     LARGE_INTEGER now;
     LONGLONG period;
-    if (s_set.fps_cap <= 0) return;
+    int cap = s_set.fps_cap;
+    if (s_blind && (cap <= 0 || cap > 60)) cap = 60;
+    if (cap <= 0) return;
     /* With VSync on, Present already waits for the display. A software cap
      * at or above the refresh rate (the default: 60 on a 60 Hz screen) then
      * runs a second clock against it: the two drift, and every so often
      * the sleep pushes a frame past a vblank and it is shown twice, which
-     * is visible as a regular stutter. Let VSync alone pace those frames;
-     * a cap below the refresh rate (30 on 60 Hz, 60 on 144 Hz) still
-     * applies. */
-    if (s_set.vsync) {
-        int hz = display_hz();
-        if (hz && s_set.fps_cap >= hz - 1) { s_next_frame.QuadPart = 0; return; }
-    }
-    period = s_qpf.QuadPart / s_set.fps_cap;
+     * is visible as a regular stutter. Let VSync alone pace those frames,
+     * and those of a cap that divides the refresh rate; any other cap (60 on
+     * 144 Hz) is the timer's. */
+    if (vsync_interval()) { s_next_frame.QuadPart = 0; return; }
+    period = s_qpf.QuadPart / cap;
     QueryPerformanceCounter(&now);
     if (!s_next_frame.QuadPart || now.QuadPart - s_next_frame.QuadPart > period * 4)
         s_next_frame.QuadPart = now.QuadPart;
@@ -2744,8 +2979,9 @@ static void present(void)
         if (ow > (float)s_bbw - 32) { ui *= ((float)s_bbw - 32) / ow; ow = OV_W * ui; oh = OV_H * ui; }
         blit(s_ov_srv, s_bb_rtv, x + 16.0f, y + 16.0f, ow, oh, 0, s_blend_alpha);
     }
-    IDXGISwapChain_Present(s_chain, s_set.vsync ? 1 : 0, 0);
+    present_chain();
     frame_cap();
+    keep_display_awake();
 }
 
 /* ---- the three callbacks ---------------------------------------------- */
@@ -2907,7 +3143,8 @@ typedef struct {
 } RcConsts;
 
 #define RC_KEY_WORDS 40
-#define RC_CACHE     256
+#define RC_CACHE     1024               /* a tour of every level makes some 300 */
+#define RC_HASH      4096               /* a power of two, well above RC_CACHE */
 
 typedef struct {
     uint32_t           key[RC_KEY_WORDS];
@@ -2921,6 +3158,7 @@ typedef struct {
 
 static RcShader            s_rcs[RC_CACHE];
 static int                 s_nrcs;
+static uint16_t s_rc_slot[RC_HASH];      /* hash of a key -> index + 1; open addressing */
 static ID3D11VertexShader *s_rc_vs;
 static ID3D11InputLayout  *s_rc_layout;
 static ID3D11Buffer       *s_rc_cb, *s_rc_vb;
@@ -3144,7 +3382,7 @@ static int rc_init(void)
     s_rc_state = -1;
     if (e && e[0] == '0') return 0;
     s_rc_stage3 = !((e = getenv("VEXX_GPU_RC_T3")) && e[0] == '0');
-    vsb = compile_src(k_rc_prelude, sizeof(k_rc_prelude) - 1, "vs_rc", s_vs_target);
+    vsb = compile_kept(k_rc_prelude, sizeof(k_rc_prelude) - 1, "vs_rc", s_vs_target);
     if (!vsb) return 0;
     ID3D11Device_CreateVertexShader(s_dev, ID3D10Blob_GetBufferPointer(vsb),
                                     ID3D10Blob_GetBufferSize(vsb), NULL, &s_rc_vs);
@@ -3168,7 +3406,9 @@ static ID3D11PixelShader *rc_shader(const Nv2aBatch *b, uint32_t bound)
 {
     const Nv2aCombiner *rc = b->rc;
     uint32_t key[RC_KEY_WORDS], n = rc->control & 0xFF, s, clip = 0, mode, bump = 0;
-    int k = 0, i, st;
+    int k = 0, i, st, built;
+    uint32_t h, h0;
+    double t0;
     RcShader *e;
     ID3DBlob *psb;
 
@@ -3187,26 +3427,37 @@ static ID3D11PixelShader *rc_shader(const Nv2aBatch *b, uint32_t bound)
         key[k++] = rc->color_icw[s]; key[k++] = rc->alpha_icw[s];
         key[k++] = rc->color_ocw[s]; key[k++] = rc->alpha_ocw[s];
     }
-    for (i = 0; i < s_nrcs; i++)
-        if (!memcmp(s_rcs[i].key, key, sizeof key))
-            return s_rcs[i].ps;
-    if (s_nrcs == RC_CACHE) {           /* full: recycle the oldest */
-        if (s_rcs[0].ps) ID3D11PixelShader_Release(s_rcs[0].ps);
-        memmove(&s_rcs[0], &s_rcs[1], sizeof(s_rcs[0]) * (RC_CACHE - 1));
-        s_nrcs--;
+    for (h = 2166136261u, i = 0; i < k; i++) h = (h ^ key[i]) * 16777619u;
+    h ^= h >> 15;
+    for (h0 = h;; h++) {
+        i = s_rc_slot[h & (RC_HASH - 1)];
+        if (!i) break;
+        if (!memcmp(s_rcs[i - 1].key, key, sizeof key))
+            return s_rcs[i - 1].ps;
+    }
+    if (s_nrcs == RC_CACHE) {           /* full: start over, from the kept shaders */
+        for (i = 0; i < s_nrcs; i++)
+            if (s_rcs[i].ps) ID3D11PixelShader_Release(s_rcs[i].ps);
+        memset(s_rc_slot, 0, sizeof s_rc_slot);
+        s_nrcs = 0;
+        h = h0;
     }
     e = &s_rcs[s_nrcs++];
+    s_rc_slot[h & (RC_HASH - 1)] = (uint16_t)s_nrcs;
     memcpy(e->key, key, sizeof key);
     e->ps = NULL;
     rc_source(rc, bound, clip, b->bump_input);
-    psb = compile_src(s_src, s_srclen, "ps_rc", s_ps_target);
+    t0 = now_ms();
+    built = s_shc_built;
+    psb = compile_kept(s_src, s_srclen, "ps_rc", s_ps_target);
     if (psb) {
         ID3D11Device_CreatePixelShader(s_dev, ID3D10Blob_GetBufferPointer(psb),
                                        ID3D10Blob_GetBufferSize(psb), NULL, &e->ps);
         ID3D10Blob_Release(psb);
     }
-    fprintf(stderr, "[GPU11] combiner program %d: %u stages, textures %05X%s\n",
-            s_nrcs, n, rc->stage_program, e->ps ? "" : " FAILED");
+    if (built != s_shc_built || !e->ps)
+        fprintf(stderr, "[GPU11] combiner program %d: %u stages, textures %05X, %.0f ms%s\n",
+                s_nrcs, n, rc->stage_program, now_ms() - t0, e->ps ? "" : " FAILED");
     return e->ps;
 }
 

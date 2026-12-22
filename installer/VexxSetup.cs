@@ -306,7 +306,7 @@ static class Program
         List<string> files = new List<string>(File.ReadAllLines(Path.Combine(dir, Manifest)));
         files.RemoveAt(0);
         // What the game writes beside itself. Saves are elsewhere and stay.
-        files.AddRange(new string[] { "vexx_settings.ini", "vexx_log.txt", "xbox_kernel.log", Manifest });
+        files.AddRange(new string[] { "vexx_settings.ini", "vexx_shaders.bin", "vexx_log.txt", "vexx_log_previous.txt", "xbox_kernel.log", Manifest });
         RemoveFiles(dir, files);
         DropLink(StartLink, dir);
         DropLink(DesktopLink, dir);

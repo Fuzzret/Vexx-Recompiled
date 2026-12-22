@@ -1,43 +1,50 @@
-# Recommendations (night of 2026-12-21 to 22)
+# Recommendations (2026-12-22)
 
 ## Needs you
 
-1. **Try it on the R36S.** This decides everything else about its speed.
-   Build with `r36s/build.sh` (needs Docker), play five minutes, and keep
-   `ports/vexx/log.txt`. Then again with `quality=speed`. If that is barely
-   faster, the processor is the limit; if much faster, the graphics chip is.
-2. **Try a real controller on Windows:** button remapping and rumble are
-   written but have never been used with one.
-3. **Play a long session** (an hour or more, through many levels). Two rare
-   faults were seen once each on a build that has since changed; see "Black
-   screen after Quit to Menu" in `status.md`. If anything goes wrong, keep
-   `vexx_stderr.txt`.
-4. **Keep VSync on** in normal play. The rare faults so far were seen with it
-   off.
+1. **Release the fix for crashes after level changes.** v0.1.0-beta.2 has the
+   fault; see `status.md`. The installer built from this work was installed from
+   a test disc image and passed the level tour.
+2. **Play a long session** (an hour or more, through many levels and doors). If
+   anything goes wrong, keep `vexx_log.txt` and `vexx_log_previous.txt`.
+3. **Try it on the R36S.** Build with `r36s/build.sh` (needs Docker), play five
+   minutes, keep `ports/vexx/log.txt`, then again with `quality=speed`.
+4. **Try a real controller on Windows:** button remapping and rumble have never
+   been used with one.
+5. **On a lit 144 Hz display, try the 72 fps cap** (F10) and say whether it is
+   smoother than 60.
 
 ## Before a release
 
-- Run `r36s/build.sh` once from a clean checkout. It and `Vexx.sh` were changed
-  and only checked for syntax. Scripts 02 and 03 were run from a clean clone on
-  2026-12-22: the same code as the known-good `gen_opt`, and the game starts.
-- Keep to the v0.16 translator, which script 02 and the installer both use. The
-  v0.19 output is untested and the Microsoft compiler gets stuck on it.
-- Try `VexxSetup.exe` with a real disc dump and on a PC without developer tools.
-  So far it has run on one PC, with an image rebuilt from the extracted files.
-- Look at widescreen `stretch` and the split-screen minigames.
+- Rebuild the installer and install from it once, after any further change.
+- Run `py -3 tools/level_tour.py`, once as it is and once with
+  `--set vsync=0 --set fps_cap=0 --secs 2 --rounds 3`. The second hops quickly
+  and is what found the level-change crash.
+- Run `r36s/build.sh` once from a clean checkout.
+- Keep to the v0.16 translator. The v0.19 output is untested and the Microsoft
+  compiler gets stuck on it.
+- Try `VexxSetup.exe` with a real disc dump on a PC without developer tools.
 
 ## Worth doing next
 
 | What | Why |
 |---|---|
+| Offer the memory and vertex-compiler fixes to XboxRecomp upstream | Other games will meet them |
 | Widescreen and key remapping on Linux | Windows only today |
 | Cache built shaders on the R36S | Avoids a hitch the first time an effect appears |
-| Compressed 16-bit textures on the R36S | Less memory traffic, if the graphics chip is the limit |
-| Repair `tests/nv2a_vsh` | It has not linked since the v0.19 update |
-| Offer the memory fix to XboxRecomp upstream | Any game that frees GPU memory at level changes runs out the same way |
+| Build new effect shaders off the drawing thread | A first appearance still costs 15 to 60 ms |
+| Stop the game thread spinning while it waits for the graphics card | Frees a core; seen in `sub_00191DD0` on a busy PC |
+| Compressed 16-bit textures on the R36S | Less memory traffic |
+
+## Feature ideas
+
+- A "copy log for a bug report" item in the F10 menu.
+- A level select that names levels as the game does, not by file.
+- Screenshots in the README. Some PNGs lie loose in the project folder; keep or
+  delete them.
 
 ## Known limits
 
-- `w6_minigame_fighthar` crashes when started directly; it expects a match set
-  up from the menu, which has not been tried.
+- `w6_minigame_fighthar` started directly shows an arena with nothing to play;
+  see `status.md`.
 - Level select works only once a saved or new game is running.

@@ -527,6 +527,35 @@ static int device_init(void)
     return 1;
 }
 
+extern uint32_t xbox_ContiguousTurnover(uint32_t va, uint32_t size);
+
+/* ---- surfaces the title has freed ---- */
+
+/* A target or depth buffer stands for guest memory, and the title frees that
+ * memory when it leaves a level. Kept past that, a dirty one was read back
+ * over whatever had been loaded there since (a 256 x 256 picture across the
+ * next level's texture records: crashes and wrong textures), and could be
+ * sampled in place of a new texture at the same address. So each remembers
+ * how often its pages had changed hands when it was made. */
+typedef struct { uint32_t all, own; } Owner;
+
+static uint32_t owner_bytes(uint32_t pitch, uint32_t h) { return pitch && h ? pitch * h : 1; }
+
+static void owner_note(Owner *o, uint32_t va, uint32_t bytes)
+{
+    o->all = xbox_ContiguousTurnover(0, 0);     /* first: a change in between is looked at again */
+    o->own = xbox_ContiguousTurnover(va, bytes);
+}
+
+static int owner_gone(Owner *o, uint32_t va, uint32_t bytes)
+{
+    uint32_t all = xbox_ContiguousTurnover(0, 0);
+    if (all == o->all) return 0;
+    if (xbox_ContiguousTurnover(va, bytes) != o->own) return 1;
+    o->all = all;
+    return 0;
+}
+
 /* ---- render targets ----------------------------------------------------- */
 
 typedef struct {
@@ -537,6 +566,7 @@ typedef struct {
     GLuint   attached_depth;      /* depth texture currently on fbo */
     int      dirty;
     uint64_t last_used, drawn_frame;
+    Owner    owner;
 } Target;
 
 typedef struct {
@@ -544,6 +574,7 @@ typedef struct {
     uint32_t gw, gh;              /* guest size */
     GLuint   rb;                  /* a texture: shadow maps are sampled */
     uint64_t last_used, cleared;  /* cleared: frame */
+    Owner    owner;
 } Depth;
 
 #define MAX_TARGETS 12
@@ -601,6 +632,30 @@ static void target_release(Target *t)
     memset(t, 0, sizeof *t);
 }
 
+static void depth_release(Depth *d)
+{
+    int i;
+    for (i = 0; i < MAX_TARGETS; i++)           /* forget it wherever it is attached */
+        if (s_tg[i].attached_depth == d->rb) s_tg[i].attached_depth = 0;
+    delete_tex(&d->rb);
+    memset(d, 0, sizeof *d);
+}
+
+/* Let go of what the title has freed. Only where no Target or Depth is held. */
+static void drop_freed(void)
+{
+    int i;
+    for (i = 0; i < MAX_TARGETS; i++)
+        if (s_tg[i].tex && owner_gone(&s_tg[i].owner, s_tg[i].va, owner_bytes(s_tg[i].pitch, s_tg[i].h)))
+        {
+            target_release(&s_tg[i]);
+            s_fbo_moved = 1;            /* it may have been the bound one */
+        }
+    for (i = 0; i < MAX_DEPTHS; i++)
+        if (s_dp[i].rb && owner_gone(&s_dp[i].owner, s_dp[i].va, owner_bytes(s_dp[i].gw * 2, s_dp[i].gh)))
+            depth_release(&s_dp[i]);
+}
+
 static void *rb_buffer(size_t n)
 {
     if (n > s_rb_cap) {
@@ -618,6 +673,11 @@ static void readback(Target *t)
     uint32_t x, y;
     double t0 = now_ms();
     uint32_t *px = (uint32_t *)rb_buffer((size_t)t->w * t->h * 4);
+
+    if (owner_gone(&t->owner, t->va, owner_bytes(t->pitch, t->h))) {
+        t->dirty = 0;                   /* not its memory any more */
+        return;
+    }
 
     if (!px) return;
     s_fbo_moved = 1;
@@ -736,6 +796,7 @@ static Target *target_for(const Nv2aSurface *s)
     if (w > 4096) w = 4096;
     if (h > 4096) h = 4096;
     while (sc > 2 && (w * sc / 2 > 4096 || h * sc / 2 > 4096)) sc -= 2;
+    drop_freed();
     for (i = 0; i < MAX_TARGETS; i++) {
         t = &s_tg[i];
         if (t->tex && t->va == s->color_va && t->w == w && t->h == h && t->bpp == bpp
@@ -768,6 +829,7 @@ static Target *target_for(const Nv2aSurface *s)
     }
     victim->last_used = ++s_use_clock;
     victim->dirty = 0;
+    owner_note(&victim->owner, victim->va, owner_bytes(victim->pitch, h));
     target_seed(victim);
     return victim;
 }
@@ -790,12 +852,7 @@ static GLuint depth_for(uint32_t zeta_va, uint32_t w, uint32_t h, uint32_t gw, u
         if (!d->rb) { victim = d; break; }
         if (!victim || d->last_used < victim->last_used) victim = d;
     }
-    if (victim->rb) {
-        for (i = 0; i < MAX_TARGETS; i++)       /* forget it wherever it is attached */
-            if (s_tg[i].attached_depth == victim->rb) s_tg[i].attached_depth = 0;
-        delete_tex(&victim->rb);
-        memset(victim, 0, sizeof *victim);
-    }
+    if (victim->rb) depth_release(victim);
     glGenTextures(1, &victim->rb);
     bind_tex_edit(victim->rb);
     glTexStorage2D(GL_TEXTURE_2D, 1, GL_DEPTH24_STENCIL8, w, h);
@@ -803,6 +860,7 @@ static GLuint depth_for(uint32_t zeta_va, uint32_t w, uint32_t h, uint32_t gw, u
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     victim->va = zeta_va; victim->w = w; victim->h = h;
     victim->gw = gw; victim->gh = gh;
+    owner_note(&victim->owner, zeta_va, owner_bytes(gw * 2, gh));   /* 16 bits at least */
     victim->last_used = ++s_use_clock;
     return victim->rb;
 }

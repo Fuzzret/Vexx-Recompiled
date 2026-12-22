@@ -581,6 +581,67 @@ void sub_00191BD0(void)
     g_esp += 4;
 }
 
+/* ── Vexx: a texture that is no longer one ─────────────────────
+ *
+ * A sprite's texture number (0x000E8370) led to rubbish in the game's texture
+ * table ([0x0024F1A8]; 48 bytes a record, the D3D texture at +0x14) and D3D's
+ * SetTexture (0x0018DC90; args: stage, texture) wrote through it. The number
+ * came from a record our renderer had written a picture over (fixed: see
+ * owner_gone in the renderers). This stays as a net under anything else that
+ * spoils a record: draw without the texture and log what there is to know. */
+void sub_0018DC90_enter(void)
+{
+    static int said;
+    uint32_t tex = vexx_guest_rd32(g_esp + 8), pool, i;
+
+    if (!tex) return;
+    i = vexx_guest_rd32(g_esp);         /* D3D itself binds surfaces this way */
+    if (i >= 0x0018C000u && i < 0x0019EB00u) return;
+    if (!(tex & 3) && ((tex >= 0x10000u && tex < 0x04000000u) || (tex >= 0x80000000u && tex < 0x84000000u))
+        && (vexx_guest_rd32(tex) & 0x70000u) == 0x40000u)      /* D3DCOMMON_TYPE_TEXTURE */
+        return;
+    *(volatile uint32_t *)((uintptr_t)(g_esp + 8) + g_xbox_mem_offset) = 0;
+    if (said++ >= 8) return;
+    pool = vexx_guest_rd32(0x24F1A8);
+    fprintf(stderr, "[TEX] stage %u: %08X is not a texture, drawn without; from %08X, number %d (%08X), table %08X of %u\n",
+            vexx_guest_rd32(g_esp + 4), tex, vexx_guest_rd32(g_esp), (int)g_edi, g_edi,
+            vexx_is_ptr(pool) ? vexx_guest_rd32(pool) : 0, vexx_is_ptr(pool) ? vexx_guest_rd32(pool + 4) : 0);
+    fprintf(stderr, "[TEX]  sprite %08X:", g_esi);
+    for (i = 0; i < 0x40 && vexx_is_ptr(g_esi); i += 4) fprintf(stderr, " %08X", vexx_guest_rd32(g_esi + i));
+    /* its frames: +0x0C how many (10 bits), +0x1C the first, 32 bytes each,
+     * the texture number at +0x18 */
+    pool = vexx_is_ptr(g_esi) ? vexx_guest_rd32(g_esi + 0x1C) : 0;
+    fprintf(stderr, "\n[TEX]  frames at %08X:", pool);
+    for (i = 0; i < 0x80 && vexx_is_ptr(pool); i += 4) fprintf(stderr, " %08X", vexx_guest_rd32(pool + i));
+    fprintf(stderr, "\n[TEX]  stack:");
+    for (i = 0; i < 0x80; i += 4) fprintf(stderr, " %08X", vexx_guest_rd32(g_esp + i));
+    fprintf(stderr, "\n");
+    fflush(stderr);
+}
+
+/* ── Vexx: an arena without its referee ────────────────────────
+ *
+ * w6_minigame_fighthar, started directly, never creates the object its world
+ * keeps at +0x350 (set up by 0x0017F160), and 0x00164F30 calls a method on it
+ * when bit 0x10 of the world's +0x48 is set: a call to address 0 that left the
+ * stack askew and crashed. Skip that call by clearing the bit. The arena then
+ * stays up, but with nothing to play: how the game would set up a match there
+ * is not known. */
+void sub_00164F30_enter(void)
+{
+    uint32_t world = vexx_guest_rd32(g_ecx + 0x5C), bits;
+    static int said;
+
+    if (!world || vexx_guest_rd32(world + 0x350)) return;
+    bits = vexx_guest_rd32(world + 0x48);
+    if (!(bits & 0x10u)) return;
+    *(volatile uint32_t *)((uintptr_t)(world + 0x48) + g_xbox_mem_offset) = bits & ~0x10u;
+    if (!said++) {
+        fprintf(stderr, "[MG] no referee in this arena: call skipped\n");
+        fflush(stderr);
+    }
+}
+
 /* ── Vexx: level select (the F10 menu) ─────────────────────────
  *
  * The menu asks from the window's thread; the game's own per-frame update
@@ -593,6 +654,7 @@ void sub_00191BD0(void)
  * +0x2C the queued level's name, +0x184 the front end's variables, whose
  * pause state is at [[+0x184]+4]+0x28 (0 = playing).
  */
+#include <stdlib.h>
 #include <string.h>
 extern void sub_0011FCD0(void);
 static char s_level_path[160];
@@ -652,13 +714,96 @@ static int level_state_now(uint32_t game)
     if (!world) return 1;
     v = vexx_guest_rd32(game + 0x184);
     if (!vexx_is_ptr(v) || !vexx_is_ptr(v = vexx_guest_rd32(v + 4))) return 1;
+    {
+        /* The main menu clears the pause state when a game starts. A test
+         * started in a level (VEXX_BOOT_LEVEL) skips that: it stays at 1. */
+        static int booted = -1;
+        if (booted < 0) booted = getenv("VEXX_BOOT_LEVEL") != NULL;
+        if (booted) return 0;
+    }
     return vexx_guest_rd32(v + 0x28) ? 2 : 0;
 }
+
+/* VEXX_TOUR=<file>: a test run through many levels. The file lists level
+ * paths, one per line, as in the disc's Game.txt ("data\levels\..."). Each is
+ * played for VEXX_TOUR_SECS (default 12) once it is running, then the next is
+ * asked for as the F10 menu would. One "[TOUR]" line per level says how long
+ * the load took and the frame rate; tools/level_tour.py reads them. Start in a
+ * level (VEXX_BOOT_LEVEL), because the front end is not one. */
+#ifdef _WIN32
+#include <stdlib.h>
+#include <windows.h>
+extern volatile LONG vexx_flip_count;
+
+static void tour_step(void)
+{
+    static FILE *list;
+    static int off;
+    static unsigned secs;
+    static char now[160] = "(boot)";
+    static ULONGLONG asked, running;
+    static LONG flips;
+    static LARGE_INTEGER hz, last;
+    static double worst;
+    static int slow;
+    LARGE_INTEGER c;
+    ULONGLONG t = GetTickCount64();
+    char line[160];
+
+    if (off) return;
+    if (!list) {
+        const char *f = getenv("VEXX_TOUR"), *n = getenv("VEXX_TOUR_SECS");
+        if (!f || !*f || !(list = fopen(f, "r"))) { off = 1; return; }
+        secs = n && atoi(n) > 0 ? (unsigned)atoi(n) : 12;
+        asked = t;
+    }
+    if (s_level_state != 0 || s_level_wanted) { running = 0; return; }
+    if (!running) {
+        running = t;
+        flips = vexx_flip_count;
+        QueryPerformanceFrequency(&hz);
+        QueryPerformanceCounter(&last);
+        worst = 0;
+        slow = 0;
+        fprintf(stderr, "[TOUR] running %s after %.1f s\n", now, (t - asked) / 1000.0);
+        fflush(stderr);
+    }
+    {   /* time between two game updates */
+        double ms;
+        QueryPerformanceCounter(&c);
+        ms = (double)(c.QuadPart - last.QuadPart) * 1000.0 / (double)hz.QuadPart;
+        last = c;
+        if (ms > worst) worst = ms;
+        if (ms > 25.0) slow++;
+        if (ms > 50.0) fprintf(stderr, "[TOUR] frame of %.0f ms, %.1f s in\n", ms, (t - running) / 1000.0);
+    }
+    if (t - running < secs * 1000ull) return;
+    fprintf(stderr, "[TOUR] done %s: %.1f fps over %.1f s, worst %.0f ms, %d over 25 ms\n", now,
+            (vexx_flip_count - flips) * 1000.0 / (double)(t - running), (t - running) / 1000.0, worst, slow);
+    do {
+        if (!fgets(line, sizeof line, list)) {
+            fprintf(stderr, "[TOUR] finished\n");
+            fflush(stderr);
+            off = 1;
+            return;
+        }
+        line[strcspn(line, "\r\n")] = 0;
+    } while (!line[0] || line[0] == '#');
+    snprintf(now, sizeof now, "%s", line);
+    asked = t;
+    running = 0;
+    vexx_level_request(line);
+    fflush(stderr);
+}
+#else
+static void tour_step(void) { }
+#endif
 
 void sub_00120850_enter(void)
 {
     uint32_t game = g_ecx, sv[8], name, i;
     s_level_state = level_state_now(game);
+    tour_step();
     if (!s_level_wanted) return;
     if (s_level_state != 0) {
         if (s_level_state == 1) s_level_wanted = 0;
