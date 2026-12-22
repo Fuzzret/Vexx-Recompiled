@@ -587,9 +587,8 @@ void sub_00191BD0(void)
  * table ([0x0024F1A8]; 48 bytes a record, the D3D texture at +0x14) and D3D's
  * SetTexture (0x0018DC90; args: stage, texture) wrote through it. The number
  * came from a record our renderer had written a picture over (fixed: see
- * owner_gone in nv2a_d3d11_backend.c). This stays as a net under the OpenGL ES
- * renderer, which has no such check, and under anything else: draw without the
- * texture and log what there is to know. */
+ * owner_gone in the renderers). This stays as a net under anything else that
+ * spoils a record: draw without the texture and log what there is to know. */
 void sub_0018DC90_enter(void)
 {
     static int said;

@@ -29,7 +29,6 @@
 
 | What | Why |
 |---|---|
-| The level-change fix in the OpenGL ES renderer | It has the same fault |
 | Offer the memory and vertex-compiler fixes to XboxRecomp upstream | Other games will meet them |
 | Widescreen and key remapping on Linux | Windows only today |
 | Cache built shaders on the R36S | Avoids a hitch the first time an effect appears |

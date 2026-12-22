@@ -58,14 +58,15 @@ follows it now; `tests/nv2a_pb_walk` covers both ways and the ring wrap.
 - **Not modelled:** dot-product texture modes and cube maps (sampled as 2D);
   no level uses either in the first seconds after loading. Bump-env, shadow
   maps and the game's own mip levels are done.
-- **Crashes and wrong textures after level changes** (fixed 2026-12-22, Windows
-  only). The renderer kept a copy of a surface after the game had freed it, and
+- **Crashes and wrong textures after level changes** (fixed 2026-12-22, both
+  renderers). The renderer kept a copy of a surface after the game had freed it, and
   later wrote it back over whatever had been loaded there, such as the next
   level's texture records. Hopping through levels with VSync off, all 3 copies
   crashed; after the fix 195 of 195 loads ran with no crash and no bad texture.
   It now drops a surface once its memory changes hands (`owner_gone`). The
-  released v0.1.0-beta.2 does not have this fix. **The OpenGL ES renderer has the
-  same fault and is not fixed**: give it the same check and build it.
+  OpenGL ES renderer, run on Windows through ANGLE, failed the same way (bad
+  textures and a crash) and passed with the same fix. Not run on an R36S. The
+  released v0.1.0-beta.2 does not have the fix.
 - **Black screen after Quit to Menu, seen once** (2026-12-22). The fault above
   may explain it; not shown.
 - **`w6_minigame_fighthar` crashes when booted directly**, 8 of 8, both

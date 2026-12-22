@@ -121,6 +121,10 @@ class Run:
         self.a, self.n, self.levels = a, n, levels
         self.dir = tempfile.mkdtemp(prefix="vexx-tour-")
         shutil.copy(a.exe, os.path.join(self.dir, "Vexx.exe"))
+        here = os.path.dirname(a.exe)               # Vexx_gles.exe needs its libraries
+        for dll in os.listdir(here):
+            if dll.lower().endswith(".dll"):
+                shutil.copy(os.path.join(here, dll), self.dir)
         pdb = os.path.splitext(a.exe)[0] + ".pdb"
         if os.path.exists(pdb):
             shutil.copy(pdb, os.path.join(self.dir, "Vexx.pdb"))
