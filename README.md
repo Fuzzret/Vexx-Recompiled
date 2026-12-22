@@ -50,8 +50,8 @@ time. Defaults: Enter = Start, Backspace = Back, Z/X/C/V = A/B/X/Y, Q/E =
 White/Black, 1/3 = triggers, WASD = left stick, IJKL = right stick, arrows =
 D-pad, Shift/Ctrl = stick clicks. F11 or Alt+Enter toggles fullscreen.
 
-F10 opens the settings menu: graphics (with anti-aliasing and widescreen),
-sound volume, stereo or surround 5.1 output (applies at the next start) and
+F10 opens the settings menu: graphics (with anti-aliasing, widescreen and a
+frame rate cap, which offers half your display's rate), sound volume, stereo or surround 5.1 output (applies at the next start) and
 **Quit to desktop** (press Enter twice). It is used with the keyboard. Changes
 apply at once and are saved to the ini. Its pages:
 
@@ -107,6 +107,20 @@ the mouse is only captured while it does. The same bindings can be set with
 environment variables, e.g. `RECOMP_KEY_A="Space"`, which win over the ini at start (a
 change made in the F10 menu replaces them for that run).
 (Windows only for now: the Linux build still uses its fixed keys.)
+
+## If something goes wrong (Windows)
+
+`vexx_log.txt` beside `Vexx.exe` records the current run, and
+`vexx_log_previous.txt` the one before; send both with a bug report.
+`vexx_shaders.bin` there only keeps compiled shaders between runs and can be
+deleted at any time.
+
+## Testing
+
+`py -3 tools/level_tour.py` goes through every level in several copies of the
+game at once, with made-up pad input, and lists crashes and stalls, with a
+screenshot and frame times for each level. It uses its own save folders. See
+[docs/status.md](docs/status.md) for the debugging switches.
 
 ## Linux and the R36S (work in progress)
 
@@ -170,7 +184,10 @@ _Screenshots coming soon._
 
 ## Status
 
-Work in progress.
+Work in progress. On Windows the game starts, saves and loads, and every level
+of the six worlds loads and runs in the level tour; it has not been played
+through from start to finish. Known problems are in
+[docs/status.md](docs/status.md).
 
 ## Legal
 

@@ -45,5 +45,6 @@
 
 ## Known limits
 
-- `w6_minigame_fighthar` crashes when started directly; see `status.md`.
+- `w6_minigame_fighthar` started directly shows an arena with nothing to play;
+  see `status.md`.
 - Level select works only once a saved or new game is running.

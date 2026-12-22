@@ -70,10 +70,12 @@ follows it now; `tests/nv2a_pb_walk` covers both ways and the ring wrap.
 - **Black screen after Quit to Menu, seen once** (2026-12-22). The fault above
   may explain it; not shown.
 - **`w6_minigame_fighthar` crashes when booted directly**, 8 of 8, both
-  compilers. In `sub_00164F30` the call at `0x00164FB2` goes through the match
-  object at `[[player+0x5C]+0x350]`, which is null. Writers of `+0x350` include
-  `sub_0017F160`; which one should run here is not known. Not tried through a
-  door in World 6. The other four minigames tried run.
+  compilers. In `sub_00164F30` the call at `0x00164FB2` goes through the object
+  at `[[player+0x5C]+0x350]`, which is never created there. It is now skipped
+  (`sub_00164F30_enter`): the arena stays up, with no referee and nothing to
+  play. The game has referee types only for the ring and fall-away minigames.
+  Not tried through a door in World 6. The other four minigames run, and the
+  F10 menu lists none of them.
 - **Frame pacing** (2026-12-22): a sleeping or locked display made `Present`
   block for 250 ms (4 fps); frames are paced by a timer then. Caps that divide
   the refresh rate (72 on 144 Hz) are paced by the display; not yet watched on a

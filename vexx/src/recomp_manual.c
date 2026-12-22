@@ -619,6 +619,29 @@ void sub_0018DC90_enter(void)
     fflush(stderr);
 }
 
+/* ── Vexx: an arena without its referee ────────────────────────
+ *
+ * w6_minigame_fighthar, started directly, never creates the object its world
+ * keeps at +0x350 (set up by 0x0017F160), and 0x00164F30 calls a method on it
+ * when bit 0x10 of the world's +0x48 is set: a call to address 0 that left the
+ * stack askew and crashed. Skip that call by clearing the bit. The arena then
+ * stays up, but with nothing to play: how the game would set up a match there
+ * is not known. */
+void sub_00164F30_enter(void)
+{
+    uint32_t world = vexx_guest_rd32(g_ecx + 0x5C), bits;
+    static int said;
+
+    if (!world || vexx_guest_rd32(world + 0x350)) return;
+    bits = vexx_guest_rd32(world + 0x48);
+    if (!(bits & 0x10u)) return;
+    *(volatile uint32_t *)((uintptr_t)(world + 0x48) + g_xbox_mem_offset) = bits & ~0x10u;
+    if (!said++) {
+        fprintf(stderr, "[MG] no referee in this arena: call skipped\n");
+        fflush(stderr);
+    }
+}
+
 /* ── Vexx: level select (the F10 menu) ─────────────────────────
  *
  * The menu asks from the window's thread; the game's own per-frame update
