@@ -84,11 +84,12 @@ MMIO_FUNCS = {'sub_001B7AA5', 'sub_001FD4C3', 'sub_001FD57D', 'sub_001FDB97'}
 MMIO_CONST = re.compile(r'^(-\d+|0x[0-9A-Fa-f]+)u?$')
 
 
-def is_mmio(addr, name):
+def is_mmio(addr, name, write=False):
     m = MMIO_CONST.match(addr)
     if m:
         va = int(m.group(1), 0) & 0xFFFFFFFF
-        return 0xFE800000 <= va < 0xFE880000 or 0xFED00000 <= va < 0xFED10000
+        return 0xFE800000 <= va < 0xFE880000 or 0xFED00000 <= va < 0xFED10000 \
+            or (write and 0xFEC00000 <= va < 0xFEC01000)
     return name in MMIO_FUNCS and not re.match(r'^(ebp|esp)\b', addr)
 
 
@@ -111,7 +112,7 @@ def mmio(line, name):
     if s.startswith('MEM32('):
         e = closing(s, 5)
         if s[e + 1:e + 4] == ' = ' and s.endswith(';') and s.count(';') == 1 \
-                and is_mmio(s[6:e], name):
+                and is_mmio(s[6:e], name, True):
             s = 'RECOMP_MMIO_W32(%s, %s);' % (s[6:e], s[e + 4:-1])
     i = 0
     while True:

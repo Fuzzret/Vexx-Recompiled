@@ -1076,7 +1076,6 @@ static TexEntry *texture_for(const Nv2aTexture *t, int bump)
     if (!guest_range_ok(t->offset, pl.raw ? pl.raw : 4)
         || (pl.palettised && !guest_range_ok(t->palette, 256 * 4)))
         return NULL;
-    t0 = now_ms();
     src = (const uint8_t *)xbox_GetMemoryOffset() + (uintptr_t)t->offset;
     n = (size_t)t->width * t->height;
     dyn = !pl.raw || pl.raw < 4096 || t->pitch;
@@ -1088,6 +1087,7 @@ static TexEntry *texture_for(const Nv2aTexture *t, int bump)
             return e;
         }
     }
+    t0 = now_ms();
     if (pl.raw) {
         h = hash_bytes(src, bytes);
         if (pl.palettised)
@@ -1518,8 +1518,9 @@ static void pump(void)
 static void pump_maybe(void)
 {
     static double last;
+    static unsigned calls;
     double now;
-    if (!s_win) return;
+    if (!s_win || (++calls & 31)) return;      /* once per draw: the clock costs more */
     now = now_ms();
     if (now - last >= 8.0) { last = now; pump(); }
 }

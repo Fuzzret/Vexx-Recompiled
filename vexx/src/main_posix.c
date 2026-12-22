@@ -138,6 +138,9 @@ static void set_default_env(void)
         /* The GPU thread sleeps this long when it has nothing to do instead of
          * spinning: a quarter of a handheld's CPU otherwise. */
         { "RECOMP_GPU_NAP_US", "100" },
+        /* 3D sounds by delay and level alone. The full head filter is 31 taps
+         * an ear per voice, most of a slow core in a busy scene. "1": all of it. */
+        { "RECOMP_APU_HRTF", "simple" },
     };
     size_t i;
     if (getenv("VEXX_NO_DEFAULTS")) return;
