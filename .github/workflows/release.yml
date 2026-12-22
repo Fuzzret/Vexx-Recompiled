@@ -103,8 +103,7 @@ jobs:
           No game files and no game program are included. Vexx - Recompiled turns
           your own copy of the game into a native program on your own machine.
 
-          **Windows:** use the source code below and run the numbered PowerShell
-          scripts in order, as the README describes.
+          **Windows:** run VexxSetup.exe and choose your own disc image (.iso).
 
           **R36S and other arm64 handhelds (PortMaster):** unzip
           Vexx-R36S-PortMaster-kit.zip onto the card's ports folder, build the

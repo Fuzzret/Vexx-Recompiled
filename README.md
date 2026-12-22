@@ -139,8 +139,9 @@ PortMaster kit: launcher, readmes and the libraries some firmware lacks.
 It never holds game files or the `vexx` program itself, because the
 program is made from code generated from the game. Each player builds that
 part from their own disc; `ports/vexx/BUILD_THE_PROGRAM.txt` in the kit has
-the steps. On Windows, the release's source code and the numbered scripts
-are the kit.
+the steps. For Windows, `VexxSetup.exe` is built with
+`installer/build_installer.py` and added to the draft by hand; it holds no
+game code either.
 
 ### Widescreen
 
