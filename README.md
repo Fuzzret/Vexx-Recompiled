@@ -42,11 +42,18 @@ time. Defaults: Enter = Start, Backspace = Back, Z/X/C/V = A/B/X/Y, Q/E =
 White/Black, 1/3 = triggers, WASD = left stick, IJKL = right stick, arrows =
 D-pad, Shift/Ctrl = stick clicks. F11 or Alt+Enter toggles fullscreen.
 
-F10 opens the settings menu: graphics, sound volume, stereo or surround 5.1
-output (applies at the next start), a **Keyboard controls** page and **Quit to
-desktop** (press Enter twice). On the controls page, Enter sets a control's key
-(press the new key or mouse button), Right adds another key, Del clears it.
-Changes apply at once and are saved to the ini.
+F10 opens the settings menu: graphics (with anti-aliasing and widescreen),
+sound volume, stereo or surround 5.1 output (applies at the next start) and
+**Quit to desktop** (press Enter twice). It is used with the keyboard. Changes
+apply at once and are saved to the ini. Its pages:
+
+- **Keyboard controls**: Enter sets a control's key (press the new key or
+  mouse button), Right adds another key, Del clears it.
+- **Controller controls**: Enter, then press the button that should do that
+  job; Left/Right pick it from the menu, Del puts the default back. Also
+  inverted sticks, rumble on or off, and a rumble test.
+- **Level select**: goes to any level of the six worlds. Load a saved game or
+  start a new one first; it changes level inside that game.
 
 Everything is in `vexx_settings.ini` beside `Vexx.exe` (written with the
 defaults on first run, and added to an older file at the next start):
@@ -131,11 +138,13 @@ are the kit.
 ### Widescreen
 
 `aspect` in `vexx_settings.ini` is `4:3` (default), `16:9` or `stretch`. The
-game asks the Xbox whether the TV is widescreen; it is told yes only for
-`16:9` and `stretch`, so a game that draws wider for a widescreen TV is not
-squeezed into a 4:3 box. Whether Vexx itself uses the flag has not been
-checked yet: if `16:9` shows a stretched picture, Vexx ignores it and `4:3`
-is the setting to use.
+game itself only draws 4:3. For the other two its cameras are widened, so you
+see more of the level at the sides, and flat things (menus, HUD, text,
+movies) are kept in shape in the middle. `stretch` fits the window, up to
+twice as wide as 4:3. It can be changed while playing, in the F10
+menu. Windows only for now.
+
+### R36S status
 
 This has not run on a device yet. How fast the recompiled code runs on the
 R36S's Cortex-A35 cores is not known until it is tried.

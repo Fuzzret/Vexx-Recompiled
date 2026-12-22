@@ -23,9 +23,9 @@ use your own copy.
 If it stutters, try `fps_cap=0` and then `vsync=0` in
 `vexx_settings.ini`, and note which felt smoother.
 
-Widescreen: set `aspect=16:9`, start the game again and look at a round
-object such as Vexx's head or a ring. If it looks squashed or stretched,
-Vexx ignores the widescreen flag; say which, and go back to `4:3`.
+Widescreen: set Aspect to `16:9` in the F10 menu. The picture gets wider and
+nothing is stretched. If something is (a round object, a menu or HUD piece),
+note the level and screen.
 
 ## R36S (PortMaster)
 

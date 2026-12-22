@@ -127,6 +127,15 @@ static void set_default_env(void)
         { "RECOMP_AC97_READY", "1" },
         { "RECOMP_USB",        "1" },
         { "RECOMP_KEYBOARD",   "1" },
+        /* Keeps DPCs and raised threads from running beside each other: without
+         * it the game sometimes crashes in DirectSound's DoWork (docs/status.md). */
+        { "RECOMP_DISPATCH_GATE", "1" },
+        /* The executor's report is hundreds of lines, written on the thread
+         * that draws: hourly instead of every 10 s. */
+        { "RECOMP_PB_REPORT_MS", "3600000" },
+        /* The GPU thread sleeps this long when it has nothing to do instead of
+         * spinning: a quarter of a handheld's CPU otherwise. */
+        { "RECOMP_GPU_NAP_US", "100" },
     };
     size_t i;
     if (getenv("VEXX_NO_DEFAULTS")) return;

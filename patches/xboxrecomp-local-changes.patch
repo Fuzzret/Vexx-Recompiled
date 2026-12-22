@@ -137,6 +137,146 @@ index 1109d91..82df4c5 100644
      if (SDL_QueueAudio(g_dev, samples,
                         (Uint32)num_samples * SDLA_CHANNELS * sizeof(int16_t)) != 0) {
          fprintf(stderr, "[SDL2] SDL_QueueAudio failed: %s\n", SDL_GetError());
+diff --git a/src/apu/apu_state.h b/src/apu/apu_state.h
+index f17f75f..2d3202c 100644
+--- a/src/apu/apu_state.h
++++ b/src/apu/apu_state.h
+@@ -21,6 +21,9 @@
+ 
+ #pragma once
+ 
++#if defined(__ARM_NEON)
++#include <arm_neon.h>
++#endif
+ #include "apu_shim.h"
+ #include "apu_regs.h"
+ #include "apu_debug.h"
+@@ -202,9 +205,9 @@ static inline float run_svf(sv_filter *sv, float in) {
+ #define HRTF_PARAM_SMOOTH_ALPHA 0.01f
+ 
+ typedef struct {
+-    int buf_pos;
++    int buf_pos;                       /* where the newest sample is; counts down */
+     struct {
+-        float buf[HRTF_BUFLEN];
++        float buf[2 * HRTF_BUFLEN];    /* every sample twice, HRTF_BUFLEN apart */
+         float hrir_coeff_cur[HRTF_NUM_TAPS];
+         float hrir_coeff_tar[HRTF_NUM_TAPS];
+     } ch[2];
+@@ -256,32 +259,73 @@ static inline void hrtf_filter_step_parameters(HrtfFilter *f) {
+     f->itd_cur = hrtf_filter_smooth_param(f->itd_cur, f->itd_tar);
+ }
+ 
++/* Sum of c[k] * x[k] over the taps. */
++static inline float hrtf_dot(const float *c, const float *x)
++{
++    int k = 0;
++    float acc;
++#if defined(__ARM_NEON) && defined(__aarch64__)
++    float32x4_t v = vdupq_n_f32(0.0f), w = v;
++    for (; k + 8 <= HRTF_NUM_TAPS; k += 8) {
++        v = vfmaq_f32(v, vld1q_f32(c + k), vld1q_f32(x + k));
++        w = vfmaq_f32(w, vld1q_f32(c + k + 4), vld1q_f32(x + k + 4));
++    }
++    for (; k + 4 <= HRTF_NUM_TAPS; k += 4)
++        v = vfmaq_f32(v, vld1q_f32(c + k), vld1q_f32(x + k));
++    acc = vaddvq_f32(vaddq_f32(v, w));
++#else
++    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
++    for (; k + 4 <= HRTF_NUM_TAPS; k += 4) {
++        a0 += c[k] * x[k];         a1 += c[k + 1] * x[k + 1];
++        a2 += c[k + 2] * x[k + 2]; a3 += c[k + 3] * x[k + 3];
++    }
++    acc = a0 + a1 + a2 + a3;
++#endif
++    for (; k < HRTF_NUM_TAPS; k++) acc += c[k] * x[k];
++    return acc;
++}
++
++/* The parameters have all but reached their targets: jump there, and the
++ * frame needs no smoothing. */
++static inline bool hrtf_filter_settle(HrtfFilter *f) {
++    float worst = fabsf(f->itd_tar - f->itd_cur);
++    for (int ch = 0; ch < 2; ch++)
++        for (int k = 0; k < HRTF_NUM_TAPS; k++) {
++            float e = fabsf(f->ch[ch].hrir_coeff_tar[k] - f->ch[ch].hrir_coeff_cur[k]);
++            if (e > worst) worst = e;
++        }
++    if (!(worst < 1.0e-5f)) return false;
++    f->itd_cur = f->itd_tar;
++    for (int ch = 0; ch < 2; ch++)
++        memcpy(f->ch[ch].hrir_coeff_cur, f->ch[ch].hrir_coeff_tar, sizeof(f->ch[ch].hrir_coeff_cur));
++    return true;
++}
++
++/* The history is a ring kept twice over and filled downwards, so that the
++ * sample k steps back is buf[buf_pos + k] and any window is contiguous: the
++ * taps are two plain dot products (this was the largest cost of the whole
++ * APU while each tap worked out its own two ring positions). */
+ static inline void hrtf_filter_process(HrtfFilter *f,
+                                        float in[][2],
+                                        float out[][2]) {
++    bool settled = hrtf_filter_settle(f);
+     for (int n = 0; n < HRTF_SAMPLES_PER_FRAME; n++) {
+-        hrtf_filter_step_parameters(f);
++        if (!settled) hrtf_filter_step_parameters(f);
++        f->buf_pos = f->buf_pos ? f->buf_pos - 1 : HRTF_BUFLEN - 1;
+         for (int ch = 0; ch < 2; ch++) {
+             float *buf = f->ch[ch].buf;
+-            float *coeff = f->ch[ch].hrir_coeff_cur;
+-            buf[f->buf_pos] = in[n][ch];
++            const float *coeff = f->ch[ch].hrir_coeff_cur;
++            buf[f->buf_pos] = buf[f->buf_pos + HRTF_BUFLEN] = in[n][ch];
+             float d = f->itd_cur * (ch == 0 ? +1.0f : -1.0f);
+             if (d < 0.0f) d = 0.0f;
+             int di = (int)d;
+             float dfrac = d - di;
+-            float acc = 0.0f;
+-            for (int k = 0; k < HRTF_NUM_TAPS; k++) {
+-                int idx1 = (f->buf_pos - di - k + HRTF_BUFLEN) % HRTF_BUFLEN;
+-                float s = buf[idx1];
+-                if (dfrac > 0.0f) {
+-                    int idx2 = (idx1 - 1 + HRTF_BUFLEN) % HRTF_BUFLEN;
+-                    s = s * (1 - dfrac) + buf[idx2] * dfrac;
+-                }
+-                acc += coeff[k] * s;
+-            }
++            const float *x = buf + f->buf_pos + di;
++            float acc = hrtf_dot(coeff, x);
++            if (dfrac > 0.0f)
++                acc += dfrac * (hrtf_dot(coeff, x + 1) - acc);
+             out[n][ch] = acc;
+         }
+-        f->buf_pos = (f->buf_pos + 1) % HRTF_BUFLEN;
+     }
+ }
+ 
+diff --git a/src/apu/apu_vp.c b/src/apu/apu_vp.c
+index 2f74341..9cfb076 100644
+--- a/src/apu/apu_vp.c
++++ b/src/apu/apu_vp.c
+@@ -126,7 +126,11 @@ static float clampf(float v, float mn, float mx)
+ static float attenuate(uint16_t vol)
+ {
+     vol &= 0xFFF;
+-    return (vol == 0xFFF) ? 0.0f : powf(10.0f, vol / (64.0f * -20.0f));
++    static float table[0x1000];         /* one thread mixes */
++    if (vol == 0xFFF) return 0.0f;
++    if (table[vol] == 0.0f)
++        table[vol] = powf(10.0f, vol / (64.0f * -20.0f));
++    return table[vol];
+ }
+ 
+ /* ============================================================
+@@ -1735,6 +1739,8 @@ static void voice_process(MCPXAPUState *d,
+         float g0 = f->gain_valid ? f->gain_prev[b] : g;
+         float step = (g - g0) / NUM_SAMPLES_PER_FRAME;
+         f->gain_prev[b] = g;
++        if (g == 0.0f && g0 == 0.0f)
++            continue;                   /* silent in this bin, as most are */
+         for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
+             mixbins[bin[b]][i] +=
+                 (g0 + step * (i + 1)) * samples[i][b % output_channels];
 diff --git a/src/apu/apu_xaudio2.c b/src/apu/apu_xaudio2.c
 index b1df825..99a71f1 100644
 --- a/src/apu/apu_xaudio2.c
@@ -517,7 +657,7 @@ index 664efad..6162ab6 100644
   * window, so the mouse keeps working normally in other apps.
   */
 diff --git a/src/input/xinput_device.c b/src/input/xinput_device.c
-index 5175387..9a28088 100644
+index 5175387..9230b12 100644
 --- a/src/input/xinput_device.c
 +++ b/src/input/xinput_device.c
 @@ -13,6 +13,8 @@
@@ -529,7 +669,7 @@ index 5175387..9a28088 100644
  #include <stdlib.h>
  #include <string.h>
  
-@@ -48,6 +50,84 @@ static void keyboard_merge(XBOX_INPUT_STATE *pState)
+@@ -48,6 +50,93 @@ static void keyboard_merge(XBOX_INPUT_STATE *pState)
      pState->dwPacketNumber = kb.dwPacketNumber;
  }
  
@@ -542,7 +682,8 @@ index 5175387..9a28088 100644
 + *   RECOMP_PAD_INVERT="right_y"     flip a stick axis: left_x, left_y,
 + *                                   right_x, right_y
 + *
-+ * Read once, at the first poll. A name that is not known is skipped. */
++ * Read at the first poll, and again after xbox_InputPadReload. A name that is
++ * not known is skipped. */
 +#if defined(_MSC_VER)
 +#define strtok_r strtok_s
 +#endif
@@ -558,6 +699,8 @@ index 5175387..9a28088 100644
 +    int i;
 +
 +    s_remap_ready = 1;
++    s_remap_any = 0;
++    s_invert = 0;
 +    for (i = 0; i < INPUT_PAD_CONTROL_COUNT; i++) s_remap_src[i] = -1;
 +    if ((e = getenv("RECOMP_PAD_REMAP")) && *e) {
 +        snprintf(buf, sizeof buf, "%s", e);
@@ -611,18 +754,60 @@ index 5175387..9a28088 100644
 +    if (s_invert & 8) g->sThumbRY = flip(g->sThumbRY);
 +}
 +
++/* A settings page changing the layout while the title runs. */
++static volatile int s_rumble_off, s_capture;
++
++void xbox_InputPadReload(void) { s_remap_ready = 0; }
++void xbox_InputPadRumbleEnable(int on) { s_rumble_off = !on; }
++
  /* ======================================================================== */
  #if defined(_WIN32)
  /* ====================  XInput backend  ================================== */
-@@ -123,6 +203,7 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
+@@ -123,6 +212,9 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
      pState->Gamepad.sThumbRX = xi_state.Gamepad.sThumbRX;
      pState->Gamepad.sThumbRY = xi_state.Gamepad.sThumbRY;
  
 +    pad_remap(&pState->Gamepad);
++    if (dwPort == 0 && s_capture)      /* its buttons are going to a settings page */
++        memset(&pState->Gamepad, 0, sizeof pState->Gamepad);
      if (dwPort == 0)
          keyboard_merge(pState);
  
-@@ -348,6 +429,7 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
+@@ -141,11 +233,31 @@ DWORD xbox_InputSetState(DWORD dwPort, const XBOX_VIBRATION *pVibration)
+     if (dwPort >= XBOX_MAX_CONTROLLERS || !pVibration)
+         return ERROR_DEVICE_NOT_CONNECTED;
+ 
+-    xi_vib.wLeftMotorSpeed = pVibration->wLeftMotorSpeed;
+-    xi_vib.wRightMotorSpeed = pVibration->wRightMotorSpeed;
++    xi_vib.wLeftMotorSpeed = s_rumble_off ? 0 : pVibration->wLeftMotorSpeed;
++    xi_vib.wRightMotorSpeed = s_rumble_off ? 0 : pVibration->wRightMotorSpeed;
+     return XInputSetState(dwPort, &xi_vib);
+ }
+ 
++void xbox_InputPadCapture(int on) { s_capture = on; }
++
++int xbox_InputPadHeld(void)
++{
++    XINPUT_STATE st;
++    int c;
++    if (XInputGetState(0, &st) != ERROR_SUCCESS) return -2;
++    for (c = 0; c < 8; c++)
++        if ((st.Gamepad.wButtons >> c) & 1) return c;
++    if (st.Gamepad.wButtons & XINPUT_GAMEPAD_A) return INPUT_A;
++    if (st.Gamepad.wButtons & XINPUT_GAMEPAD_B) return INPUT_B;
++    if (st.Gamepad.wButtons & XINPUT_GAMEPAD_X) return INPUT_X;
++    if (st.Gamepad.wButtons & XINPUT_GAMEPAD_Y) return INPUT_Y;
++    if (st.Gamepad.wButtons & XINPUT_GAMEPAD_LEFT_SHOULDER)  return INPUT_BLACK;
++    if (st.Gamepad.wButtons & XINPUT_GAMEPAD_RIGHT_SHOULDER) return INPUT_WHITE;
++    if (st.Gamepad.bLeftTrigger >= 128)  return INPUT_LEFT_TRIGGER;
++    if (st.Gamepad.bRightTrigger >= 128) return INPUT_RIGHT_TRIGGER;
++    return -1;
++}
++
+ BOOL xbox_InputIsConnected(DWORD dwPort)
+ {
+     if (dwPort >= XBOX_MAX_CONTROLLERS) return FALSE;
+@@ -348,6 +460,7 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
          (SHORT)(-1 - SDL_GameControllerGetAxis(c, SDL_CONTROLLER_AXIS_RIGHTY));
      SDL_UnlockJoysticks();
  
@@ -630,6 +815,39 @@ index 5175387..9a28088 100644
      if (dwPort == 0)
          keyboard_merge(pState);
      return ERROR_SUCCESS;
+@@ -368,8 +481,8 @@ DWORD xbox_InputSetState(DWORD dwPort, const XBOX_VIBRATION *pVibration)
+ 
+     /* SDL rumble needs a duration; refresh for ~1s on each call (the game
+      * polls vibration continuously). */
+-    SDL_GameControllerRumble(c, pVibration->wLeftMotorSpeed,
+-                             pVibration->wRightMotorSpeed, 1000);
++    SDL_GameControllerRumble(c, s_rumble_off ? 0 : pVibration->wLeftMotorSpeed,
++                             s_rumble_off ? 0 : pVibration->wRightMotorSpeed, 1000);
+     SDL_UnlockJoysticks();
+     return ERROR_SUCCESS;
+ }
+diff --git a/src/input/xinput_xbox.h b/src/input/xinput_xbox.h
+index 260fa3f..66a6ecc 100644
+--- a/src/input/xinput_xbox.h
++++ b/src/input/xinput_xbox.h
+@@ -99,6 +99,17 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState);
+  */
+ DWORD xbox_InputSetState(DWORD dwPort, const XBOX_VIBRATION *pVibration);
+ 
++/* For a settings page that changes a real pad's layout while the title runs.
++ * Reload: read RECOMP_PAD_REMAP and RECOMP_PAD_INVERT again at the next poll.
++ * RumbleEnable(0): the motors stay off whatever the title asks for.
++ * Win32 only -- Capture(1): port 0's pad reads as untouched to the title.
++ * Held: the pad's own (unmapped) control held now, as an input_map.h
++ * InputControl; -1 none, -2 no pad on port 0. */
++void xbox_InputPadReload(void);
++void xbox_InputPadRumbleEnable(int on);
++void xbox_InputPadCapture(int on);
++int  xbox_InputPadHeld(void);
++
+ /**
+  * Check if a controller is connected.
+  */
 diff --git a/src/kernel/kernel_bridge.c b/src/kernel/kernel_bridge.c
 index 2c61727..5b695ae 100644
 --- a/src/kernel/kernel_bridge.c
@@ -675,7 +893,7 @@ index c2aece7..b78d86b 100644
              if (ResultLength) *ResultLength = sizeof(ULONG);
          }
 diff --git a/src/kernel/nv2a_backend.h b/src/kernel/nv2a_backend.h
-index 87788ed..a75c232 100644
+index 87788ed..d11eacc 100644
 --- a/src/kernel/nv2a_backend.h
 +++ b/src/kernel/nv2a_backend.h
 @@ -20,15 +20,17 @@
@@ -740,7 +958,7 @@ index 87788ed..a75c232 100644
      float    depth_min, depth_max;                       /* SET_CLIP_MIN/MAX */
      /* SET_STENCIL_*: compare function as above; ops GL_KEEP 0x1E00, GL_ZERO 0,
       * GL_REPLACE 0x1E01, GL_INCR 0x1E02, GL_DECR 0x1E03, GL_INVERT 0x150A,
-@@ -80,13 +102,54 @@ typedef struct {
+@@ -80,15 +102,81 @@ typedef struct {
       * that ignores these draws that pass over the whole surface. */
      uint32_t stencil_enable, stencil_func, stencil_ref, stencil_func_mask;
      uint32_t stencil_write_mask, stencil_fail, stencil_zfail, stencil_zpass;
@@ -794,12 +1012,42 @@ index 87788ed..a75c232 100644
 +    uint32_t            shadow_func;
  } Nv2aBatch;
  
++/* A batch that runs a vertex program, before anything has run it: what a back
++ * end needs to run the program on the GPU instead. */
++typedef struct {
++    const uint8_t *base;        /* element 0, host pointer; NULL: no array, `value` */
++    uint32_t type, size, stride;    /* NV2A type code, components, bytes */
++    float    value[4];          /* the attribute's current value */
++} Nv2aAttribute;
++
++typedef struct {
++    uint32_t        prim;       /* SET_BEGIN_END: 5 triangles .. 10 polygon */
++    const uint32_t *idx;        /* vertex numbers, as the title sent them */
++    uint32_t        count;
++    uint32_t        min_index, max_index;
++    int             in_order;   /* idx is min_index, min_index + 1, ... */
++    Nv2aAttribute   attr[16];
++    const uint32_t (*program)[4];   /* NV2A_VSH_SLOTS instructions */
++    uint32_t        start;          /* first one to run */
++    uint32_t        program_serial; /* changes when program memory does */
++    const float   (*constants)[4];  /* c[0..191] */
++    float           aa_sx, aa_sy;   /* logical to real pixels */
++    uint32_t        fog_mode;       /* SET_FOG_MODE, 0 = fog off */
++    float           fog_param[2];
++    const Nv2aBatch *batch;     /* textures, combiners, state; no vertices */
++} Nv2aProgramBatch;
++
  typedef struct {
-@@ -96,6 +159,7 @@ typedef struct {
+     /* flags: CLEAR_SURFACE bits (Z 0x1, stencil 0x2, colour 0xF0).
+      * zstencil: SET_ZSTENCIL_CLEAR_VALUE (depth in the top 24 bits for Z24S8). */
+@@ -96,6 +184,10 @@ typedef struct {
                    uint32_t flags, uint32_t argb, uint32_t zstencil);
      void (*draw)(const Nv2aSurface *s, const Nv2aBatch *b);
      void (*flip)(void);
 +    int indexed;                /* draw() takes Nv2aBatch.indices */
++    /* Optional: draw a batch by running its vertex program on the GPU. 0 when
++     * it cannot; the executor then transforms the batch and calls draw(). */
++    int (*draw_program)(const Nv2aSurface *s, const Nv2aProgramBatch *b);
  } Nv2aBackend;
  
  /* Register (or, with NULL, remove) the back end. Call before the title starts
@@ -930,7 +1178,7 @@ index 0000000..327f01d
 +
 +#endif /* NV2A_BACKEND_H */
 diff --git a/src/kernel/nv2a_pb_exec.c b/src/kernel/nv2a_pb_exec.c
-index fa82d87..dfbbbe4 100644
+index fa82d87..40d7537 100644
 --- a/src/kernel/nv2a_pb_exec.c
 +++ b/src/kernel/nv2a_pb_exec.c
 @@ -808,6 +808,41 @@ static void current_surface(Nv2aSurface *out)
@@ -1053,7 +1301,7 @@ index fa82d87..dfbbbe4 100644
  static void backend_from_xf(const Nv2aVshOutput *v, Nv2aVertex *o)
  {
      float su = 1.0f, sv = 1.0f;
-@@ -2294,40 +2366,102 @@ static void backend_from_xf(const Nv2aVshOutput *v, Nv2aVertex *o)
+@@ -2294,40 +2366,123 @@ static void backend_from_xf(const Nv2aVshOutput *v, Nv2aVertex *o)
      o->diffuse = pack_color(v->d0);
      o->u = v->tex[0][0] * su;
      o->v = v->tex[0][1] * sv;
@@ -1067,7 +1315,7 @@ index fa82d87..dfbbbe4 100644
 -static void backend_flush(int textured)
 +/* One texture stage as a back end sees it. */
 +static void backend_tex(const Texture *t, Nv2aTexture *tex)
-+{
+ {
 +    tex->offset = t->offset;
 +    tex->width  = t->width;
 +    tex->height = t->height;
@@ -1096,28 +1344,37 @@ index fa82d87..dfbbbe4 100644
 +    return s_gpu.rc_seen && !no_rc;
 +}
 +
-+static void backend_flush(int textured, int use_rc)
- {
++/* Everything about a batch but its vertices. */
++typedef struct {
      Nv2aSurface surf;
      Nv2aRenderState rs;
 -    Nv2aTexture tex;
 +    Nv2aTexture tex, stex[4];
      Nv2aBatch batch;
-+    int st;
++} BackendBatch;
  
 -    if (!s_bcount)
-+    if (!s_bcount) {
-+        s_bshared = 0;
-         return;
-+    }
-     current_surface(&surf);
-     current_render_state(&rs);
-     batch.vertices = s_bverts;
-     batch.count = s_bcount;
-+    batch.indices = s_bshared ? s_bidx : NULL;
-+    batch.vertex_count = s_bshared ? s_bvn : s_bcount;
+-        return;
+-    current_surface(&surf);
+-    current_render_state(&rs);
+-    batch.vertices = s_bverts;
+-    batch.count = s_bcount;
++static void backend_batch(BackendBatch *bb, int textured, int use_rc)
++{
++    int st;
++
++    current_surface(&bb->surf);
++    current_render_state(&bb->rs);
++#define batch bb->batch
++#define tex   bb->tex
++#define stex  bb->stex
++    batch.vertices = NULL;
++    batch.count = 0;
++    batch.indices = NULL;
++    batch.vertex_count = 0;
      batch.texture = NULL;
-     batch.state = &rs;
+-    batch.state = &rs;
++    batch.state = &bb->rs;
 +    batch.rc = NULL;
 +    for (st = 0; st < 4; st++)
 +        batch.stage_tex[st] = NULL;
@@ -1140,6 +1397,7 @@ index fa82d87..dfbbbe4 100644
 +        backend_tex(&s_gpu.texs[0], &tex);
          batch.texture = &tex;
      }
+-    s_backend->draw(&surf, &batch);
 +    if (use_rc) {
 +        uint32_t fc = s_gpu.fog_color;
 +        batch.rc = &s_gpu.rc;
@@ -1161,14 +1419,32 @@ index fa82d87..dfbbbe4 100644
 +        batch.bump_input[2] = (s_reg[0x1E78 / 4] >> 16) & 0xF;
 +        batch.bump_input[3] = (s_reg[0x1E78 / 4] >> 20) & 0xF;
 +    }
-     s_backend->draw(&surf, &batch);
++#undef batch
++#undef tex
++#undef stex
++}
++
++static void backend_flush(int textured, int use_rc)
++{
++    BackendBatch bb;
++
++    if (!s_bcount) {
++        s_bshared = 0;
++        return;
++    }
++    backend_batch(&bb, textured, use_rc);
++    bb.batch.vertices = s_bverts;
++    bb.batch.count = s_bcount;
++    bb.batch.indices = s_bshared ? s_bidx : NULL;
++    bb.batch.vertex_count = s_bshared ? s_bvn : s_bcount;
++    s_backend->draw(&bb.surf, &bb.batch);
      s_gpu.tris_drawn += s_bcount / 3;
      s_bcount = 0;
 +    s_bshared = 0;
      note_drawn();
  }
  
-@@ -2369,8 +2503,23 @@ static void raster_indexed(uint32_t i0, uint32_t i1, uint32_t i2, uint32_t argb)
+@@ -2369,8 +2524,23 @@ static void raster_indexed(uint32_t i0, uint32_t i1, uint32_t i2, uint32_t argb)
              o[k].diffuse = vertex_color(ix[k]);
              o[k].u = textured ? uv[k][0] : 0.0f;
              o[k].v = textured ? uv[k][1] : 0.0f;
@@ -1193,7 +1469,7 @@ index fa82d87..dfbbbe4 100644
          return;
      }
      raster_triangle(p[0], p[1], p[2], argb,
-@@ -2397,6 +2546,7 @@ static void raster_indexed(uint32_t i0, uint32_t i1, uint32_t i2, uint32_t argb)
+@@ -2397,6 +2567,7 @@ static void raster_indexed(uint32_t i0, uint32_t i1, uint32_t i2, uint32_t argb)
  #define NV_ZBUF_W 1280   /* 640x480 at 2x2 anti-aliasing */
  #define NV_ZBUF_H 1024
  static struct { uint32_t offset, addr, bits; float *z; } s_zbufs[4];
@@ -1201,7 +1477,7 @@ index fa82d87..dfbbbe4 100644
  static int s_ftrace;            /* frame trace: 0 idle, 2 tracing, 3 done */
  static int s_zbuf_next;
  
-@@ -3312,6 +3462,30 @@ static void raster_xf_triangle(const Nv2aVshOutput *va, const Nv2aVshOutput *vb,
+@@ -3312,6 +3483,30 @@ static void raster_xf_triangle(const Nv2aVshOutput *va, const Nv2aVshOutput *vb,
      int k;
      static int no_rc = -1;
  
@@ -1232,7 +1508,7 @@ index fa82d87..dfbbbe4 100644
      if (no_rc < 0)
          no_rc = getenv("RECOMP_NO_COMBINERS") != NULL;
      memset(&T, 0, sizeof T);
-@@ -3338,16 +3512,6 @@ static void raster_xf_triangle(const Nv2aVshOutput *va, const Nv2aVshOutput *vb,
+@@ -3338,16 +3533,6 @@ static void raster_xf_triangle(const Nv2aVshOutput *va, const Nv2aVshOutput *vb,
          s_gpu.xf_degenerate++;
          return;
      }
@@ -1249,7 +1525,7 @@ index fa82d87..dfbbbe4 100644
      for (k = 0; k < 3; k++) {
          if (!s_gpu.xf_seeded)
              s_gpu.xf_min[k] = s_gpu.xf_max[k] = a[k];
-@@ -3499,17 +3663,36 @@ static int xf_clip_poly(const Nv2aVshOutput *in, int n, int pl,
+@@ -3499,17 +3684,36 @@ static int xf_clip_poly(const Nv2aVshOutput *in, int n, int pl,
      return m;
  }
  
@@ -1290,7 +1566,7 @@ index fa82d87..dfbbbe4 100644
      }
      planes = near_z ? 2 : 1;
      in[0] = a; in[1] = b; in[2] = c;
-@@ -3609,15 +3792,209 @@ static void xf_set_viewport(void)
+@@ -3609,15 +3813,290 @@ static void xf_set_viewport(void)
      s_xf_o[2] = of[2];
  }
  
@@ -1489,6 +1765,87 @@ index fa82d87..dfbbbe4 100644
 +    raster_xf_clipped(&s_uq_out[a], &s_uq_out[b], &s_uq_out[c]);
 +}
 +
++/* Offer the batch to the back end with its program not yet run. 0: the
++ * executor has to transform it. */
++static int backend_program_batch(void)
++{
++    const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
++    static int off = -1;
++    BackendBatch bb;
++    Nv2aProgramBatch pb;
++    uint32_t i, a, n = s_gpu.idx_count, lo, hi, bpp = surface_bpp();
++    int seq = 1;
++
++    if (off < 0) {
++        const char *e = getenv("RECOMP_VSH_GPU");     /* 0: always on the CPU */
++        off = (e && e[0] == '0') || getenv("RECOMP_VSH_TRACE") || getenv("RECOMP_FRAME_TRACE");
++    }
++    if (off || !backend_draws() || !s_backend->draw_program || (bpp != 4 && bpp != 2))
++        return 0;
++    pb.program = nv2a_vsh_program(&pb.start, &pb.program_serial);
++    if (!pb.program)
++        return 0;
++
++    lo = hi = s_gpu.idx[0];
++    for (i = 0; i < n; i++) {
++        uint32_t v = s_gpu.idx[i];
++        if (v < lo) lo = v;
++        if (v > hi) hi = v;
++        seq &= v == s_gpu.idx[0] + i;
++    }
++    for (a = 0; a < NV_VERTEX_ATTRS && a < 16; a++) {
++        const VertexAttr *at = &s_gpu.attr[a];
++        Nv2aAttribute *o = &pb.attr[a];
++        uint32_t bytes = attr_elem_bytes(at);
++        o->base = NULL;
++        o->type = at->type;
++        o->size = at->size < 4 ? at->size : 4;
++        o->stride = at->stride;
++        if (!at->size) {
++            memcpy(o->value, s_gpu.imm_attr[a], sizeof o->value);
++            continue;
++        }
++        o->value[0] = o->value[1] = o->value[2] = 0.0f;  /* what fetch_attr leaves */
++        o->value[3] = 1.0f;
++        if (!at->stride)
++            continue;
++        if (s_gpu.inline_active) {
++            if ((uint64_t)at->offset + (uint64_t)hi * at->stride + bytes
++                    > (uint64_t)s_gpu.inline_count * 4)
++                return 0;
++            o->base = (const uint8_t *)s_gpu.inline_buf + at->offset;
++        } else {
++            if (!at->offset)
++                continue;
++            if (!guest_span_ok((uint64_t)at->offset + (uint64_t)lo * at->stride, bytes)
++                || !guest_span_ok((uint64_t)at->offset + (uint64_t)hi * at->stride, bytes))
++                return 0;
++            o->base = mem + at->offset;
++        }
++    }
++    pb.prim = s_gpu.prim;
++    pb.idx = s_gpu.idx;
++    pb.count = n;
++    pb.min_index = lo;
++    pb.max_index = hi;
++    pb.in_order = seq;
++    pb.constants = (const float (*)[4])nv2a_vsh_constant(0);
++    pb.aa_sx = s_gpu.aa_sx;
++    pb.aa_sy = s_gpu.aa_sy;
++    pb.fog_mode = !s_gpu.fog_enable ? 0 : s_gpu.fog_mode ? s_gpu.fog_mode : 0x2601;
++    pb.fog_param[0] = s_gpu.fog_param[0];
++    pb.fog_param[1] = s_gpu.fog_param[1];
++    backend_batch(&bb, 1, backend_wants_rc());
++    pb.batch = &bb.batch;
++    if (!s_backend->draw_program(&bb.surf, &pb))
++        return 0;
++    s_gpu.batches_program++;
++    s_gpu.verts_program += n;
++    s_gpu.tris_drawn += n / 3;              /* near enough for the counters */
++    note_drawn();
++    return 1;
++}
++
  static void raster_batch_program(void)
  {
      uint32_t i, n = s_gpu.idx_count;
@@ -1503,7 +1860,7 @@ index fa82d87..dfbbbe4 100644
      xf_set_viewport();
      {
          const VertexAttr *tc = texcoord_attr();
-@@ -3719,31 +4096,31 @@ static void raster_batch_program(void)
+@@ -3719,31 +4198,31 @@ static void raster_batch_program(void)
      switch (s_gpu.prim) {
      case NV_PRIM_TRIANGLES:
          for (i = 0; i + 2 < n; i += 3)
@@ -1543,7 +1900,7 @@ index fa82d87..dfbbbe4 100644
          }
          break;
      default:
-@@ -3751,8 +4128,9 @@ static void raster_batch_program(void)
+@@ -3751,8 +4230,9 @@ static void raster_batch_program(void)
      }
      /* The batch's triangles, all at once (see xf_queue_push). */
      xf_queue_flush();
@@ -1555,7 +1912,16 @@ index fa82d87..dfbbbe4 100644
  }
  
  static void raster_batch(void)
-@@ -3835,7 +4213,7 @@ static void raster_batch(void)
+@@ -3764,6 +4244,8 @@ static void raster_batch(void)
+     if (s_gpu.idx_count < 3)
+         return;
+     if (batch_uses_program() || batch_is_ffp()) {
++        if (batch_uses_program() && backend_program_batch())
++            return;
+         raster_batch_program();
+         return;
+     }
+@@ -3835,7 +4317,7 @@ static void raster_batch(void)
          break;                             /* points and lines: not yet */
      }
      if (backend_draws())
@@ -1564,7 +1930,7 @@ index fa82d87..dfbbbe4 100644
  
      if (s_gpu.tris_drawn && (s_gpu.tris_drawn % 500) == 0)
          fprintf(stderr, "  [GPU] %u triangles rasterised\n", s_gpu.tris_drawn);
-@@ -3881,15 +4259,23 @@ static void frame_trace_flip(void)
+@@ -3881,15 +4363,23 @@ static void frame_trace_flip(void)
          return;
      }
      if (s_ftrace == 2) {
@@ -1589,6 +1955,15 @@ index fa82d87..dfbbbe4 100644
          s_ftrace = 2;
          fprintf(stderr, "[FTRACE] frame begins (flip %u)\n", s_gpu.flips);
      }
+@@ -4723,7 +5213,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+                     param, s_gpu.color_offset, s_gpu.clip_w, s_gpu.clip_h,
+                     s_gpu.clear_color, 10);
+         clear_surface(param);
+-        if (param & 0x01)                         /* Z */
++        if ((param & 0x01) && !backend_draws())    /* Z, of the CPU rasteriser */
+             zbuf_clear();
+         break;
+ 
 diff --git a/src/kernel/nv2a_pb_exec.c.orig b/src/kernel/nv2a_pb_exec.c.orig
 new file mode 100644
 index 0000000..a513bc7
@@ -7121,7 +7496,7 @@ index 0000000..e3a16e2
 +    s_tot_segments++;
 +}
 diff --git a/src/kernel/nv2a_vsh_interp.c b/src/kernel/nv2a_vsh_interp.c
-index 7a90041..f712e28 100644
+index 7a90041..98d336f 100644
 --- a/src/kernel/nv2a_vsh_interp.c
 +++ b/src/kernel/nv2a_vsh_interp.c
 @@ -30,6 +30,7 @@
@@ -7142,27 +7517,34 @@ index 7a90041..f712e28 100644
  
  static int vsh_dump_enabled(void)
  {
-@@ -51,6 +49,9 @@ static int vsh_dump_enabled(void)
+@@ -51,6 +49,10 @@ static int vsh_dump_enabled(void)
      return s_const_trace;
  }
  
 +static int s_dec_dirty = 1;
 +static int s_sel_dirty = 1;
++static uint32_t s_serial;                /* counts program memory changes */
 +
  static uint32_t field(const uint32_t *ins, int dw, int lo, int width)
  {
      return (ins[dw] >> lo) & ((1u << width) - 1u);
-@@ -68,7 +69,8 @@ void nv2a_vsh_program_word(uint32_t word)
+@@ -67,8 +69,13 @@ void nv2a_vsh_set_load_slot(uint32_t slot)
+ void nv2a_vsh_program_word(uint32_t word)
  {
      if (s_load_slot < NV2A_VSH_SLOTS) {
-         s_program[s_load_slot][s_load_word] = word;
+-        s_program[s_load_slot][s_load_word] = word;
 -        s_program_revision++;
-+        s_dec_dirty = 1;
-+        s_sel_dirty = 1;
++        /* Titles send the same program again and again. */
++        if (s_program[s_load_slot][s_load_word] != word) {
++            s_program[s_load_slot][s_load_word] = word;
++            s_dec_dirty = 1;
++            s_sel_dirty = 1;
++            s_serial++;
++        }
      }
      if (++s_load_word == 4) {
          s_load_word = 0;
-@@ -78,12 +80,14 @@ void nv2a_vsh_program_word(uint32_t word)
+@@ -78,12 +85,14 @@ void nv2a_vsh_program_word(uint32_t word)
  
  void nv2a_vsh_set_start_slot(uint32_t slot)
  {
@@ -7182,17 +7564,18 @@ index 7a90041..f712e28 100644
  
  void nv2a_vsh_set_constant_load(uint32_t index)
  {
-@@ -127,7 +131,8 @@ void nv2a_vsh_set_instruction(uint32_t slot, const uint32_t words[4])
+@@ -127,7 +136,9 @@ void nv2a_vsh_set_instruction(uint32_t slot, const uint32_t words[4])
  {
      if (slot < NV2A_VSH_SLOTS) {
          memcpy(s_program[slot], words, sizeof s_program[slot]);
 -        s_program_revision++;
 +        s_dec_dirty = 1;
 +        s_sel_dirty = 1;
++        s_serial++;
      }
  }
  
-@@ -211,43 +216,91 @@ void nv2a_vsh_constant_component(uint32_t index, uint32_t comp, uint32_t word)
+@@ -211,43 +222,91 @@ void nv2a_vsh_constant_component(uint32_t index, uint32_t comp, uint32_t word)
  
  typedef struct { float v[4]; } vec4;
  
@@ -7311,7 +7694,7 @@ index 7a90041..f712e28 100644
          r.v[0] = -r.v[0]; r.v[1] = -r.v[1];
          r.v[2] = -r.v[2]; r.v[3] = -r.v[3];
      }
-@@ -345,15 +398,16 @@ static vec4 run_ilu(uint32_t op, vec4 c)
+@@ -345,15 +404,16 @@ static vec4 run_ilu(uint32_t op, vec4 c)
      return r;
  }
  
@@ -7332,7 +7715,7 @@ index 7a90041..f712e28 100644
          float c0 = outregs[3][k], c1 = outregs[4][k];
          out->d0[k] = c0 > 1.0f ? 1.0f : (c0 >= 0.0f ? c0 : 0.0f);
          out->d1[k] = c1 > 1.0f ? 1.0f : (c1 >= 0.0f ? c1 : 0.0f);
-@@ -365,273 +419,355 @@ static void vsh_finish(Nv2aVshOutput *out, const vec4 *opos,
+@@ -365,273 +425,362 @@ static void vsh_finish(Nv2aVshOutput *out, const vec4 *opos,
      memcpy(out->tex[3], outregs[12], sizeof out->tex[3]);
  }
  
@@ -7350,8 +7733,7 @@ index 7a90041..f712e28 100644
 -}
 -
 -/* ---- the same execution from decoded instructions ------------------------ *
-+/* ---- x86-64 compiler ------------------------------------------------------
-  *
+- *
 - * vsh_run_fields below pulls every field of every instruction out of the
 - * packed words with field() -- about thirty shifts and masks an instruction --
 - * and does it again for every vertex, although the program only changes when
@@ -7359,7 +7741,8 @@ index 7a90041..f712e28 100644
 - * the start slot to its FINAL instruction, into plain structs, and each vertex
 - * runs from those with the same read, write and output rules and the same
 - * run_mac/run_ilu arithmetic, so the results are identical.
-- *
++/* ---- x86-64 compiler ------------------------------------------------------
+  *
 - * RECOMP_VSH_DECODED=0 runs the field() loop instead. RECOMP_VSH_CHECK=1 runs
 - * both on every vertex and reports any output that differs. RECOMP_VSH_DUMP
 - * uses the field() loop, which owns the disassembly. */
@@ -7787,8 +8170,9 @@ index 7a90041..f712e28 100644
      }
 -    return 0;
 +    return NULL;                                 /* no end: leave it alone */
-+}
-+
+ }
+ 
+-static int vsh_run_fields(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out);
 +static void jit_select(void)
 +{
 +    static int enabled = -1;
@@ -7832,10 +8216,16 @@ index 7a90041..f712e28 100644
 +        s_jit_n = 0;
 +    s_jit_cache[s_jit_n].hash = h;
 +    s_jit_cache[s_jit_n++].fn = s_jit_fn;
- }
++}
 +#endif
- 
--static int vsh_run_fields(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out);
++
++const uint32_t (*nv2a_vsh_program(uint32_t *start, uint32_t *serial))[4]
++{
++    *start = s_start_slot;
++    *serial = s_serial;
++    return s_cxt_write ? NULL : (const uint32_t (*)[4])s_program;
++}
++
 +int nv2a_vsh_prepare(void)
 +{
 +    if (s_dec_dirty)
@@ -7911,7 +8301,7 @@ index 7a90041..f712e28 100644
  {
      static int dump = -1;
      static uint32_t dumped[16];
-@@ -661,19 +797,34 @@ static int vsh_run_fields(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out
+@@ -661,19 +810,34 @@ static int vsh_run_fields(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out
          }
      }
  
@@ -7955,7 +8345,7 @@ index 7a90041..f712e28 100644
          if (mac)
              mres = run_mac(mac, a, b, c, &a0);
          if (ilu)
-@@ -694,8 +845,8 @@ static int vsh_run_fields(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out
+@@ -694,8 +858,8 @@ static int vsh_run_fields(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out
              if (d) write_masked(d, &ires, ilu_mask);
          }
          if (omask) {
@@ -7966,7 +8356,7 @@ index 7a90041..f712e28 100644
                  if (s_cxt_write && oaddr < NV2A_VSH_CONSTANTS)
                      write_masked(s_const[oaddr], src, omask);
              } else if (oaddr == 0) {
-@@ -704,8 +855,8 @@ static int vsh_run_fields(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out
+@@ -704,8 +868,8 @@ static int vsh_run_fields(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out
                  write_masked(outregs[oaddr], src, omask);
              }
          }
@@ -7978,7 +8368,7 @@ index 7a90041..f712e28 100644
          }
      }
 diff --git a/src/kernel/nv2a_vsh_interp.h b/src/kernel/nv2a_vsh_interp.h
-index bacf505..1312db9 100644
+index bacf505..34621d8 100644
 --- a/src/kernel/nv2a_vsh_interp.h
 +++ b/src/kernel/nv2a_vsh_interp.h
 @@ -37,6 +37,11 @@ typedef struct {
@@ -7993,8 +8383,19 @@ index bacf505..1312db9 100644
  void nv2a_vsh_set_load_slot(uint32_t slot);           /* _PROGRAM_LOAD      */
  void nv2a_vsh_program_word(uint32_t word);            /* _PROGRAM(i)        */
  void nv2a_vsh_set_start_slot(uint32_t slot);          /* _PROGRAM_START     */
+@@ -60,6 +65,10 @@ const float *nv2a_vsh_constant(uint32_t index);   /* for traces */
+ /* One component of a constant, raw bits: the viewport methods write c[58]
+  * (scale) and c[59] (offset) a word at a time rather than via _CONSTANT. */
+ void nv2a_vsh_constant_component(uint32_t index, uint32_t comp, uint32_t word);
++/* The loaded program, for a back end that runs it elsewhere: program memory,
++ * the start slot and a number that changes whenever the memory does. NULL
++ * when the program may write constants. */
++const uint32_t (*nv2a_vsh_program(uint32_t *start, uint32_t *serial))[4];
+ void nv2a_vsh_set_instruction(uint32_t slot, const uint32_t words[4]);
+ 
+ #endif
 diff --git a/src/kernel/xbox_memory_layout.c b/src/kernel/xbox_memory_layout.c
-index 36739a1..2c5a8a2 100644
+index 36739a1..b8d2638 100644
 --- a/src/kernel/xbox_memory_layout.c
 +++ b/src/kernel/xbox_memory_layout.c
 @@ -1836,20 +1836,32 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
@@ -8039,6 +8440,34 @@ index 36739a1..2c5a8a2 100644
                      }
                      /* Periodic, because what the title submits at init is not
                       * what it submits once it is drawing a menu, and the
+@@ -1924,7 +1936,26 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
+         *(volatile uint32_t *)((uintptr_t)(XBOX_KERNEL_DATA_BASE + KDATA_TICK_COUNT)
+                                + g_memory_offset) = GetTickCount();
+ 
+-        Sleep(0);  /* yield; the waiter is spinning on another core */
++        /* RECOMP_GPU_NAP_US=<n>: with nothing new submitted for a while, sleep
++         * n microseconds between passes instead of only yielding. For machines
++         * where a core that never rests is a quarter of the CPU and heat the
++         * others pay for; it adds up to n to how soon work is noticed. */
++        {
++            static long nap_us = -1;
++            static unsigned idle;
++            static uint32_t seen;
++            uint32_t put = *(volatile uint32_t *)((char *)regs + NV2A_USER_DMA_PUT);
++            if (nap_us < 0) {
++                const char *e = getenv("RECOMP_GPU_NAP_US");
++                nap_us = e ? atol(e) : 0;
++                if (nap_us < 0 || nap_us > 1000) nap_us = 0;
++            }
++            if (put != seen) { seen = put; idle = 0; }
++            if (nap_us && ++idle > 40)
++                xbox_HostSleepNs((uint64_t)nap_us * 1000u);
++            else
++                Sleep(0);  /* yield; the waiter is spinning on another core */
++        }
+     }
+     return 0;
+ }
 diff --git a/tests/nv2a_pb_walk/nv2a_pb_walk_test.c b/tests/nv2a_pb_walk/nv2a_pb_walk_test.c
 index b7f6bfb..25b4fd8 100644
 --- a/tests/nv2a_pb_walk/nv2a_pb_walk_test.c

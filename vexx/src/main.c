@@ -375,6 +375,9 @@ found:
     return TRUE;
 }
 
+/* For the settings menu's level list (nv2a_d3d11_backend.c). */
+const char *vexx_game_dir(void) { return s_game_dir; }
+
 /* This is a WIN32-subsystem exe, so when it is double-clicked stdout/stderr
  * are not connected to anything and every diagnostic -- including the crash
  * report from the VEH handler -- is silently thrown away. If nobody redirected
