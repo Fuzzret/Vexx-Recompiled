@@ -27,16 +27,19 @@ if [ "${1:-}" != "--native" ] && [ "${VEXX_IN_DOCKER:-}" != "1" ]; then
         -v "$ROOT:/src" vexx-r36s-build sh /src/r36s/build.sh
 fi
 
+# The faster form of the generated code (vexx/src/recomp/gen_opt), which the
+# build uses when it is there.
+python3 "$ROOT/tools/optimize_gen.py" > /dev/null
+
 BUILD="$ROOT/vexx/build-r36s"
 if [ "${VEXX_IN_DOCKER:-}" = "1" ]; then
     TOOLCHAIN="-DCMAKE_TOOLCHAIN_FILE=$ROOT/vexx/cmake/aarch64-linux-gnu.cmake"
 else
     TOOLCHAIN=""
 fi
-# The generated code is several hundred thousand lines; -O1 builds it in a
-# fraction of the time and memory of -O2. Raise with VEXX_GEN_OPT=-O2.
+# -O2 matters on this CPU. VEXX_GEN_OPT=-O1 for a build machine short of memory.
 cmake -S "$ROOT/vexx" -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Release \
-      -DVEXX_GEN_OPT="${VEXX_GEN_OPT:--O1}" $TOOLCHAIN
+      -DVEXX_GEN_OPT="${VEXX_GEN_OPT:--O2}" $TOOLCHAIN
 cmake --build "$BUILD"
 
 rm -rf "$OUT"
