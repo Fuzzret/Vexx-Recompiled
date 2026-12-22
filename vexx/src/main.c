@@ -361,6 +361,30 @@ static BOOL try_game_dir(const char *dir, char *out)
     return TRUE;
 }
 
+/* VEXX_BOOT_LEVEL=data\levels\...\x.atr (as in the disc's Game.txt): start in
+ * that level instead of the front end, for tests. It replaces the name of the
+ * first level in the loaded program, so it can be at most as long. Pause and
+ * saving do not work in a game started this way. */
+static void boot_level(void)
+{
+    static const char first[] = "$\\Data\\Levels\\frontend\\MemoryCard\\Begin\\Begin.atr";
+    const char *want = getenv("VEXX_BOOT_LEVEL");
+    char *p, *end;
+    if (!want || !*want) return;
+    if (strlen(want) + 2 >= sizeof first) {
+        fprintf(stderr, "[BOOT] VEXX_BOOT_LEVEL is too long (at most %d characters)\n", (int)sizeof first - 3);
+        return;
+    }
+    p = (char *)((uintptr_t)XBOX_BASE_ADDRESS + g_xbox_mem_offset);
+    for (end = p + 0x2F0000; p < end; p++)   /* the whole program */
+        if (*p == '$' && !memcmp(p, first, sizeof first)) {
+            snprintf(p, sizeof first, "$\\%s", want);
+            fprintf(stderr, "[BOOT] starting in %s\n", p);
+            return;
+        }
+    fprintf(stderr, "[BOOT] VEXX_BOOT_LEVEL: first level name not found\n");
+}
+
 static BOOL find_game_dir(void)
 {
     const char *env = getenv("VEXX_GAME_DIR");
@@ -860,6 +884,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
     }
 
     g_xbox_mem_offset = xbox_GetMemoryOffset();
+    boot_level();
     printf("Xbox memory mapped. Offset: 0x%llX\n", (unsigned long long)g_xbox_mem_offset);
 
     /* Back the kernel thunk addresses (0xFE000000 + 4 * slot) with memory.
@@ -908,7 +933,10 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
     /* Step 4: Set game directory for file I/O path translation */
     {
         extern void xbox_path_init(const char *game_dir, const char *save_dir);
-        xbox_path_init(s_game_dir, NULL);
+        /* Saves and the emulated hard disk: %LOCALAPPDATA%\xboxrecomp, or this
+         * folder, so that a test run leaves the player's saves alone. */
+        const char *save_dir = getenv("VEXX_SAVE_DIR");
+        xbox_path_init(s_game_dir, save_dir && *save_dir ? save_dir : NULL);
     }
 
     /* Step 5: Initialize kernel bridge (thunk table in Xbox memory) */

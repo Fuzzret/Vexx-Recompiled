@@ -655,10 +655,69 @@ static int level_state_now(uint32_t game)
     return vexx_guest_rd32(v + 0x28) ? 2 : 0;
 }
 
+/* VEXX_TOUR=<file>: a test run through many levels. The file lists level
+ * paths, one per line, as in the disc's Game.txt ("data\levels\..."). Each is
+ * played for VEXX_TOUR_SECS (default 12) once it is running, then the next is
+ * asked for as the F10 menu would. One "[TOUR]" line per level says how long
+ * the load took and the frame rate; tools/level_tour.py reads them. Start in a
+ * level (VEXX_BOOT_LEVEL), because the front end is not one. */
+#ifdef _WIN32
+#include <stdlib.h>
+#include <windows.h>
+extern volatile LONG vexx_flip_count;
+
+static void tour_step(void)
+{
+    static FILE *list;
+    static int off;
+    static unsigned secs;
+    static char now[160] = "(boot)";
+    static ULONGLONG asked, running;
+    static LONG flips;
+    ULONGLONG t = GetTickCount64();
+    char line[160];
+
+    if (off) return;
+    if (!list) {
+        const char *f = getenv("VEXX_TOUR"), *n = getenv("VEXX_TOUR_SECS");
+        if (!f || !*f || !(list = fopen(f, "r"))) { off = 1; return; }
+        secs = n && atoi(n) > 0 ? (unsigned)atoi(n) : 12;
+        asked = t;
+    }
+    if (s_level_state != 0 || s_level_wanted) { running = 0; return; }
+    if (!running) {
+        running = t;
+        flips = vexx_flip_count;
+        fprintf(stderr, "[TOUR] running %s after %.1f s\n", now, (t - asked) / 1000.0);
+        fflush(stderr);
+    }
+    if (t - running < secs * 1000ull) return;
+    fprintf(stderr, "[TOUR] done %s: %.1f fps over %.1f s\n", now,
+            (vexx_flip_count - flips) * 1000.0 / (double)(t - running), (t - running) / 1000.0);
+    do {
+        if (!fgets(line, sizeof line, list)) {
+            fprintf(stderr, "[TOUR] finished\n");
+            fflush(stderr);
+            off = 1;
+            return;
+        }
+        line[strcspn(line, "\r\n")] = 0;
+    } while (!line[0] || line[0] == '#');
+    snprintf(now, sizeof now, "%s", line);
+    asked = t;
+    running = 0;
+    vexx_level_request(line);
+    fflush(stderr);
+}
+#else
+static void tour_step(void) { }
+#endif
+
 void sub_00120850_enter(void)
 {
     uint32_t game = g_ecx, sv[8], name, i;
     s_level_state = level_state_now(game);
+    tour_step();
     if (!s_level_wanted) return;
     if (s_level_state != 0) {
         if (s_level_state == 1) s_level_wanted = 0;
