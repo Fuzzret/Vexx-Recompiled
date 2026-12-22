@@ -3,6 +3,7 @@
 
     py -3 tools/level_tour.py [--exe Vexx.exe] [--secs 12] [--jobs 3] [--idle]
                               [--only TEXT] [--rounds N] [--env NAME=VALUE]
+                              [--set vsync=0]
 
 The levels are shared out over --jobs copies of the game, each with its own
 save folder, so the player's saves are not touched. A made-up but repeatable
@@ -124,7 +125,7 @@ class Run:
         if os.path.exists(pdb):
             shutil.copy(pdb, os.path.join(self.dir, "Vexx.pdb"))
         with open(os.path.join(self.dir, "vexx_settings.ini"), "w") as fh:
-            fh.write("[audio]\nvolume=0\n")
+            fh.write("[audio]\nvolume=0\n[graphics]\n" + "\n".join(a.set) + "\n")
         with open(os.path.join(self.dir, "tour.txt"), "w") as fh:
             fh.write("\n".join(levels) + "\n")
         env = dict(os.environ, VEXX_GAME_DIR=a.game, VEXX_SAVE_DIR=os.path.join(self.dir, "saves"),
@@ -157,9 +158,9 @@ class Run:
             if m:
                 self.now, self.load, self.last = m.group(1), float(m.group(2)), time.time()
                 self.shot_at = time.time() + self.a.secs * 0.6
-            m = re.match(r"\[TOUR\] done (.*): ([\d.]+) fps", line)
+            m = re.match(r"\[TOUR\] done (.*): ([\d.]+) fps over [\d.]+ s, worst (\d+) ms, (\d+) over", line)
             if m:
-                self.results.append((m.group(1), self.load, float(m.group(2))))
+                self.results.append((m.group(1), self.load, float(m.group(2)), int(m.group(3)), int(m.group(4))))
                 self.last, self.shot_at = time.time(), None
                 self.now = "loading after " + m.group(1)
             if line.startswith("[TOUR] finished"):
@@ -205,6 +206,7 @@ def main():
     ap.add_argument("--idle", action="store_true")
     ap.add_argument("--only", default="")
     ap.add_argument("--env", action="append", default=[])
+    ap.add_argument("--set", action="append", default=[], help="a [graphics] setting")
     a = ap.parse_args()
     a.exe, a.game, a.out = map(os.path.abspath, (a.exe, a.game, a.out))
     os.makedirs(a.out, exist_ok=True)
@@ -229,11 +231,11 @@ def main():
                 runs.append(Run(a, n, r.rest))
                 n += 1
         time.sleep(0.3)
-    print("%-62s %6s %6s" % ("level", "load s", "fps"))
+    print("%-62s %6s %6s %8s %7s" % ("level", "load s", "fps", "worst ms", ">25 ms"))
     for r in runs:
-        for lv, load, fps in r.results:
+        for lv, load, fps, worst, slow in r.results:
             if lv != "(boot)":
-                print("%-62s %6.1f %6.1f" % (lv.replace("data\\levels\\", ""), load, fps))
+                print("%-62s %6.1f %6.1f %8d %7d" % (lv.replace("data\\levels\\", ""), load, fps, worst, slow))
     done = sum(len([1 for x in r.results if x[0] != "(boot)"]) for r in runs)
     print("\n%d of %d levels in %.0f s" % (done, len(levels), time.time() - t0))
     for k, r in enumerate(runs):

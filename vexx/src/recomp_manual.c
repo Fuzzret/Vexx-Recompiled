@@ -682,6 +682,10 @@ static void tour_step(void)
     static char now[160] = "(boot)";
     static ULONGLONG asked, running;
     static LONG flips;
+    static LARGE_INTEGER hz, last;
+    static double worst;
+    static int slow;
+    LARGE_INTEGER c;
     ULONGLONG t = GetTickCount64();
     char line[160];
 
@@ -696,12 +700,25 @@ static void tour_step(void)
     if (!running) {
         running = t;
         flips = vexx_flip_count;
+        QueryPerformanceFrequency(&hz);
+        QueryPerformanceCounter(&last);
+        worst = 0;
+        slow = 0;
         fprintf(stderr, "[TOUR] running %s after %.1f s\n", now, (t - asked) / 1000.0);
         fflush(stderr);
     }
+    {   /* time between two game updates */
+        double ms;
+        QueryPerformanceCounter(&c);
+        ms = (double)(c.QuadPart - last.QuadPart) * 1000.0 / (double)hz.QuadPart;
+        last = c;
+        if (ms > worst) worst = ms;
+        if (ms > 25.0) slow++;
+        if (ms > 50.0) fprintf(stderr, "[TOUR] frame of %.0f ms, %.1f s in\n", ms, (t - running) / 1000.0);
+    }
     if (t - running < secs * 1000ull) return;
-    fprintf(stderr, "[TOUR] done %s: %.1f fps over %.1f s\n", now,
-            (vexx_flip_count - flips) * 1000.0 / (double)(t - running), (t - running) / 1000.0);
+    fprintf(stderr, "[TOUR] done %s: %.1f fps over %.1f s, worst %.0f ms, %d over 25 ms\n", now,
+            (vexx_flip_count - flips) * 1000.0 / (double)(t - running), (t - running) / 1000.0, worst, slow);
     do {
         if (!fgets(line, sizeof line, list)) {
             fprintf(stderr, "[TOUR] finished\n");
