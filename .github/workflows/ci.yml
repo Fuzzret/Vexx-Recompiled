@@ -85,7 +85,7 @@ jobs:
         shell: bash
         run: |
           cmake --build vexx/build --config Release --target \
-            vexx_glue xbox_kernel xbox_d3d8 xbox_dsound xbox_input xbox_usb \
+            vexx_glue xbox_kernel ${{ runner.os == 'Windows' && 'xbox_d3d8' || '' }} xbox_dsound xbox_input xbox_usb \
             xbox_apu xbox_nv2a xbox_video
 
   # The R36S build image: builds r36s/Dockerfile and cross-compiles the same
@@ -108,7 +108,7 @@ jobs:
           docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/src" vexx-r36s-build sh -c '
             cmake -S vexx -B vexx/build-r36s -G Ninja -DCMAKE_BUILD_TYPE=Release \
               -DCMAKE_TOOLCHAIN_FILE=/src/vexx/cmake/aarch64-linux-gnu.cmake &&
-            cmake --build vexx/build-r36s --target vexx_glue xbox_kernel xbox_d3d8 \
+            cmake --build vexx/build-r36s --target vexx_glue xbox_kernel \
               xbox_dsound xbox_input xbox_usb xbox_apu xbox_nv2a xbox_video &&
             aarch64-linux-gnu-readelf -h vexx/build-r36s/CMakeFiles/vexx_glue.dir/src/main_posix.c.o |
               grep -q "Machine:.*AArch64" && echo "main_posix.c.o is AArch64"'
