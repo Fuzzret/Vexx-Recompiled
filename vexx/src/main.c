@@ -108,6 +108,7 @@ static char s_xbe_path[MAX_PATH];
 /* ── Forward declarations ──────────────────────────────────── */
 
 static BOOL load_xbe(const char *path, void **out_data, size_t *out_size);
+extern int recomp_dispatch_init(void);   /* generated (recomp_dispatch.c) */
 /* Background flusher for the buffered log (see WinMain). */
 static void log_flush_all(void)
 {

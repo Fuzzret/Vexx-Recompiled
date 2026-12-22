@@ -21,7 +21,10 @@
   Script 02, `build.sh` and `Vexx.sh` were changed and only checked for syntax.
 - Do not regenerate the game code with the v0.19 translator yet. Its output is
   untested and the Microsoft compiler gets stuck on it. Script 02 now keeps the
-  old code as `gen-<date>`.
+  old code as `gen-<date>`. The installer has the v0.16 translator, which does
+  reproduce the present code; script 02 still runs v0.19.
+- Try `VexxSetup.exe` with a real disc dump and on a PC without developer tools.
+  So far it has run on one PC, with an image rebuilt from the extracted files.
 - Look at widescreen `stretch` and the split-screen minigames.
 
 ## Worth doing next

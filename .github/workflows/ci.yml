@@ -37,6 +37,10 @@ jobs:
           git -C xboxrecomp checkout "$pin"
       - name: Apply patch
         run: git -C xboxrecomp apply --check --ignore-whitespace ../patches/xboxrecomp-local-changes.patch
+      - name: Apply the installer's translator patch to v0.16.0
+        run: |
+          git -C xboxrecomp checkout f0f8a461496a4f23d9b0aeaa284b8d70ba7ab82b
+          git -C xboxrecomp apply --check --ignore-whitespace ../patches/xboxrecomp-translator-v0.16.patch
 
   # Compile the toolkit and Vexx's own sources on every platform the port
   # targets. The generated code needs the game, so it is not built here:

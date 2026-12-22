@@ -9,12 +9,19 @@ A static recompilation port of the original Xbox game **Vexx** (Acclaim, 2003), 
 | Path | Purpose |
 |------|---------|
 | `vexx/` | The game project: CMake build, `main.c` (Windows) and `main_posix.c` (Linux), hand-written recompiled functions (`recomp_manual.c`), NV2A renderers for Direct3D 11 (Windows) and OpenGL ES 3.0 (Linux) |
+| `installer/` | `VexxSetup.exe`: installs the game on Windows from a disc image alone |
 | `r36s/` | R36S / PortMaster build: Docker cross-build image, build script, launcher |
 | `patches/` | Local changes to XboxRecomp (apply to the upstream commit noted below) |
 | `01`–`04 *.ps1` | Setup, disassemble/recompile, build, and run scripts |
 | `xboxrecomp/` | *Not tracked.* Cloned by script 01 |
 
 `vexx/src/recomp/gen/` (generated C) is not tracked; regenerate it with script 02.
+
+## Installing on Windows
+
+`VexxSetup.exe` needs only your own disc image: choose the `.iso`, press
+Install, and it builds the game on your PC. See
+[installer/README.md](installer/README.md), also for how to build the setup.
 
 ## Building
 
