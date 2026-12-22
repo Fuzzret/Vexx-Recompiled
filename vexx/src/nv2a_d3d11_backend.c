@@ -702,6 +702,35 @@ static void blit(ID3D11ShaderResourceView *src, ID3D11RenderTargetView *dst,
     ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 1, &none);
 }
 
+extern uint32_t xbox_ContiguousTurnover(uint32_t va, uint32_t size);
+
+/* ---- surfaces the title has freed ---- */
+
+/* A target or depth buffer stands for guest memory, and the title frees that
+ * memory when it leaves a level. Kept past that, a dirty one was read back
+ * over whatever had been loaded there since (a 256 x 256 picture across the
+ * next level's texture records: crashes and wrong textures), and could be
+ * sampled in place of a new texture at the same address. So each remembers
+ * how often its pages had changed hands when it was made. */
+typedef struct { uint32_t all, own; } Owner;
+
+static uint32_t owner_bytes(uint32_t pitch, uint32_t h) { return pitch && h ? pitch * h : 1; }
+
+static void owner_note(Owner *o, uint32_t va, uint32_t bytes)
+{
+    o->all = xbox_ContiguousTurnover(0, 0);     /* first: a change in between is looked at again */
+    o->own = xbox_ContiguousTurnover(va, bytes);
+}
+
+static int owner_gone(Owner *o, uint32_t va, uint32_t bytes)
+{
+    uint32_t all = xbox_ContiguousTurnover(0, 0);
+    if (all == o->all) return 0;
+    if (xbox_ContiguousTurnover(va, bytes) != o->own) return 1;
+    o->all = all;
+    return 0;
+}
+
 /* ---- render targets (one per guest colour surface) -------------------- */
 
 /* A guest surface is w x h pixels; its render target is rw x rh = w x h times
@@ -723,6 +752,7 @@ typedef struct {
     int                       ms_dirty;
     int                       dirty;
     uint64_t                  last_used, drawn_frame;
+    Owner                     owner;
 } Target;
 
 typedef struct {
@@ -732,6 +762,7 @@ typedef struct {
     ID3D11DepthStencilView   *dsv;
     ID3D11ShaderResourceView *srv;         /* depth, for shadow maps */
     uint64_t                  last_used;
+    Owner                     owner;
 } Depth;
 
 #define MAX_TARGETS 12
@@ -751,6 +782,26 @@ static void target_release(Target *t)
     if (t->resolve) ID3D11Texture2D_Release(t->resolve);
     if (t->staging) ID3D11Texture2D_Release(t->staging);
     memset(t, 0, sizeof *t);
+}
+
+static void depth_release(Depth *d)
+{
+    if (d->dsv) ID3D11DepthStencilView_Release(d->dsv);
+    if (d->srv) ID3D11ShaderResourceView_Release(d->srv);
+    if (d->tex) ID3D11Texture2D_Release(d->tex);
+    memset(d, 0, sizeof *d);
+}
+
+/* Let go of what the title has freed. Only where no Target or Depth is held. */
+static void drop_freed(void)
+{
+    int i;
+    for (i = 0; i < MAX_TARGETS; i++)
+        if (s_tg[i].tex && owner_gone(&s_tg[i].owner, s_tg[i].va, owner_bytes(s_tg[i].pitch, s_tg[i].h)))
+            target_release(&s_tg[i]);
+    for (i = 0; i < MAX_DEPTHS; i++)
+        if (s_dp[i].tex && owner_gone(&s_dp[i].owner, s_dp[i].va, owner_bytes(s_dp[i].gw * 2, s_dp[i].gh)))
+            depth_release(&s_dp[i]);
 }
 
 static void readback(Target *t);
@@ -857,6 +908,7 @@ static Target *target_for(const Nv2aSurface *s)
         return NULL;
     }
     while (sc > 1 && (w * sc > 8192 || h * sc > 8192)) sc--;
+    drop_freed();
     for (i = 0; i < MAX_TARGETS; i++) {
         t = &s_tg[i];
         if (t->tex && t->va == s->color_va && t->w == w && t->h == h && t->bpp == bpp
@@ -931,6 +983,7 @@ static Target *target_for(const Nv2aSurface *s)
     }
     victim->last_used = ++s_use_clock;
     victim->dirty = 0;
+    owner_note(&victim->owner, victim->va, owner_bytes(victim->pitch, h));
     target_seed(victim);
     return victim;
 }
@@ -954,12 +1007,7 @@ static ID3D11DepthStencilView *depth_for(uint32_t zeta_va, const Target *t)
         if (!d->tex) { victim = d; break; }
         if (!victim || d->last_used < victim->last_used) victim = d;
     }
-    if (victim->tex) {
-        ID3D11DepthStencilView_Release(victim->dsv);
-        if (victim->srv) ID3D11ShaderResourceView_Release(victim->srv);
-        ID3D11Texture2D_Release(victim->tex);
-        memset(victim, 0, sizeof *victim);
-    }
+    if (victim->tex) depth_release(victim);
     {
         D3D11_TEXTURE2D_DESC td;
         D3D11_DEPTH_STENCIL_VIEW_DESC dd;
@@ -996,6 +1044,7 @@ static ID3D11DepthStencilView *depth_for(uint32_t zeta_va, const Target *t)
     }
     victim->va = zeta_va; victim->w = w; victim->h = h;
     victim->gw = t->w; victim->gh = t->h; victim->samples = t->samples;
+    owner_note(&victim->owner, zeta_va, owner_bytes(t->w * 2, t->h));    /* 16 bits at least */
     victim->last_used = ++s_use_clock;
     return victim->dsv;
 }
@@ -1022,6 +1071,10 @@ static void readback(Target *t)
     uint32_t x, y;
     double t0 = now_ms();
 
+    if (owner_gone(&t->owner, t->va, owner_bytes(t->pitch, t->h))) {
+        t->dirty = 0;                   /* not its memory any more */
+        return;
+    }
     target_read(t);
     if (t->resolve) {
         blit(t->srv, t->resolve_rtv, 0, 0, (float)t->w, (float)t->h, 0, NULL);
@@ -1064,11 +1117,7 @@ static void targets_flush(void)
         target_release(&s_tg[i]);
     }
     for (i = 0; i < MAX_DEPTHS; i++) {
-        if (!s_dp[i].tex) continue;
-        ID3D11DepthStencilView_Release(s_dp[i].dsv);
-        if (s_dp[i].srv) ID3D11ShaderResourceView_Release(s_dp[i].srv);
-        ID3D11Texture2D_Release(s_dp[i].tex);
-        memset(&s_dp[i], 0, sizeof s_dp[i]);
+        if (s_dp[i].tex) depth_release(&s_dp[i]);
     }
 }
 
@@ -3094,7 +3143,8 @@ typedef struct {
 } RcConsts;
 
 #define RC_KEY_WORDS 40
-#define RC_CACHE     256
+#define RC_CACHE     1024               /* a tour of every level makes some 300 */
+#define RC_HASH      4096               /* a power of two, well above RC_CACHE */
 
 typedef struct {
     uint32_t           key[RC_KEY_WORDS];
@@ -3108,6 +3158,7 @@ typedef struct {
 
 static RcShader            s_rcs[RC_CACHE];
 static int                 s_nrcs;
+static uint16_t s_rc_slot[RC_HASH];      /* hash of a key -> index + 1; open addressing */
 static ID3D11VertexShader *s_rc_vs;
 static ID3D11InputLayout  *s_rc_layout;
 static ID3D11Buffer       *s_rc_cb, *s_rc_vb;
@@ -3356,6 +3407,7 @@ static ID3D11PixelShader *rc_shader(const Nv2aBatch *b, uint32_t bound)
     const Nv2aCombiner *rc = b->rc;
     uint32_t key[RC_KEY_WORDS], n = rc->control & 0xFF, s, clip = 0, mode, bump = 0;
     int k = 0, i, st, built;
+    uint32_t h, h0;
     double t0;
     RcShader *e;
     ID3DBlob *psb;
@@ -3375,15 +3427,23 @@ static ID3D11PixelShader *rc_shader(const Nv2aBatch *b, uint32_t bound)
         key[k++] = rc->color_icw[s]; key[k++] = rc->alpha_icw[s];
         key[k++] = rc->color_ocw[s]; key[k++] = rc->alpha_ocw[s];
     }
-    for (i = 0; i < s_nrcs; i++)
-        if (!memcmp(s_rcs[i].key, key, sizeof key))
-            return s_rcs[i].ps;
-    if (s_nrcs == RC_CACHE) {           /* full: recycle the oldest */
-        if (s_rcs[0].ps) ID3D11PixelShader_Release(s_rcs[0].ps);
-        memmove(&s_rcs[0], &s_rcs[1], sizeof(s_rcs[0]) * (RC_CACHE - 1));
-        s_nrcs--;
+    for (h = 2166136261u, i = 0; i < k; i++) h = (h ^ key[i]) * 16777619u;
+    h ^= h >> 15;
+    for (h0 = h;; h++) {
+        i = s_rc_slot[h & (RC_HASH - 1)];
+        if (!i) break;
+        if (!memcmp(s_rcs[i - 1].key, key, sizeof key))
+            return s_rcs[i - 1].ps;
+    }
+    if (s_nrcs == RC_CACHE) {           /* full: start over, from the kept shaders */
+        for (i = 0; i < s_nrcs; i++)
+            if (s_rcs[i].ps) ID3D11PixelShader_Release(s_rcs[i].ps);
+        memset(s_rc_slot, 0, sizeof s_rc_slot);
+        s_nrcs = 0;
+        h = h0;
     }
     e = &s_rcs[s_nrcs++];
+    s_rc_slot[h & (RC_HASH - 1)] = (uint16_t)s_nrcs;
     memcpy(e->key, key, sizeof key);
     e->ps = NULL;
     rc_source(rc, bound, clip, b->bump_input);

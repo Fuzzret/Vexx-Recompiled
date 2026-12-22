@@ -581,6 +581,45 @@ void sub_00191BD0(void)
     g_esp += 4;
 }
 
+/* ── Vexx: a texture that is no longer one ─────────────────────
+ *
+ * A sprite's texture number (0x000E8370) led to rubbish in the game's texture
+ * table ([0x0024F1A8]; 48 bytes a record, the D3D texture at +0x14) and D3D's
+ * SetTexture (0x0018DC90; args: stage, texture) wrote through it. The number
+ * came from a record our renderer had written a picture over (fixed: see
+ * owner_gone in nv2a_d3d11_backend.c). This stays as a net under the OpenGL ES
+ * renderer, which has no such check, and under anything else: draw without the
+ * texture and log what there is to know. */
+void sub_0018DC90_enter(void)
+{
+    static int said;
+    uint32_t tex = vexx_guest_rd32(g_esp + 8), pool, i;
+
+    if (!tex) return;
+    i = vexx_guest_rd32(g_esp);         /* D3D itself binds surfaces this way */
+    if (i >= 0x0018C000u && i < 0x0019EB00u) return;
+    if (!(tex & 3) && ((tex >= 0x10000u && tex < 0x04000000u) || (tex >= 0x80000000u && tex < 0x84000000u))
+        && (vexx_guest_rd32(tex) & 0x70000u) == 0x40000u)      /* D3DCOMMON_TYPE_TEXTURE */
+        return;
+    *(volatile uint32_t *)((uintptr_t)(g_esp + 8) + g_xbox_mem_offset) = 0;
+    if (said++ >= 8) return;
+    pool = vexx_guest_rd32(0x24F1A8);
+    fprintf(stderr, "[TEX] stage %u: %08X is not a texture, drawn without; from %08X, number %d (%08X), table %08X of %u\n",
+            vexx_guest_rd32(g_esp + 4), tex, vexx_guest_rd32(g_esp), (int)g_edi, g_edi,
+            vexx_is_ptr(pool) ? vexx_guest_rd32(pool) : 0, vexx_is_ptr(pool) ? vexx_guest_rd32(pool + 4) : 0);
+    fprintf(stderr, "[TEX]  sprite %08X:", g_esi);
+    for (i = 0; i < 0x40 && vexx_is_ptr(g_esi); i += 4) fprintf(stderr, " %08X", vexx_guest_rd32(g_esi + i));
+    /* its frames: +0x0C how many (10 bits), +0x1C the first, 32 bytes each,
+     * the texture number at +0x18 */
+    pool = vexx_is_ptr(g_esi) ? vexx_guest_rd32(g_esi + 0x1C) : 0;
+    fprintf(stderr, "\n[TEX]  frames at %08X:", pool);
+    for (i = 0; i < 0x80 && vexx_is_ptr(pool); i += 4) fprintf(stderr, " %08X", vexx_guest_rd32(pool + i));
+    fprintf(stderr, "\n[TEX]  stack:");
+    for (i = 0; i < 0x80; i += 4) fprintf(stderr, " %08X", vexx_guest_rd32(g_esp + i));
+    fprintf(stderr, "\n");
+    fflush(stderr);
+}
+
 /* ── Vexx: level select (the F10 menu) ─────────────────────────
  *
  * The menu asks from the window's thread; the game's own per-frame update

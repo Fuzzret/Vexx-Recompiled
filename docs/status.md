@@ -58,18 +58,33 @@ follows it now; `tests/nv2a_pb_walk` covers both ways and the ring wrap.
 - **Not modelled:** dot-product texture modes and cube maps (sampled as 2D);
   no level uses either in the first seconds after loading. Bump-env, shadow
   maps and the game's own mip levels are done.
-- **Black screen after Quit to Menu, seen once** (2026-12-22), at the save
-  check after the title, in a build that reused all freed memory at once
-  (`RECOMP_HEAP_RECLAIM`). The same build crashed once while loading `ac3`, on
-  a stale texture number. The current build reuses only contiguous memory and
-  leaves freed pages alone for 10 s (`RECOMP_CONTIG_REST_MS`); neither has come
-  back in 41 level jumps and 16 quits, which is not proof.
-- **`w6_minigame_fighthar` crashes when booted directly** (null object in
-  `sub_00164F30`): the arena expects a match set up from the menu. Not tried
-  through the menu.
-- **`tests/nv2a_vsh` does not link**: its decoded test calls
-  `vsh_run_fields` / `vsh_run_decoded`, which the interpreter no longer has
-  since the v0.19 merge. The other graphics and interrupt tests pass.
+- **Crashes and wrong textures after level changes** (fixed 2026-12-22, Windows
+  only). The renderer kept a copy of a surface after the game had freed it, and
+  later wrote it back over whatever had been loaded there, such as the next
+  level's texture records. Hopping through levels with VSync off, all 3 copies
+  crashed; after the fix 195 of 195 loads ran with no crash and no bad texture.
+  It now drops a surface once its memory changes hands (`owner_gone`). The
+  released v0.1.0-beta.2 does not have this fix. **The OpenGL ES renderer has the
+  same fault and is not fixed**: give it the same check and build it.
+- **Black screen after Quit to Menu, seen once** (2026-12-22). The fault above
+  may explain it; not shown.
+- **`w6_minigame_fighthar` crashes when booted directly**, 8 of 8, both
+  compilers. In `sub_00164F30` the call at `0x00164FB2` goes through the match
+  object at `[[player+0x5C]+0x350]`, which is null. Writers of `+0x350` include
+  `sub_0017F160`; which one should run here is not known. Not tried through a
+  door in World 6. The other four minigames tried run.
+- **Frame pacing** (2026-12-22): a sleeping or locked display made `Present`
+  block for 250 ms (4 fps); frames are paced by a timer then. Caps that divide
+  the refresh rate (72 on 144 Hz) are paced by the display; not yet watched on a
+  lit display.
+- **Toolkit tests** (2026-12-22): all that run on Windows pass again. Six no
+  longer linked or crashed because their stubs were older than our changes
+  (`nv2a_vsh`, `nv2a_pb_segment`, `nv2a_pb_walk`, `apu_lifecycle`,
+  `apu_monitor`, `xaudio2`), and `memory_regressions` did not know that freed
+  memory rests for 10 s. `nv2a_vsh` now compares the vertex-program compiler
+  with the interpreter on random programs. It found two differences, both for
+  instructions no normal shader has; fixed. Not run: the SDL, POSIX and
+  `d3d8_smoke` ones, which need another setup. `guest_cpu` can fail on a busy PC.
 - **Linux and R36S:** built for arm64 and run in an emulated Cortex-A35 with
   drawing stubbed out; never on a device. The OpenGL ES renderer was checked on
   Windows through ANGLE. See `r36s-optimization.md`.
@@ -129,10 +144,16 @@ git diff e71693b -- . ':!src/game' > ../patches/xboxrecomp-local-changes.patch
 | `RECOMP_STALL_SECS=N` | Log the game thread's call chain after N s without a frame (default 20, 0 off) |
 | `RECOMP_AUDIO_SURROUND=1` | 5.1 output and surround reported to the game (`[audio] output=surround`) |
 
-To start in any level, copy the game folder and overwrite the string
-`$\Data\Levels\frontend\MemoryCard\Begin\Begin.atr` in the copy's `default.xbe`
-with `$\` and a path from `Game.txt` (zero-terminated, no longer than the
-original), then point `VEXX_GAME_DIR` at it. Pause does not work this way.
+| `RECOMP_LOG_BRIEF=0` | Log every file read and every 200th draw (off by default since 2026-12-22) |
+| `VEXX_SHADER_CACHE=0` | Do not keep compiled shaders in `vexx_shaders.bin` |
+| `VEXX_SAVE_DIR=<folder>` | Saves and the emulated hard disk go there: a test leaves the player's alone |
+| `VEXX_BOOT_LEVEL=<path>` | Start in a level, named as in `Game.txt` (at most 47 characters). Pause and saving do not work this way |
+| `VEXX_TOUR=<file>` | Go through the levels the file lists, `VEXX_TOUR_SECS` each (default 12) |
+
+`py -3 tools/level_tour.py` runs all of that: every level, several copies of the
+game at once, made-up pad input, a screenshot and frame times for each, and a
+list of crashes and stalls. Give it `--exe` and `--game` if yours are elsewhere.
+Close other heavy programs before believing its frame rates.
 
 Log lines worth looking for: `[PBDIAG]` and `segment walk left guest RAM`
 mean the command reader lost its place. `[PB] ring wrap` is normal.
