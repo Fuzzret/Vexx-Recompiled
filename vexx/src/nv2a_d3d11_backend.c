@@ -130,7 +130,7 @@ typedef struct {
     int res_scale;      /* 1..4: internal resolution multiplier */
     int filter;         /* FILT_* */
     int vsync;          /* 0/1 */
-    int fps_cap;        /* 0 = uncapped, else 30/60/120 */
+    int fps_cap;        /* 0 = uncapped, else frames a second */
     int fullscreen;     /* 0/1 (borderless) */
     int window_scale;   /* 1..4: windowed client size = 640x480 * this */
     int aspect;         /* ASPECT_* */
@@ -1876,9 +1876,11 @@ static void levels_load(void)
         if (e - p < 5 || (size_t)(e - p) >= sizeof s_lv[0].path || _stricmp(e - 4, ".atr")) continue;
         _strlwr(p);
         /* The six worlds: not the menus and HUD pieces, the two-player games
-         * (they need their match set up), cutscene stages or PS2 leftovers. */
+         * (they need their match set up), cutscene stages or PS2 leftovers,
+         * nor training_level_portal, a joining piece that is black alone. */
         if (!(w = strstr(p, "\\world")) || w[6] < '1' || w[6] > '6' || strstr(p, "ps2")
-            || strstr(p, "_bak") || strstr(p, "gate_cinema") || strstr(p, "gate_beta")) continue;
+            || strstr(p, "_bak") || strstr(p, "gate_cinema") || strstr(p, "gate_beta")
+            || strstr(p, "training_level_portal")) continue;
         base = strrchr(p, '\\') + 1;
         snprintf(s_lv[s_lv_count].path, sizeof s_lv[0].path, "%s", p);
         snprintf(s_lv[s_lv_count].name, sizeof s_lv[0].name, "World %c   %.*s", w[6],
@@ -2031,10 +2033,23 @@ static void win_set_fullscreen(int on)
     s_resize_pending = 1;
 }
 
+static int display_hz(void);
+
+/* The caps the menu steps through, in order: the usual ones, and half the
+ * display's rate where that is above 60. 60 on a 144 Hz display shows frames for
+ * two refreshes and three by turns; 72 is even. */
+static int cap_list(int caps[5])
+{
+    int half = (display_hz() + 1) / 2, n = 0;
+    caps[n++] = 0; caps[n++] = 30; caps[n++] = 60;
+    if (half > 61 && half < 119) caps[n++] = half;
+    caps[n++] = 120;
+    return n;
+}
+
 static void menu_change(int item, int dir)
 {
-    static const int caps[] = { 0, 30, 60, 120 };
-    int i;
+    int caps[5], i, n;
     switch (item) {
     case M_RES:
         s_set.res_scale = (s_set.res_scale - 1 + 4 + dir) % 4 + 1;
@@ -2052,9 +2067,10 @@ static void menu_change(int item, int dir)
         s_set.vsync = !s_set.vsync;
         break;
     case M_FPS:
-        for (i = 0; i < 4 && caps[i] != s_set.fps_cap; i++) {}
-        if (i == 4) i = 2;
-        s_set.fps_cap = caps[(i + 4 + dir) % 4];
+        n = cap_list(caps);
+        for (i = 0; i < n && caps[i] != s_set.fps_cap; i++) {}
+        if (i == n) i = 2;
+        s_set.fps_cap = caps[(i + n + dir) % n];
         s_next_frame.QuadPart = 0;
         break;
     case M_FULL:
@@ -2086,7 +2102,7 @@ static void menu_change(int item, int dir)
 static void menu_line(int item, char *buf, size_t n)
 {
     static const char *const fnames[FILT_COUNT] = { "Point (sharp)", "Bilinear", "Anisotropic 4x", "Anisotropic 16x" };
-    char cap[16];
+    char cap[48];
     switch (item) {
     case M_RES:    snprintf(buf, n, "Resolution scale   < %dx  (%dx%d) >", s_set.res_scale,
                             640 * s_set.res_scale, 480 * s_set.res_scale); break;
@@ -2097,7 +2113,8 @@ static void menu_line(int item, char *buf, size_t n)
     case M_FILTER: snprintf(buf, n, "Texture filtering  < %s >", fnames[s_set.filter]); break;
     case M_VSYNC:  snprintf(buf, n, "VSync              < %s >", s_set.vsync ? "On" : "Off"); break;
     case M_FPS:
-        if (s_set.fps_cap) snprintf(cap, sizeof cap, "%d fps", s_set.fps_cap);
+        if (s_set.fps_cap) snprintf(cap, sizeof cap, "%d fps%s", s_set.fps_cap,
+                                    s_set.fps_cap > 60 && s_set.fps_cap == (display_hz() + 1) / 2 ? ", even on this display" : "");
         else snprintf(cap, sizeof cap, "Uncapped");
         snprintf(buf, n, "Frame rate cap     < %s >", cap); break;
     case M_FULL:   snprintf(buf, n, "Display mode       < %s >", s_set.fullscreen ? "Fullscreen" : "Windowed"); break;
@@ -2692,12 +2709,30 @@ static int display_hz(void)
  * With the monitor asleep or the PC locked, Present(1) blocks for about 250 ms,
  * and the game crawled at 4 frames a second with its sound starved. After
  * three such waits in a row the timer paces the frames instead, and VSync is
- * tried again every few seconds: one long wait says the display is still off.
+ * tried again now and then: one long wait says the display is still off.
  * The first few presents of a try only fill the empty queue and return at once,
  * so it takes several quick ones to say that it is back. */
 #define BLIND_WAIT_MS  100.0
-#define BLIND_RETRY_MS 5000
+#define BLIND_RETRY_MS 20000        /* a try costs about half a second */
 static int s_blind;                    /* pacing without the display */
+
+/* Refreshes each frame stays up, when that alone gives the wanted rate: 1 with
+ * no cap or one at the display's rate, 2 for 30 on 60 Hz, 60 on 120 Hz or 72 on
+ * 144 Hz, up to the 4 that Present takes. 0: the rate does not divide (60 on
+ * 144 Hz), so the timer paces and frames stay up for unequal times. A display
+ * said to be 143 or 59 Hz is a rounded-down 143.9 or 59.9. */
+static int vsync_interval(void)
+{
+    int hz, k, off;
+    if (!s_set.vsync || s_blind) return 0;
+    if (s_set.fps_cap <= 0) return 1;
+    hz = display_hz();
+    if (!hz) return 0;
+    if (s_set.fps_cap >= hz - 1) return 1;
+    k = (hz + s_set.fps_cap / 2) / s_set.fps_cap;
+    off = hz - k * s_set.fps_cap;
+    return k <= 4 && off >= -k && off <= 1 ? k : 0;
+}
 
 static void present_chain(void)
 {
@@ -2705,9 +2740,10 @@ static void present_chain(void)
     static int slow, quick;
     LARGE_INTEGER a, b;
     int wait = s_set.vsync && (!s_blind || GetTickCount64() >= retry);
+    int every = vsync_interval();
 
     QueryPerformanceCounter(&a);
-    IDXGISwapChain_Present(s_chain, wait ? 1 : 0, 0);
+    IDXGISwapChain_Present(s_chain, wait ? (every ? every : 1) : 0, 0);
     if (!s_set.vsync) { s_blind = slow = 0; return; }
     if (!wait) return;
     QueryPerformanceCounter(&b);
@@ -2747,13 +2783,10 @@ static void frame_cap(void)
      * at or above the refresh rate (the default: 60 on a 60 Hz screen) then
      * runs a second clock against it: the two drift, and every so often
      * the sleep pushes a frame past a vblank and it is shown twice, which
-     * is visible as a regular stutter. Let VSync alone pace those frames;
-     * a cap below the refresh rate (30 on 60 Hz, 60 on 144 Hz) still
-     * applies. */
-    if (s_set.vsync && !s_blind) {
-        int hz = display_hz();
-        if (hz && s_set.fps_cap >= hz - 1) { s_next_frame.QuadPart = 0; return; }
-    }
+     * is visible as a regular stutter. Let VSync alone pace those frames,
+     * and those of a cap that divides the refresh rate; any other cap (60 on
+     * 144 Hz) is the timer's. */
+    if (vsync_interval()) { s_next_frame.QuadPart = 0; return; }
     period = s_qpf.QuadPart / cap;
     QueryPerformanceCounter(&now);
     if (!s_next_frame.QuadPart || now.QuadPart - s_next_frame.QuadPart > period * 4)
