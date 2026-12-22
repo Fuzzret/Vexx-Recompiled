@@ -593,6 +593,7 @@ void sub_00191BD0(void)
  * +0x2C the queued level's name, +0x184 the front end's variables, whose
  * pause state is at [[+0x184]+4]+0x28 (0 = playing).
  */
+#include <stdlib.h>
 #include <string.h>
 extern void sub_0011FCD0(void);
 static char s_level_path[160];
@@ -652,6 +653,13 @@ static int level_state_now(uint32_t game)
     if (!world) return 1;
     v = vexx_guest_rd32(game + 0x184);
     if (!vexx_is_ptr(v) || !vexx_is_ptr(v = vexx_guest_rd32(v + 4))) return 1;
+    {
+        /* The main menu clears the pause state when a game starts. A test
+         * started in a level (VEXX_BOOT_LEVEL) skips that: it stays at 1. */
+        static int booted = -1;
+        if (booted < 0) booted = getenv("VEXX_BOOT_LEVEL") != NULL;
+        if (booted) return 0;
+    }
     return vexx_guest_rd32(v + 0x28) ? 2 : 0;
 }
 

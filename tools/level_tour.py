@@ -29,9 +29,11 @@ from ctypes import wintypes
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BOOT = r"data\levels\world1\split\ac1\ac1.atr"
-# gate_beta is not a playable level to the menu's rule; the others are loose
-# ends of development that no door leads to.
-SKIP = ("gate_beta", "_bak.atr")
+# gate_beta is not a playable level to the menu's rule. The others are left over
+# from development; the PS2 ones have no files on the Xbox disc, so the game stops.
+# training_level_portal is a joining piece, black on its own.
+SKIP = ("gate_beta", "_bak.atr", "_ps2\\", "belowps2",
+        "training_level_portal")
 TROUBLE = re.compile(r"\[STALL\] no frame|segment walk left|\[PBDIAG\]|combiner program .*FAILED|"
                      r"EXCEPTION|CRASH|ACCESS_VIOLATION|not enough|out of memory|\[X87\]", re.I)
 
@@ -162,6 +164,9 @@ class Run:
                 self.now = "loading after " + m.group(1)
             if line.startswith("[TOUR] finished"):
                 self.finish(None)
+                return
+            if line.startswith("[LEVEL] the game queued") and "legalscreen" in line:
+                self.finish("back at the title screen (the player ran out of lives)")
                 return
             if TROUBLE.search(line) and len(self.trouble) < 200:
                 self.trouble.append((self.now, line[:160]))
