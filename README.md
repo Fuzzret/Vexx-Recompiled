@@ -112,7 +112,8 @@ not understand is reported in `vexx_log.txt`. The window must have focus;
 the mouse is only captured while it does. The same bindings can be set with
 environment variables, e.g. `RECOMP_KEY_A="Space"`, which win over the ini at start (a
 change made in the F10 menu replaces them for that run).
-(Windows only for now: the Linux build still uses its fixed keys.)
+The Linux build reads the same `[keys]` section of its ini; it has no menu for
+it, so edit the file.
 
 ## If something goes wrong (Windows)
 

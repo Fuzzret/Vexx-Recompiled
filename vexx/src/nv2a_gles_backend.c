@@ -178,6 +178,11 @@ static void settings_path(void)
     snprintf(s_ini, sizeof s_ini, "vexx_settings.ini");
 }
 
+/* The [keys] section, as written: the same names as the Windows build's
+ * (a=Space, start=Enter, ..., diagonal=round). Kept whole, comments and all,
+ * so that settings_save does not lose it. */
+static char s_keys_text[4096];
+
 /* A minimal reader for the same ini layout the Windows build writes. */
 static void settings_load(void)
 {
@@ -190,6 +195,10 @@ static void settings_load(void)
     while (fgets(line, sizeof line, f)) {
         char *p = line, *eq, *k, *v, *end;
         while (*p == ' ' || *p == '\t') p++;
+        if (!strcmp(sect, "keys") && *p != '[' && *p != '\n' && *p != '\r' && *p) {
+            size_t n = strlen(s_keys_text), m = strcspn(p, "\r\n");
+            if (n + m + 2 <= sizeof s_keys_text) snprintf(s_keys_text + n, m + 2, "%.*s\n", (int)m, p);
+        }
         if (*p == ';' || *p == '#' || *p == '\n' || !*p) continue;
         if (*p == '[') {
             end = strchr(p, ']');
@@ -234,6 +243,25 @@ static void setenv(const char *k, const char *v, int over)
 }
 #endif
 
+/* One RECOMP_KEY_* variable for each line of [keys] (src/input/keyboard.c). */
+static void keys_apply_env(void)
+{
+    const char *p = s_keys_text;
+    for (; *p; p += strcspn(p, "\n") + 1) {
+        char line[160], var[48] = "RECOMP_KEY_", *v, *end;
+        size_t n = strlen(var), i;
+        snprintf(line, sizeof line, "%.*s", (int)strcspn(p, "\n"), p);
+        if (line[0] == ';' || line[0] == '#' || !(v = strchr(line, '='))) continue;
+        *v++ = '\0';
+        for (i = 0; line[i] && line[i] != ' ' && line[i] != '\t' && n + 1 < sizeof var; i++)
+            var[n++] = (char)(line[i] >= 'a' && line[i] <= 'z' ? line[i] - 32 : line[i]);
+        var[n] = '\0';
+        while (*v == ' ' || *v == '\t') v++;
+        for (end = v + strlen(v); end > v && (end[-1] == ' ' || end[-1] == '\t'); ) *--end = '\0';
+        if (*v) setenv(var, v, 0);
+    }
+}
+
 static void settings_apply_env(void)
 {
     const char *q = getenv("VEXX_QUALITY");
@@ -243,6 +271,7 @@ static void settings_apply_env(void)
     /* A 4:3 picture should not be drawn for a 16:9 screen: tell the game
      * the TV is widescreen only when it will be shown that way. */
     setenv("RECOMP_VIDEO_WIDESCREEN", s_set.aspect == ASPECT_4_3 ? "0" : "1", 0);
+    keys_apply_env();
 }
 
 static void settings_save(void)
@@ -273,6 +302,14 @@ static void settings_save(void)
     fprintf(f, "remap=%s\n", s_pad_remap);
     fprintf(f, "; invert: any of left_x left_y right_x right_y\n");
     fprintf(f, "invert=%s\n", s_pad_invert);
+    fprintf(f, "[keys]\n");
+    if (s_keys_text[0]) {
+        fputs(s_keys_text, f);
+    } else {
+        fprintf(f, "; keyboard: control=keys, e.g. a=Space or left_stick_up=W, Up. Controls as\n");
+        fprintf(f, ";   above, plus left_stick_up/down/left/right and right_stick_up/...\n");
+        fprintf(f, ";   diagonal=round keeps two keys from being faster than one.\n");
+    }
     fclose(f);
 }
 

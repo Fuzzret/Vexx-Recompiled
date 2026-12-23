@@ -80,6 +80,10 @@ follows it now; `tests/nv2a_pb_walk` covers both ways and the ring wrap.
 - **Updating with the installer** now replaces each file whole. Killing setup
   twice during the copy left every installed file intact. Installing into a
   folder named `vx Jöhn テスト` worked and the game ran from it.
+- **Linux keys and widescreen:** the OpenGL ES renderer applies `[keys]` from
+  the ini and keeps the section when it rewrites the file. `aspect=16:9`
+  already gave the wider view. Both seen through ANGLE; Windows throws SDL's
+  key events away there, so the key test used a temporary pass-through.
 - **Black screen after Quit to Menu, seen once** (2026-12-22). The fault above
   may explain it; not shown.
 - **`w6_minigame_fighthar` crashes when booted directly**, 8 of 8, both

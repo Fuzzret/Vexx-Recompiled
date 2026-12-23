@@ -30,7 +30,6 @@
 | What | Why |
 |---|---|
 | Offer the memory and vertex-compiler fixes to XboxRecomp upstream | Other games will meet them |
-| Widescreen and key remapping on Linux | Windows only today |
 | Build new effect shaders off the drawing thread | A first appearance still costs 15 to 60 ms |
 | Wait for a save to finish before "Quit to desktop" or closing the window | Both end the program at once; a save being written would be cut |
 | Mute or pause while another window has the focus | Sound and the game carry on today |
