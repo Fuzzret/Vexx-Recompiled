@@ -89,7 +89,8 @@ follows it now; `tests/nv2a_pb_walk` covers both ways and the ring wrap.
   running out of lives; no crash, stall or bad texture. The installer built
   from the new work: 65 of 65 levels, then 195 of 195 quick loads with VSync
   off. Some levels hitch for half a second or more now and then (seen most in
-  `waterhead_interior`), with either fence wait; cause unknown.
+  `waterhead_interior`), with either fence wait: effect shaders compiling for
+  the first time (see recommendations).
 - **Black screen after Quit to Menu, seen once** (2026-12-22). The fault above
   may explain it; not shown.
 - **`w6_minigame_fighthar` crashes when booted directly**, 8 of 8, both

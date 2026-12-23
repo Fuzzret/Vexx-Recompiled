@@ -30,8 +30,7 @@
 | What | Why |
 |---|---|
 | Offer the memory and vertex-compiler fixes to XboxRecomp upstream | Other games will meet them |
-| Find the half-second hitches in the middle of some levels | Seen in `waterhead_interior` and others; try `RECOMP_PROFILE` |
-| Build new effect shaders off the drawing thread | A first appearance still costs 15 to 60 ms |
+| Build new effect shaders off the drawing thread | The half-second hitches (most seen in `waterhead_interior`) are dozens of effects compiled back to back, 15 to 60 ms each, the first time they are drawn: 1.6 to 1.9 s in all there with an empty `vexx_shaders.bin`, at any optimisation level |
 | Wait for a save to finish before "Quit to desktop" or closing the window | Both end the program at once; a save being written would be cut |
 | Mute or pause while another window has the focus | Sound and the game carry on today |
 | Compressed 16-bit textures on the R36S | Less memory traffic |
