@@ -108,7 +108,8 @@ left/right right_stick_up/down/left/right`. Keys: `A`-`Z`, `0`-`9`, `F1`-`F12`,
 `Numpad0`-`9`, `Space`, `Enter`, `Backspace`, `Tab`, `Escape`, `Up`/`Down`/
 `Left`/`Right`, `Shift`/`LShift`/`RShift` (also Ctrl, Alt), punctuation names
 such as `Comma` or `Semicolon`, and `Mouse1`-`Mouse5`. A name the game does
-not understand is reported in `vexx_log.txt`. The window must have focus;
+not understand is reported in `vexx_log.txt` (`vexx_stderr.txt` beside the program
+when started with script `04`). The window must have focus;
 the mouse is only captured while it does. The same bindings can be set with
 environment variables, e.g. `RECOMP_KEY_A="Space"`, which win over the ini at start (a
 change made in the F10 menu replaces them for that run).
