@@ -130,12 +130,18 @@ def copy_disc(iso_path, game_dir):
             fh.write("\n".join("\\".join(p) for p, _ in files) + "\n")
         total = sum(e.size for _, e in files) or 1
         done = 0
+        # Each file is written here and then moved into place, so that an
+        # update stopped half way leaves no half file in a game that worked.
+        part = os.path.join(HERE, "copy.part")
         for parts, e in files:
             progress("copy", done / total, "Copying the game files")
             try:
-                iso.extract(e, os.path.join(game_dir, *parts))
+                iso.extract(e, part)
             except XisoError:
                 raise Problem("The disc image is incomplete: it ends inside %s." % e.name)
+            dest = os.path.join(game_dir, *parts)
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            os.replace(part, dest)
             done += e.size
         progress("copy", 1, "Copying the game files")
         print("copied %d files, %d bytes" % (len(files), total))
@@ -202,7 +208,7 @@ def build(dest):
         raise Problem("Building the game failed (link).")
     for f in ("Vexx.exe", "Vexx.pdb"):
         try:
-            shutil.copyfile(os.path.join(HERE, f), os.path.join(dest, f))
+            os.replace(os.path.join(HERE, f), os.path.join(dest, f))   # moved, all or nothing
         except PermissionError:
             raise Problem("%s could not be replaced. Close Vexx if it is running, "
                           "then try again." % f)
