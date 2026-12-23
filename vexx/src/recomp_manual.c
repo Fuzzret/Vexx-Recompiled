@@ -534,6 +534,10 @@ static int vexx_ahead(void)
 }
 
 extern void sub_00191A10_gen(void);
+#ifdef _WIN32
+#include <stdlib.h>
+#include <windows.h>
+#endif
 #ifndef _WIN32
 /* The game polls the fence in a loop while it waits for the GPU thread. On a
  * four-core handheld a core spent on that is heat and nothing else, so the
@@ -551,7 +555,46 @@ static void vexx_fence_wait(void)
     }
 }
 #else
-static void vexx_fence_wait(void) { }
+/* Windows: the same, for the same reason (a core of a laptop, and its fan).
+ * A short spin covers the fences that are about to be reached; after that the
+ * thread sleeps about half a millisecond at a time. A plain Sleep(1) can be
+ * 2 ms, so use a high resolution timer where Windows has one (10 1803 on).
+ * VEXX_FENCE_SPIN=1: leave the waiting to the game's own loop, as before. */
+static void vexx_fence_wait(void)
+{
+    static HANDLE timer;
+    static int spin = -1;
+    static LARGE_INTEGER hz;
+    LARGE_INTEGER start, now;
+    uint32_t seq, dev = g_esi;
+
+    if (spin < 0) {
+        const char *e = getenv("VEXX_FENCE_SPIN");
+        spin = e && *e && *e != '0';
+        QueryPerformanceFrequency(&hz);
+        timer = CreateWaitableTimerExW(NULL, NULL, 0x00000002 /* high resolution */,
+                                       TIMER_ALL_ACCESS);
+    }
+    if (spin) return;
+    seq = vexx_guest_rd32(dev + 0x2C);
+    QueryPerformanceCounter(&start);
+    while (seq - g_edi < seq - vexx_guest_rd32(vexx_guest_rd32(dev + VEXX_D3D_DEV_SEMA))) {
+        QueryPerformanceCounter(&now);
+        if (now.QuadPart - start.QuadPart < hz.QuadPart / 10000) {          /* 0.1 ms */
+            YieldProcessor();
+            continue;
+        }
+        if (now.QuadPart - start.QuadPart > hz.QuadPart / 4) return;       /* stuck */
+        {
+            LARGE_INTEGER due;
+            due.QuadPart = -3000;                                           /* 0.3 ms */
+            if (timer && SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE))
+                WaitForSingleObject(timer, 5);
+            else
+                Sleep(1);
+        }
+    }
+}
 #endif
 
 void sub_00191A10(void)
