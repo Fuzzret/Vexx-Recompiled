@@ -58,7 +58,8 @@ to the ini.
 With a controller, **click both sticks together** to open or close it. The
 D-pad or left stick moves and changes, A chooses, B goes back, the shoulder
 buttons page through long lists, X clears a binding and Start closes. The game
-gets nothing from the controller while the menu is open. Its pages:
+gets nothing from the controller while the menu is open, or while another
+window has the focus. Its pages:
 
 - **Keyboard controls**: Enter sets a control's key (press the new key or
   mouse button), Right adds another key, Del clears it.

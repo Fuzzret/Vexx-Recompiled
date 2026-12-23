@@ -2732,10 +2732,11 @@ static void menu_pad_poll(void)
     static ULONGLONG repeat_at;
     ULONGLONG now = GetTickCount64();
     int b = menu_pad_buttons(now), pressed, i;
+    int away = GetForegroundWindow() != s_hwnd;
 
     if (b < 0) b = 0;
     pressed = b & ~was;
-    if (GetForegroundWindow() != s_hwnd) {
+    if (away) {
         pressed = 0;                                   /* another program's buttons */
     } else if ((b & PAD_OPEN) == PAD_OPEN && (was & PAD_OPEN) != PAD_OPEN) {
         if (s_pad_wait < 0 && s_bind_wait < 0) {
@@ -2768,7 +2769,8 @@ static void menu_pad_poll(void)
     }
     was = b;
     if (!b) holding = 0;
-    xbox_InputPadCapture(s_menu_open || holding || s_pad_wait >= 0 || s_pad_phase == 2);
+    /* In another window the pad is that program's, as the keyboard already is. */
+    xbox_InputPadCapture(away || s_menu_open || holding || s_pad_wait >= 0 || s_pad_phase == 2);
 }
 
 static void win_pump(void)
