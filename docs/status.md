@@ -84,6 +84,12 @@ follows it now; `tests/nv2a_pb_walk` covers both ways and the ring wrap.
   the ini and keeps the section when it rewrites the file. `aspect=16:9`
   already gave the wider view. Both seen through ANGLE; Windows throws SDL's
   key events away there, so the key test used a temporary pass-through.
+- **Last checks** (2026-12-22, evening). A soak of the beta 3 code, two copies
+  for an hour: 375 of 390 level loads, the other 15 ended by the random input
+  running out of lives; no crash, stall or bad texture. The installer built
+  from the new work: 65 of 65 levels, then 195 of 195 quick loads with VSync
+  off. Some levels hitch for half a second or more now and then (seen most in
+  `waterhead_interior`), with either fence wait; cause unknown.
 - **Black screen after Quit to Menu, seen once** (2026-12-22). The fault above
   may explain it; not shown.
 - **`w6_minigame_fighthar` crashes when booted directly**, 8 of 8, both
