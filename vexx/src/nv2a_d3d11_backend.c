@@ -1847,8 +1847,10 @@ static LARGE_INTEGER           s_next_frame;
 static int                     s_pending_targets, s_pending_tex;
 
 enum { M_RES, M_FILTER, M_AA, M_VSYNC, M_FPS, M_FULL, M_WSIZE, M_ASPECT,
-       M_VOLUME, M_AUDIO, M_CONTROLS, M_PAD, M_LEVELS, M_CLOSE, M_QUIT, M_COUNT };
+       M_VOLUME, M_AUDIO, M_CONTROLS, M_PAD, M_LEVELS, M_REPORT, M_CLOSE, M_QUIT, M_COUNT };
 static int s_menu_open, s_menu_sel, s_menu_dirty = 1;
+static int s_report;            /* the bug report: 1 written, -1 could not be */
+extern int vexx_bug_report(const char *graphics);          /* main.c */
 
 /* The controls page: one row per Xbox control, then these. */
 enum { C_DIAG = INPUT_CONTROL_COUNT, C_RESET, C_BACK, C_COUNT };
@@ -2284,6 +2286,9 @@ static void menu_line(int item, char *buf, size_t n)
     case M_CONTROLS: snprintf(buf, n, "Keyboard controls..."); break;
     case M_PAD:    snprintf(buf, n, "Controller controls..."); break;
     case M_LEVELS: snprintf(buf, n, "Level select..."); break;
+    case M_REPORT: snprintf(buf, n, !s_report ? "Make a bug report file"
+                                  : s_report > 0 ? "Written: vexx_bug_report.txt"
+                                                 : "Could not write the report"); break;
     case M_QUIT:   snprintf(buf, n, s_quit_armed ? "Quit to desktop?  Enter again to quit"
                                                  : "Quit to desktop"); break;
     default:       snprintf(buf, n, "Close"); break;
@@ -2413,6 +2418,22 @@ static void level_key(WPARAM vk)
     s_menu_dirty = 1;
 }
 
+static void report_make(void)
+{
+    char info[256] = "Graphics: unknown";
+    IDXGIDevice *xd = NULL;
+    IDXGIAdapter *ad = NULL;
+    DXGI_ADAPTER_DESC desc;
+
+    if (s_dev && SUCCEEDED(ID3D11Device_QueryInterface(s_dev, &IID_IDXGIDevice, (void **)&xd))
+        && SUCCEEDED(IDXGIDevice_GetAdapter(xd, &ad)) && SUCCEEDED(IDXGIAdapter_GetDesc(ad, &desc)))
+        snprintf(info, sizeof info, "Graphics: %ls (%u MB), picture %ux%u, display %d Hz",
+                 desc.Description, (unsigned)(desc.DedicatedVideoMemory >> 20), s_bbw, s_bbh, display_hz());
+    if (ad) IDXGIAdapter_Release(ad);
+    if (xd) IDXGIDevice_Release(xd);
+    s_report = vexx_bug_report(info) ? 1 : -1;
+}
+
 static void menu_key(WPARAM vk)
 {
     if (s_page != PAGE_SETTINGS) {
@@ -2445,6 +2466,10 @@ static void menu_key(WPARAM vk)
         } else if (s_menu_sel == M_CONTROLS) page_open(PAGE_KEYS);
         else if (s_menu_sel == M_PAD) page_open(PAGE_PAD);
         else if (s_menu_sel == M_LEVELS) page_open(PAGE_LEVELS);
+        else if (s_menu_sel == M_REPORT) {
+            report_make();
+            s_menu_dirty = 1;
+        }
         else menu_change(s_menu_sel, +1);
         break;
     case VK_ESCAPE: s_menu_open = 0; break;
@@ -2696,7 +2721,7 @@ static void win_pump_maybe(void)
 /* -- overlay: drawn with GDI into a DIB, uploaded, blended over the frame -- */
 
 #define OV_W 640
-#define OV_H 530       /* 15 rows of 28 from y = 50, two footer lines */
+#define OV_H 558       /* 16 rows of 28 from y = 50, two footer lines */
 static HDC                       s_ov_dc;
 static HBITMAP                   s_ov_bmp;
 static HFONT                     s_ov_font;
@@ -2977,6 +3002,7 @@ static void present(void)
         float ui = s_bbh >= 1400 ? 2.0f : s_bbh >= 1000 ? 1.5f : 1.0f;
         float ow = OV_W * ui, oh = OV_H * ui;
         if (ow > (float)s_bbw - 32) { ui *= ((float)s_bbw - 32) / ow; ow = OV_W * ui; oh = OV_H * ui; }
+        if (oh > (float)s_bbh - 32) { ui *= ((float)s_bbh - 32) / oh; ow = OV_W * ui; oh = OV_H * ui; }
         blit(s_ov_srv, s_bb_rtv, x + 16.0f, y + 16.0f, ow, oh, 0, s_blend_alpha);
     }
     present_chain();

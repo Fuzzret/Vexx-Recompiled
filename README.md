@@ -102,7 +102,7 @@ left/right right_stick_up/down/left/right`. Keys: `A`-`Z`, `0`-`9`, `F1`-`F12`,
 `Numpad0`-`9`, `Space`, `Enter`, `Backspace`, `Tab`, `Escape`, `Up`/`Down`/
 `Left`/`Right`, `Shift`/`LShift`/`RShift` (also Ctrl, Alt), punctuation names
 such as `Comma` or `Semicolon`, and `Mouse1`-`Mouse5`. A name the game does
-not understand is reported in `vexx_stderr.txt`. The window must have focus;
+not understand is reported in `vexx_log.txt`. The window must have focus;
 the mouse is only captured while it does. The same bindings can be set with
 environment variables, e.g. `RECOMP_KEY_A="Space"`, which win over the ini at start (a
 change made in the F10 menu replaces them for that run).
@@ -110,8 +110,13 @@ change made in the F10 menu replaces them for that run).
 
 ## If something goes wrong (Windows)
 
-`vexx_log.txt` beside `Vexx.exe` records the current run, and
-`vexx_log_previous.txt` the one before; send both with a bug report.
+In the F10 menu choose **Make a bug report file**, right after the trouble or
+after starting the game again. It writes `vexx_bug_report.txt` beside
+`Vexx.exe` and shows it: the PC, the settings and both logs, with Windows user
+names in paths blanked. Read it, then attach it to an issue. Nothing is sent by
+itself. If the game will not start, send `vexx_log.txt` (the current run) and
+`vexx_log_previous.txt` (the one before) from the same folder; these are not
+blanked.
 `vexx_shaders.bin` there only keeps compiled shaders between runs and can be
 deleted at any time.
 

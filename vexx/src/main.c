@@ -32,8 +32,10 @@
 
 #include <windows.h>
 #include <dbghelp.h>
+#include <shellapi.h>
 #include <timeapi.h>
 #pragma comment(lib, "winmm.lib")
+#pragma comment(lib, "shell32.lib")
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdbool.h>
@@ -402,6 +404,102 @@ found:
 
 /* For the settings menu's level list (nv2a_d3d11_backend.c). */
 const char *vexx_game_dir(void) { return s_game_dir; }
+
+/* ── A bug report file (the F10 menu) ──────────────────────────
+ *
+ * One file to attach to a report: this build, the PC, the settings and both
+ * logs. The logs hold full paths, so the name in every \Users\<name> is
+ * blanked. Nothing is sent anywhere. */
+static void report_text(FILE *out, char *p, size_t n)
+{
+    size_t i = 0, from = 0;
+    while (i + 7 < n) {
+        if ((p[i] == '\\' || p[i] == '/') && !_strnicmp(p + i + 1, "Users", 5)
+            && (p[i + 6] == '\\' || p[i + 6] == '/')) {
+            size_t j = i + 7;
+            while (j < n && !strchr("\\/\"\r\n", p[j])) j++;
+            while (j < n && (p[j] == '\\' || p[j] == '/') && j == i + 7) j++;   /* "Users\\name" */
+            while (j < n && !strchr("\\/\"\r\n", p[j])) j++;
+            fwrite(p + from, 1, i + 7 - from, out);
+            fputs("(user)", out);
+            i = from = j;
+            continue;
+        }
+        i++;
+    }
+    fwrite(p + from, 1, n - from, out);
+}
+
+/* The last part of a file in the exe's folder. */
+static void report_file(FILE *out, const char *name, long most)
+{
+    char path[MAX_PATH], *buf;
+    FILE *f;
+    long size, skip;
+    size_t got;
+
+    fprintf(out, "\n===== %s =====\n", name);
+    snprintf(path, sizeof path, "%s\\%s", s_exe_dir, name);
+    f = fopen(path, "rb");
+    if (!f) { fputs("(none)\n", out); return; }
+    fseek(f, 0, SEEK_END);
+    size = ftell(f);
+    skip = size > most ? size - most : 0;
+    fseek(f, skip, SEEK_SET);
+    if (skip) fprintf(out, "(the first %ld bytes are left out)\n", skip);
+    buf = (char *)malloc((size_t)(size - skip) + 1);
+    if (buf) {
+        got = fread(buf, 1, (size_t)(size - skip), f);
+        report_text(out, buf, got);
+        free(buf);
+    }
+    fclose(f);
+}
+
+int vexx_bug_report(const char *graphics)
+{
+    typedef LONG (WINAPI *version_fn)(OSVERSIONINFOW *);
+    version_fn version = (version_fn)(void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlGetVersion");
+    const char *quiet = getenv("VEXX_REPORT_QUIET");
+    char path[MAX_PATH], args[MAX_PATH + 16];
+    OSVERSIONINFOW os;
+    MEMORYSTATUSEX mem;
+    SYSTEM_INFO si;
+    SYSTEMTIME now;
+    FILE *out;
+
+    log_flush_all();
+    snprintf(path, sizeof path, "%s\\vexx_bug_report.txt", s_exe_dir);
+    out = fopen(path, "wb");
+    if (!out) return 0;
+    memset(&os, 0, sizeof os);
+    os.dwOSVersionInfoSize = sizeof os;
+    if (version) version(&os);
+    memset(&mem, 0, sizeof mem);
+    mem.dwLength = sizeof mem;
+    GlobalMemoryStatusEx(&mem);
+    GetSystemInfo(&si);
+    GetLocalTime(&now);
+    fprintf(out, "Vexx bug report, %04u-%02u-%02u %02u:%02u\n", now.wYear, now.wMonth, now.wDay,
+            now.wHour, now.wMinute);
+    fputs("Say here what happened, and where in the game:\n\n\n", out);
+    fputs("Read the rest before you send it. Windows user names in paths are blanked.\n", out);
+    fprintf(out, "Program built %s %s\n", __DATE__, __TIME__);
+    fprintf(out, "Windows %lu.%lu build %lu, %lu logical processors, %llu MB of memory\n",
+            os.dwMajorVersion, os.dwMinorVersion, os.dwBuildNumber, si.dwNumberOfProcessors,
+            (unsigned long long)(mem.ullTotalPhys >> 20));
+    fprintf(out, "%s\n", graphics ? graphics : "");
+    report_file(out, "vexx_settings.ini", 32 * 1024);
+    report_file(out, "vexx_log.txt", 256 * 1024);
+    report_file(out, "vexx_log_previous.txt", 256 * 1024);
+    if (fclose(out)) return 0;
+    fprintf(stderr, "[REPORT] written\n");
+    if (!quiet || !*quiet || *quiet == '0') {
+        snprintf(args, sizeof args, "/select,\"%s\"", path);
+        ShellExecuteA(NULL, "open", "explorer.exe", args, NULL, SW_SHOWNORMAL);
+    }
+    return 1;
+}
 
 /* This is a WIN32-subsystem exe, so when it is double-clicked stdout/stderr
  * are not connected to anything and every diagnostic -- including the crash
