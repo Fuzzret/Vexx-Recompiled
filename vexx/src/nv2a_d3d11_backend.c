@@ -2504,6 +2504,10 @@ static LRESULT CALLBACK win_proc(HWND h, UINT m, WPARAM w, LPARAM l)
     case WM_SIZE:
         s_resize_pending = 1;
         return 0;
+    case WM_SETCURSOR:
+        /* No arrow over the picture in fullscreen; nothing here takes a click. */
+        if (s_is_fullscreen && LOWORD(l) == HTCLIENT) { SetCursor(NULL); return TRUE; }
+        break;
     case WM_KILLFOCUS:
         xbox_InputKeysClear();
         return 0;
