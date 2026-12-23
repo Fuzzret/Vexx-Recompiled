@@ -52,8 +52,13 @@ D-pad, Shift/Ctrl = stick clicks. F11 or Alt+Enter toggles fullscreen.
 
 F10 opens the settings menu: graphics (with anti-aliasing, widescreen and a
 frame rate cap, which offers half your display's rate), sound volume, stereo or surround 5.1 output (applies at the next start) and
-**Quit to desktop** (press Enter twice). It is used with the keyboard. Changes
-apply at once and are saved to the ini. Its pages:
+**Quit to desktop** (press Enter twice). Changes apply at once and are saved
+to the ini.
+
+With a controller, **click both sticks together** to open or close it. The
+D-pad or left stick moves and changes, A chooses, B goes back, the shoulder
+buttons page through long lists, X clears a binding and Start closes. The game
+gets nothing from the controller while the menu is open. Its pages:
 
 - **Keyboard controls**: Enter sets a control's key (press the new key or
   mouse button), Right adds another key, Del clears it.

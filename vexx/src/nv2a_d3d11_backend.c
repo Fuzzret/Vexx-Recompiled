@@ -50,6 +50,7 @@
 #include <d3d11.h>
 #include <dxgi.h>
 #include <d3dcompiler.h>
+#include <xinput.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdint.h>
@@ -2692,6 +2693,84 @@ static int win_create(void)
     return 1;
 }
 
+/* -- the menu from a controller ----------------------------------------
+ *
+ * Both sticks clicked together opens and closes it; then the D-pad or left
+ * stick moves, A chooses, B goes back, the shoulder buttons page and X clears
+ * a binding. While it is open the game gets nothing from the pad, and after it
+ * closes nothing until the pad is let go. */
+#define PAD_OPEN   (XINPUT_GAMEPAD_LEFT_THUMB | XINPUT_GAMEPAD_RIGHT_THUMB)
+#define PAD_STICK  16000
+
+/* The pad's buttons, with the left stick as the D-pad; -1 if there is none.
+ * Asking about an absent controller is slow, so then ask once a second. */
+static int menu_pad_buttons(ULONGLONG now)
+{
+    static ULONGLONG retry;
+    XINPUT_STATE st;
+    int b;
+    if (now < retry) return -1;
+    if (XInputGetState(0, &st) != ERROR_SUCCESS) { retry = now + 1000; return -1; }
+    b = st.Gamepad.wButtons;
+    if (st.Gamepad.sThumbLY >  PAD_STICK) b |= XINPUT_GAMEPAD_DPAD_UP;
+    if (st.Gamepad.sThumbLY < -PAD_STICK) b |= XINPUT_GAMEPAD_DPAD_DOWN;
+    if (st.Gamepad.sThumbLX < -PAD_STICK) b |= XINPUT_GAMEPAD_DPAD_LEFT;
+    if (st.Gamepad.sThumbLX >  PAD_STICK) b |= XINPUT_GAMEPAD_DPAD_RIGHT;
+    return b;
+}
+
+static void menu_pad_poll(void)
+{
+    static const struct { int button; WPARAM key; int repeats; } map[] = {
+        { XINPUT_GAMEPAD_DPAD_UP,        VK_UP,     1 }, { XINPUT_GAMEPAD_DPAD_DOWN,  VK_DOWN,   1 },
+        { XINPUT_GAMEPAD_DPAD_LEFT,      VK_LEFT,   1 }, { XINPUT_GAMEPAD_DPAD_RIGHT, VK_RIGHT,  1 },
+        { XINPUT_GAMEPAD_LEFT_SHOULDER,  VK_PRIOR,  1 }, { XINPUT_GAMEPAD_RIGHT_SHOULDER, VK_NEXT, 1 },
+        { XINPUT_GAMEPAD_A,              VK_RETURN, 0 }, { XINPUT_GAMEPAD_B,          VK_ESCAPE, 0 },
+        { XINPUT_GAMEPAD_X,              VK_DELETE, 0 },
+    };
+    static int was, holding;
+    static ULONGLONG repeat_at;
+    ULONGLONG now = GetTickCount64();
+    int b = menu_pad_buttons(now), pressed, i;
+
+    if (b < 0) b = 0;
+    pressed = b & ~was;
+    if (GetForegroundWindow() != s_hwnd) {
+        pressed = 0;                                   /* another program's buttons */
+    } else if ((b & PAD_OPEN) == PAD_OPEN && (was & PAD_OPEN) != PAD_OPEN) {
+        if (s_pad_wait < 0 && s_bind_wait < 0) {
+            s_menu_open = !s_menu_open;
+            s_menu_dirty = 1;
+            holding = 1;
+            xbox_InputKeysClear();
+        }
+    } else if (s_menu_open && s_pad_wait < 0 && s_pad_phase != 2) {
+        for (i = 0; i < (int)(sizeof map / sizeof *map); i++) {
+            int fire = (pressed & map[i].button) != 0;
+            if (fire) repeat_at = now + 400;
+            else if (map[i].repeats && (b & map[i].button) && now >= repeat_at) {
+                fire = 1;
+                repeat_at = now + 110;
+            }
+            if (!fire) continue;
+            holding = 1;                               /* it must not reach the game */
+            if (s_bind_wait >= 0) {                    /* waiting for a keyboard key */
+                if (map[i].key == VK_ESCAPE) { s_bind_wait = -1; s_menu_dirty = 1; }
+            } else {
+                menu_key(map[i].key);
+            }
+            break;
+        }
+        if (s_menu_open && (pressed & XINPUT_GAMEPAD_START)) {
+            s_menu_open = 0;
+            holding = 1;
+        }
+    }
+    was = b;
+    if (!b) holding = 0;
+    xbox_InputPadCapture(s_menu_open || holding || s_pad_wait >= 0 || s_pad_phase == 2);
+}
+
 static void win_pump(void)
 {
     MSG msg;
@@ -2700,6 +2779,7 @@ static void win_pump(void)
         DispatchMessageA(&msg);
     }
     pad_page_poll();
+    menu_pad_poll();
     if (s_menu_open && s_page == PAGE_LEVELS) {     /* its status line follows the game */
         static int was = -1;
         int st = vexx_level_state();
@@ -2821,7 +2901,7 @@ static int overlay_render(void)
         SetTextColor(s_ov_dc, RGB(150, 160, 170));
         snprintf(line, sizeof line, "Up/Down select   Left/Right change   F10/Esc close");
         TextOutA(s_ov_dc, 18, OV_H - 48, line, (int)strlen(line));
-        snprintf(line, sizeof line, "Saved to vexx_settings.ini   F11: fullscreen");
+        snprintf(line, sizeof line, "Saved to vexx_settings.ini   F11: fullscreen   Pad: L3+R3");
         TextOutA(s_ov_dc, 18, OV_H - 26, line, (int)strlen(line));
     }
     GdiFlush();
