@@ -114,11 +114,12 @@ In the F10 menu choose **Make a bug report file**, right after the trouble or
 after starting the game again. It writes `vexx_bug_report.txt` beside
 `Vexx.exe` and shows it: the PC, the settings and both logs, with Windows user
 names in paths blanked. Read it, then attach it to an issue. Nothing is sent by
-itself. If the game will not start, send `vexx_log.txt` (the current run) and
-`vexx_log_previous.txt` (the one before) from the same folder; these are not
-blanked.
-`vexx_shaders.bin` there only keeps compiled shaders between runs and can be
-deleted at any time.
+itself. After a crash the game writes the same file and says so.
+
+If the game will not start at all, send `vexx_log.txt` (the current run) and
+`vexx_log_previous.txt` (the one before) from the same folder; names are not
+blanked in these. `vexx_shaders.bin` there only keeps compiled shaders between
+runs and can be deleted at any time.
 
 ## Testing
 

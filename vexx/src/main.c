@@ -104,6 +104,8 @@ static const char *const k_game_dir_candidates[] = {
 };
 
 static char s_exe_dir[MAX_PATH];
+static int  s_player_run;          /* the log is ours: nobody redirected it */
+int vexx_bug_report(const char *graphics);
 static char s_game_dir[MAX_PATH];
 static char s_xbe_path[MAX_PATH];
 
@@ -519,7 +521,41 @@ static void init_logging(void)
         MoveFileExA(log_path, old_path, MOVEFILE_REPLACE_EXISTING);
         freopen(log_path, "w", stdout);
         freopen(log_path, "a", stderr);
+        s_player_run = 1;
     }
+}
+
+/* A crash nothing handled. veh_handler has put the details in the log; without
+ * this the window just vanishes. Only for a player's run: a test or a console
+ * run keeps its output and must not stop at a message box. */
+static DWORD WINAPI crash_report_thread(LPVOID ok)
+{
+    *(volatile int *)ok = vexx_bug_report("Written after a crash");
+    return 0;
+}
+
+static LONG WINAPI crash_filter(PEXCEPTION_POINTERS ep)
+{
+    static volatile LONG once;
+    static volatile int written;
+    HANDLE t;
+
+    if (InterlockedExchange(&once, 1)) Sleep(INFINITE);        /* one report */
+    fprintf(stderr, "[CRASH] unhandled exception 0x%08lX\n",
+            (unsigned long)ep->ExceptionRecord->ExceptionCode);
+    /* On its own thread with a limit: the crashed one may hold a lock. */
+    t = CreateThread(NULL, 0, crash_report_thread, (LPVOID)&written, 0, NULL);
+    if (t) WaitForSingleObject(t, 10000);
+    MessageBoxA(NULL, written
+                ? "Vexx has stopped because of an error.\n\n"
+                  "A report was written and is shown in its folder:\n"
+                  "vexx_bug_report.txt\n\n"
+                  "Please attach it to an issue on the project's page."
+                : "Vexx has stopped because of an error.\n\n"
+                  "The details are in vexx_log.txt beside Vexx.exe.",
+                "Vexx", MB_ICONERROR | MB_TOPMOST | MB_SETFOREGROUND);
+    TerminateProcess(GetCurrentProcess(), ep->ExceptionRecord->ExceptionCode);
+    return EXCEPTION_EXECUTE_HANDLER;
 }
 
 /* Runtime settings Vexx needs to play, applied when the environment does not
@@ -901,6 +937,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
 
     init_exe_dir();
     init_logging();
+    if (s_player_run) SetUnhandledExceptionFilter(crash_filter);
     set_default_env();
     init_dpi_awareness();
 
