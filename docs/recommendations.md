@@ -40,8 +40,8 @@
 ## Feature ideas
 
 - A level select that names levels as the game does, not by file.
-- Show the controller shortcut somewhere a player meets it: the game gives no
-  hint that both sticks open the settings.
+- A short on-screen hint in the game, the first time it runs, for the settings
+  menu: a controller player only reads of it at the end of setup.
 - Screenshots in the README. Some PNGs lie loose in the project folder; keep or
   delete them.
 
