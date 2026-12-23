@@ -306,7 +306,7 @@ static class Program
         List<string> files = new List<string>(File.ReadAllLines(Path.Combine(dir, Manifest)));
         files.RemoveAt(0);
         // What the game writes beside itself. Saves are elsewhere and stay.
-        files.AddRange(new string[] { "vexx_settings.ini", "vexx_shaders.bin", "vexx_log.txt", "vexx_log_previous.txt", "xbox_kernel.log", Manifest });
+        files.AddRange(new string[] { "vexx_settings.ini", "vexx_shaders.bin", "vexx_log.txt", "vexx_log_previous.txt", "vexx_bug_report.txt", "xbox_kernel.log", Manifest });
         RemoveFiles(dir, files);
         DropLink(StartLink, dir);
         DropLink(DesktopLink, dir);
@@ -625,7 +625,8 @@ class SetupForm : Form
         {
             installed = job.Dir;
             bar.Value = 1000;
-            status.Text = "Vexx is installed. The disc image is no longer needed to play.";
+            status.Text = "Vexx is installed; the disc image is no longer needed. In the game, F10 "
+                        + "(or both controller sticks clicked together) opens the settings.";
             go.Text = "Play";
             go.Enabled = true;
             quit.Text = "Close";

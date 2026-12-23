@@ -50,6 +50,7 @@
 #include <d3d11.h>
 #include <dxgi.h>
 #include <d3dcompiler.h>
+#include <xinput.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdint.h>
@@ -1847,8 +1848,10 @@ static LARGE_INTEGER           s_next_frame;
 static int                     s_pending_targets, s_pending_tex;
 
 enum { M_RES, M_FILTER, M_AA, M_VSYNC, M_FPS, M_FULL, M_WSIZE, M_ASPECT,
-       M_VOLUME, M_AUDIO, M_CONTROLS, M_PAD, M_LEVELS, M_CLOSE, M_QUIT, M_COUNT };
+       M_VOLUME, M_AUDIO, M_CONTROLS, M_PAD, M_LEVELS, M_REPORT, M_CLOSE, M_QUIT, M_COUNT };
 static int s_menu_open, s_menu_sel, s_menu_dirty = 1;
+static int s_report;            /* the bug report: 1 written, -1 could not be */
+extern int vexx_bug_report(const char *graphics);          /* main.c */
 
 /* The controls page: one row per Xbox control, then these. */
 enum { C_DIAG = INPUT_CONTROL_COUNT, C_RESET, C_BACK, C_COUNT };
@@ -2284,6 +2287,9 @@ static void menu_line(int item, char *buf, size_t n)
     case M_CONTROLS: snprintf(buf, n, "Keyboard controls..."); break;
     case M_PAD:    snprintf(buf, n, "Controller controls..."); break;
     case M_LEVELS: snprintf(buf, n, "Level select..."); break;
+    case M_REPORT: snprintf(buf, n, !s_report ? "Make a bug report file"
+                                  : s_report > 0 ? "Written: vexx_bug_report.txt"
+                                                 : "Could not write the report"); break;
     case M_QUIT:   snprintf(buf, n, s_quit_armed ? "Quit to desktop?  Enter again to quit"
                                                  : "Quit to desktop"); break;
     default:       snprintf(buf, n, "Close"); break;
@@ -2413,6 +2419,22 @@ static void level_key(WPARAM vk)
     s_menu_dirty = 1;
 }
 
+static void report_make(void)
+{
+    char info[256] = "Graphics: unknown";
+    IDXGIDevice *xd = NULL;
+    IDXGIAdapter *ad = NULL;
+    DXGI_ADAPTER_DESC desc;
+
+    if (s_dev && SUCCEEDED(ID3D11Device_QueryInterface(s_dev, &IID_IDXGIDevice, (void **)&xd))
+        && SUCCEEDED(IDXGIDevice_GetAdapter(xd, &ad)) && SUCCEEDED(IDXGIAdapter_GetDesc(ad, &desc)))
+        snprintf(info, sizeof info, "Graphics: %ls (%u MB), picture %ux%u, display %d Hz",
+                 desc.Description, (unsigned)(desc.DedicatedVideoMemory >> 20), s_bbw, s_bbh, display_hz());
+    if (ad) IDXGIAdapter_Release(ad);
+    if (xd) IDXGIDevice_Release(xd);
+    s_report = vexx_bug_report(info) ? 1 : -1;
+}
+
 static void menu_key(WPARAM vk)
 {
     if (s_page != PAGE_SETTINGS) {
@@ -2445,6 +2467,10 @@ static void menu_key(WPARAM vk)
         } else if (s_menu_sel == M_CONTROLS) page_open(PAGE_KEYS);
         else if (s_menu_sel == M_PAD) page_open(PAGE_PAD);
         else if (s_menu_sel == M_LEVELS) page_open(PAGE_LEVELS);
+        else if (s_menu_sel == M_REPORT) {
+            report_make();
+            s_menu_dirty = 1;
+        }
         else menu_change(s_menu_sel, +1);
         break;
     case VK_ESCAPE: s_menu_open = 0; break;
@@ -2478,6 +2504,10 @@ static LRESULT CALLBACK win_proc(HWND h, UINT m, WPARAM w, LPARAM l)
     case WM_SIZE:
         s_resize_pending = 1;
         return 0;
+    case WM_SETCURSOR:
+        /* No arrow over the picture in fullscreen; nothing here takes a click. */
+        if (s_is_fullscreen && LOWORD(l) == HTCLIENT) { SetCursor(NULL); return TRUE; }
+        break;
     case WM_KILLFOCUS:
         xbox_InputKeysClear();
         return 0;
@@ -2667,6 +2697,86 @@ static int win_create(void)
     return 1;
 }
 
+/* -- the menu from a controller ----------------------------------------
+ *
+ * Both sticks clicked together opens and closes it; then the D-pad or left
+ * stick moves, A chooses, B goes back, the shoulder buttons page and X clears
+ * a binding. While it is open the game gets nothing from the pad, and after it
+ * closes nothing until the pad is let go. */
+#define PAD_OPEN   (XINPUT_GAMEPAD_LEFT_THUMB | XINPUT_GAMEPAD_RIGHT_THUMB)
+#define PAD_STICK  16000
+
+/* The pad's buttons, with the left stick as the D-pad; -1 if there is none.
+ * Asking about an absent controller is slow, so then ask once a second. */
+static int menu_pad_buttons(ULONGLONG now)
+{
+    static ULONGLONG retry;
+    XINPUT_STATE st;
+    int b;
+    if (now < retry) return -1;
+    if (XInputGetState(0, &st) != ERROR_SUCCESS) { retry = now + 1000; return -1; }
+    b = st.Gamepad.wButtons;
+    if (st.Gamepad.sThumbLY >  PAD_STICK) b |= XINPUT_GAMEPAD_DPAD_UP;
+    if (st.Gamepad.sThumbLY < -PAD_STICK) b |= XINPUT_GAMEPAD_DPAD_DOWN;
+    if (st.Gamepad.sThumbLX < -PAD_STICK) b |= XINPUT_GAMEPAD_DPAD_LEFT;
+    if (st.Gamepad.sThumbLX >  PAD_STICK) b |= XINPUT_GAMEPAD_DPAD_RIGHT;
+    return b;
+}
+
+static void menu_pad_poll(void)
+{
+    static const struct { int button; WPARAM key; int repeats; } map[] = {
+        { XINPUT_GAMEPAD_DPAD_UP,        VK_UP,     1 }, { XINPUT_GAMEPAD_DPAD_DOWN,  VK_DOWN,   1 },
+        { XINPUT_GAMEPAD_DPAD_LEFT,      VK_LEFT,   1 }, { XINPUT_GAMEPAD_DPAD_RIGHT, VK_RIGHT,  1 },
+        { XINPUT_GAMEPAD_LEFT_SHOULDER,  VK_PRIOR,  1 }, { XINPUT_GAMEPAD_RIGHT_SHOULDER, VK_NEXT, 1 },
+        { XINPUT_GAMEPAD_A,              VK_RETURN, 0 }, { XINPUT_GAMEPAD_B,          VK_ESCAPE, 0 },
+        { XINPUT_GAMEPAD_X,              VK_DELETE, 0 },
+    };
+    static int was, holding;
+    static ULONGLONG repeat_at;
+    ULONGLONG now = GetTickCount64();
+    int b = menu_pad_buttons(now), pressed, i;
+    int away = GetForegroundWindow() != s_hwnd;
+
+    if (b < 0) b = 0;
+    pressed = b & ~was;
+    if (away) {
+        pressed = 0;                                   /* another program's buttons */
+    } else if ((b & PAD_OPEN) == PAD_OPEN && (was & PAD_OPEN) != PAD_OPEN) {
+        if (s_pad_wait < 0 && s_bind_wait < 0) {
+            s_menu_open = !s_menu_open;
+            s_menu_dirty = 1;
+            holding = 1;
+            xbox_InputKeysClear();
+        }
+    } else if (s_menu_open && s_pad_wait < 0 && s_pad_phase != 2) {
+        for (i = 0; i < (int)(sizeof map / sizeof *map); i++) {
+            int fire = (pressed & map[i].button) != 0;
+            if (fire) repeat_at = now + 400;
+            else if (map[i].repeats && (b & map[i].button) && now >= repeat_at) {
+                fire = 1;
+                repeat_at = now + 110;
+            }
+            if (!fire) continue;
+            holding = 1;                               /* it must not reach the game */
+            if (s_bind_wait >= 0) {                    /* waiting for a keyboard key */
+                if (map[i].key == VK_ESCAPE) { s_bind_wait = -1; s_menu_dirty = 1; }
+            } else {
+                menu_key(map[i].key);
+            }
+            break;
+        }
+        if (s_menu_open && (pressed & XINPUT_GAMEPAD_START)) {
+            s_menu_open = 0;
+            holding = 1;
+        }
+    }
+    was = b;
+    if (!b) holding = 0;
+    /* In another window the pad is that program's, as the keyboard already is. */
+    xbox_InputPadCapture(away || s_menu_open || holding || s_pad_wait >= 0 || s_pad_phase == 2);
+}
+
 static void win_pump(void)
 {
     MSG msg;
@@ -2675,6 +2785,7 @@ static void win_pump(void)
         DispatchMessageA(&msg);
     }
     pad_page_poll();
+    menu_pad_poll();
     if (s_menu_open && s_page == PAGE_LEVELS) {     /* its status line follows the game */
         static int was = -1;
         int st = vexx_level_state();
@@ -2696,7 +2807,7 @@ static void win_pump_maybe(void)
 /* -- overlay: drawn with GDI into a DIB, uploaded, blended over the frame -- */
 
 #define OV_W 640
-#define OV_H 530       /* 15 rows of 28 from y = 50, two footer lines */
+#define OV_H 558       /* 16 rows of 28 from y = 50, two footer lines */
 static HDC                       s_ov_dc;
 static HBITMAP                   s_ov_bmp;
 static HFONT                     s_ov_font;
@@ -2796,7 +2907,7 @@ static int overlay_render(void)
         SetTextColor(s_ov_dc, RGB(150, 160, 170));
         snprintf(line, sizeof line, "Up/Down select   Left/Right change   F10/Esc close");
         TextOutA(s_ov_dc, 18, OV_H - 48, line, (int)strlen(line));
-        snprintf(line, sizeof line, "Saved to vexx_settings.ini   F11: fullscreen");
+        snprintf(line, sizeof line, "Saved to vexx_settings.ini   F11: fullscreen   Pad: L3+R3");
         TextOutA(s_ov_dc, 18, OV_H - 26, line, (int)strlen(line));
     }
     GdiFlush();
@@ -2977,6 +3088,7 @@ static void present(void)
         float ui = s_bbh >= 1400 ? 2.0f : s_bbh >= 1000 ? 1.5f : 1.0f;
         float ow = OV_W * ui, oh = OV_H * ui;
         if (ow > (float)s_bbw - 32) { ui *= ((float)s_bbw - 32) / ow; ow = OV_W * ui; oh = OV_H * ui; }
+        if (oh > (float)s_bbh - 32) { ui *= ((float)s_bbh - 32) / oh; ow = OV_W * ui; oh = OV_H * ui; }
         blit(s_ov_srv, s_bb_rtv, x + 16.0f, y + 16.0f, ow, oh, 0, s_blend_alpha);
     }
     present_chain();

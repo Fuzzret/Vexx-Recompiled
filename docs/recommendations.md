@@ -2,15 +2,15 @@
 
 ## Needs you
 
-1. **Release the fix for crashes after level changes.** v0.1.0-beta.2 has the
-   fault; see `status.md`. The installer built from this work was installed from
-   a test disc image and passed the level tour.
+1. **Release the work since v0.1.0-beta.3** (`status.md`): a much lighter load
+   on the processor, the menu from a controller, bug report files and safer
+   updates.
 2. **Play a long session** (an hour or more, through many levels and doors). If
-   anything goes wrong, keep `vexx_log.txt` and `vexx_log_previous.txt`.
-3. **Try it on the R36S.** Build with `r36s/build.sh` (needs Docker), play five
+   anything goes wrong, use F10, "Make a bug report file".
+3. **Try a real controller on Windows:** open the menu by clicking both sticks,
+   and check button remapping and rumble. None of this has met a real pad.
+4. **Try it on the R36S.** Build with `r36s/build.sh` (needs Docker), play five
    minutes, keep `ports/vexx/log.txt`, then again with `quality=speed`.
-4. **Try a real controller on Windows:** button remapping and rumble have never
-   been used with one.
 5. **On a lit 144 Hz display, try the 72 fps cap** (F10) and say whether it is
    smoother than 60.
 
@@ -30,16 +30,16 @@
 | What | Why |
 |---|---|
 | Offer the memory and vertex-compiler fixes to XboxRecomp upstream | Other games will meet them |
-| Widescreen and key remapping on Linux | Windows only today |
-| Cache built shaders on the R36S | Avoids a hitch the first time an effect appears |
-| Build new effect shaders off the drawing thread | A first appearance still costs 15 to 60 ms |
-| Stop the game thread spinning while it waits for the graphics card | Frees a core; seen in `sub_00191DD0` on a busy PC |
+| Build new effect shaders off the drawing thread | The half-second hitches (most seen in `waterhead_interior`) are dozens of effects compiled back to back, 15 to 60 ms each, the first time they are drawn: 1.6 to 1.9 s in all there with an empty `vexx_shaders.bin`, at any optimisation level |
+| Wait for a save to finish before "Quit to desktop" or closing the window | Both end the program at once; a save being written would be cut |
+| Mute or pause while another window has the focus | Sound and the game carry on today |
 | Compressed 16-bit textures on the R36S | Less memory traffic |
 
 ## Feature ideas
 
-- A "copy log for a bug report" item in the F10 menu.
 - A level select that names levels as the game does, not by file.
+- A short on-screen hint in the game, the first time it runs, for the settings
+  menu: a controller player only reads of it at the end of setup.
 - Screenshots in the README. Some PNGs lie loose in the project folder; keep or
   delete them.
 

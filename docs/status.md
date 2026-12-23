@@ -67,6 +67,30 @@ follows it now; `tests/nv2a_pb_walk` covers both ways and the ring wrap.
   OpenGL ES renderer, run on Windows through ANGLE, failed the same way (bad
   textures and a crash) and passed with the same fix. Not run on an R36S. The
   released v0.1.0-beta.2 does not have the fix.
+- **The game thread no longer spins** (Windows, 2026-12-22). It polled the
+  graphics fence in `sub_00191DD0`, a whole core; `vexx_fence_wait` now sleeps
+  there, as on Linux. In Timberdale the thread went from 96% of a core to 11%,
+  the program from 223% to 125%, and uncapped frame rates rose (53 to 131 fps
+  in `ac1`, with other copies running). `VEXX_FENCE_SPIN=1` turns it off.
+- **Bug reports:** the F10 menu writes `vexx_bug_report.txt`, and so does an
+  unhandled crash when the player started the game (not when output is
+  redirected). `VEXX_REPORT_QUIET=1` keeps Explorer from opening.
+- **Controller in the F10 menu** (both sticks clicked): tried with a simulated
+  pad only.
+- **Updating with the installer** now replaces each file whole. Killing setup
+  twice during the copy left every installed file intact. Installing into a
+  folder named `vx Jöhn テスト` worked and the game ran from it.
+- **Linux keys and widescreen:** the OpenGL ES renderer applies `[keys]` from
+  the ini and keeps the section when it rewrites the file. `aspect=16:9`
+  already gave the wider view. Both seen through ANGLE; Windows throws SDL's
+  key events away there, so the key test used a temporary pass-through.
+- **Last checks** (2026-12-22, evening). A soak of the beta 3 code, two copies
+  for an hour: 375 of 390 level loads, the other 15 ended by the random input
+  running out of lives; no crash, stall or bad texture. The installer built
+  from the new work: 65 of 65 levels, then 195 of 195 quick loads with VSync
+  off. Some levels hitch for half a second or more now and then (seen most in
+  `waterhead_interior`), with either fence wait: effect shaders compiling for
+  the first time (see recommendations).
 - **Black screen after Quit to Menu, seen once** (2026-12-22). The fault above
   may explain it; not shown.
 - **`w6_minigame_fighthar` crashes when booted directly**, 8 of 8, both
@@ -147,6 +171,8 @@ git diff e71693b -- . ':!src/game' > ../patches/xboxrecomp-local-changes.patch
 | `RECOMP_STALL_SECS=N` | Log the game thread's call chain after N s without a frame (default 20, 0 off) |
 | `RECOMP_AUDIO_SURROUND=1` | 5.1 output and surround reported to the game (`[audio] output=surround`) |
 
+| `VEXX_FENCE_SPIN=1` | Windows: wait for graphics fences by spinning, as before |
+| `VEXX_REPORT_QUIET=1` | Write the bug report without opening Explorer |
 | `RECOMP_LOG_BRIEF=0` | Log every file read and every 200th draw (off by default since 2026-12-22) |
 | `VEXX_SHADER_CACHE=0` | Do not keep compiled shaders in `vexx_shaders.bin` |
 | `VEXX_SAVE_DIR=<folder>` | Saves and the emulated hard disk go there: a test leaves the player's alone |

@@ -52,8 +52,14 @@ D-pad, Shift/Ctrl = stick clicks. F11 or Alt+Enter toggles fullscreen.
 
 F10 opens the settings menu: graphics (with anti-aliasing, widescreen and a
 frame rate cap, which offers half your display's rate), sound volume, stereo or surround 5.1 output (applies at the next start) and
-**Quit to desktop** (press Enter twice). It is used with the keyboard. Changes
-apply at once and are saved to the ini. Its pages:
+**Quit to desktop** (press Enter twice). Changes apply at once and are saved
+to the ini.
+
+With a controller, **click both sticks together** to open or close it. The
+D-pad or left stick moves and changes, A chooses, B goes back, the shoulder
+buttons page through long lists, X clears a binding and Start closes. The game
+gets nothing from the controller while the menu is open, or while another
+window has the focus. Its pages:
 
 - **Keyboard controls**: Enter sets a control's key (press the new key or
   mouse button), Right adds another key, Del clears it.
@@ -102,18 +108,26 @@ left/right right_stick_up/down/left/right`. Keys: `A`-`Z`, `0`-`9`, `F1`-`F12`,
 `Numpad0`-`9`, `Space`, `Enter`, `Backspace`, `Tab`, `Escape`, `Up`/`Down`/
 `Left`/`Right`, `Shift`/`LShift`/`RShift` (also Ctrl, Alt), punctuation names
 such as `Comma` or `Semicolon`, and `Mouse1`-`Mouse5`. A name the game does
-not understand is reported in `vexx_stderr.txt`. The window must have focus;
+not understand is reported in `vexx_log.txt` (`vexx_stderr.txt` beside the program
+when started with script `04`). The window must have focus;
 the mouse is only captured while it does. The same bindings can be set with
 environment variables, e.g. `RECOMP_KEY_A="Space"`, which win over the ini at start (a
 change made in the F10 menu replaces them for that run).
-(Windows only for now: the Linux build still uses its fixed keys.)
+The Linux build reads the same `[keys]` section of its ini; it has no menu for
+it, so edit the file.
 
 ## If something goes wrong (Windows)
 
-`vexx_log.txt` beside `Vexx.exe` records the current run, and
-`vexx_log_previous.txt` the one before; send both with a bug report.
-`vexx_shaders.bin` there only keeps compiled shaders between runs and can be
-deleted at any time.
+In the F10 menu choose **Make a bug report file**, right after the trouble or
+after starting the game again. It writes `vexx_bug_report.txt` beside
+`Vexx.exe` and shows it: the PC, the settings and both logs, with Windows user
+names in paths blanked. Read it, then attach it to an issue. Nothing is sent by
+itself. After a crash the game writes the same file and says so.
+
+If the game will not start at all, send `vexx_log.txt` (the current run) and
+`vexx_log_previous.txt` (the one before) from the same folder; names are not
+blanked in these. `vexx_shaders.bin` there only keeps compiled shaders between
+runs and can be deleted at any time.
 
 ## Testing
 
