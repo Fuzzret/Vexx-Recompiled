@@ -51,7 +51,8 @@ White/Black, 1/3 = triggers, WASD = left stick, IJKL = right stick, arrows =
 D-pad, Shift/Ctrl = stick clicks. F11 or Alt+Enter toggles fullscreen.
 
 F10 opens the settings menu: graphics (with anti-aliasing, widescreen and a
-frame rate cap, which offers half your display's rate), sound volume, stereo or surround 5.1 output (applies at the next start) and
+frame rate cap, which offers half your display's rate), sound volume, stereo or surround 5.1 output and the game's language (both apply
+at the next start) and
 **Quit to desktop** (press Enter twice). Changes apply at once and are saved
 to the ini.
 
@@ -95,6 +96,11 @@ toggle=F7
 [controls]
 remap=a=b,b=a
 invert=right_y
+
+; language of the text and menus: english, french, german, spanish or italian.
+; Read at start. Videos keep their English sound.
+[game]
+language=english
 
 ; volume: 0-100. output: stereo or surround (5.1; read at start).
 [audio]
