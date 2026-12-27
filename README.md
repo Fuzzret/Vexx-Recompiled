@@ -101,6 +101,8 @@ invert=right_y
 ; Read at start. Videos keep their English sound.
 [game]
 language=english
+; while another window is in front: play, mute or pause
+background=mute
 
 ; volume: 0-100. output: stereo or surround (5.1; read at start).
 [audio]

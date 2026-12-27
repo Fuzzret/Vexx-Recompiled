@@ -526,6 +526,8 @@ void sub_00056330_enter(void)
  *
  * VEXX_AHEAD=0: as before.
  */
+extern void xbox_Nv2aKicked(void);            /* wakes the drawing thread; toolkit */
+extern int  xbox_HostPaused(void);
 static int vexx_ahead(void)
 {
     static int on = -1;
@@ -584,6 +586,11 @@ static void vexx_fence_wait(void)
             YieldProcessor();
             continue;
         }
+        if (xbox_HostPaused()) {                                            /* held in the background */
+            Sleep(5);
+            QueryPerformanceCounter(&start);
+            continue;
+        }
         if (now.QuadPart - start.QuadPart > hz.QuadPart / 4) return;       /* stuck */
         {
             LARGE_INTEGER due;
@@ -616,6 +623,7 @@ void sub_00191BD0(void)
     __atomic_thread_fence(__ATOMIC_RELEASE);
 #endif
     vexx_guest_wr32(vexx_guest_rd32(dev + 0x17BC) + 0x40, put);
+    xbox_Nv2aKicked();
     if (vexx_guest_rd32(0x0019C0A0)) {
         do { g_esp -= 4; vexx_guest_wr32(g_esp, 0x00191C3Du); sub_0018DE40(); } while (g_eax);
         vexx_guest_wr32(dev + 8, vexx_guest_rd32(dev + 8) | 0x2000);

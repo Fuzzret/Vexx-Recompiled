@@ -600,6 +600,8 @@ static void set_default_env(void)
         /* No log line for each file read and every 200 draws: thousands a
          * minute, 600 KB of log. "0" brings them back. */
         { "RECOMP_LOG_BRIEF", "1" },
+        /* The thread that draws sleeps until the game submits something. */
+        { "RECOMP_GPU_WAKE", "1" },
     };
     size_t i;
 
@@ -628,6 +630,7 @@ static void set_default_env(void)
  * It only reads; the game keeps running. RECOMP_STALL_SECS=0 turns it off. */
 #define STALL_SECS_DEFAULT 20
 extern volatile LONG vexx_flip_count;          /* nv2a_d3d11_backend.c */
+extern int xbox_HostPaused(void);
 static uint32_t *s_stall_esp;
 static uint32_t *s_stall_regs[6];
 
@@ -672,6 +675,7 @@ static DWORD WINAPI stall_thread(LPVOID arg)
         LONG now;
         Sleep(1000);
         now = vexx_flip_count;
+        if (xbox_HostPaused()) { idle = 0; next = limit; continue; }      /* in the background */
         if (now != last || now == 0) {    /* drawing, or not started yet */
             if (idle >= limit)
                 fprintf(stderr, "[STALL] frames again after %us\n", idle);
