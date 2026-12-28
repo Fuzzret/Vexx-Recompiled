@@ -99,6 +99,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
+          # Publishing a release by hand creates the tag, which starts this
+          # workflow: the release is there already, so there is nothing to draft.
+          if gh release view "$TAG" --json url,isDraft; then
+            echo "A release for $TAG exists already; no draft made."
+            exit 0
+          fi
           cat > notes.md <<'EOF'
           No game files and no game program are included. Vexx - Recompiled turns
           your own copy of the game into a native program on your own machine.
