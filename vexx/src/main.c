@@ -1146,6 +1146,27 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
         vexx_gpu_backend_install();
     }
 
+    /* The North American game never asks the console for its language: a start-up
+     * routine copies the "American" entry of its language table (0x002434A8)
+     * into the current language. Put another entry there before it runs, and
+     * the game loads its text from that language's folder on the disc. */
+    {
+        const char *lang = getenv("VEXX_LANGUAGE");   /* set from [game] language= */
+        uint32_t from = 0;
+        if (lang && !_stricmp(lang, "french"))  from = 0x002434B0u;
+        if (lang && !_stricmp(lang, "german"))  from = 0x002434B4u;
+        if (lang && !_stricmp(lang, "spanish")) from = 0x002434BCu;
+        if (lang && !_stricmp(lang, "italian")) from = 0x002434C0u;
+        if (from) {
+            static const uint32_t american[] = { 0x002434A8u, 0x0021D8D0u, 0x0021D8D4u };
+            uint32_t name = *(const uint32_t *)((uintptr_t)from + g_xbox_mem_offset);
+            int i;
+            for (i = 0; i < 3; i++)
+                *(uint32_t *)((uintptr_t)american[i] + g_xbox_mem_offset) = name;
+            printf("Language: %s\n", lang);
+        }
+    }
+
     /* Step 7: Call the recompiled entry point */
     printf("\nStarting game...\n");
     fflush(stdout);

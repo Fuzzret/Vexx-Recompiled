@@ -159,6 +159,11 @@ static char s_mouse_toggle[16] = "F7";     /* [mouse] toggle: key that grabs / f
  * game; read at start). */
 static int  s_volume = 100;
 static int  s_surround;
+/* [game]: language of the text and menu pictures; read at start. */
+static const char *const k_lang[]      = { "english", "french", "german", "spanish", "italian" };
+static const char *const k_lang_name[] = { "English", "French", "German", "Spanish", "Italian" };
+enum { LANG_COUNT = 5 };
+static int  s_language;
 extern void xa2_set_volume(float volume);     /* xboxrecomp src/apu */
 
 static const char *aspect_name(int a)
@@ -261,6 +266,10 @@ static void settings_load(void)
         WritePrivateProfileStringA("audio", "volume", v, s_ini);
         WritePrivateProfileStringA("audio", "output", s_surround ? "surround" : "stereo", s_ini);
     }
+    GetPrivateProfileStringA("game", "language", "", buf, sizeof buf, s_ini);
+    for (s_language = LANG_COUNT - 1; s_language > 0 && _stricmp(buf, k_lang[s_language]); s_language--) {}
+    if (!buf[0])                                            /* older ini: add the key */
+        WritePrivateProfileStringA("game", "language", k_lang[0], s_ini);
     s_smoke_bright  = clampi(GetPrivateProfileIntA("effects", "smoke_brightness", s_smoke_bright, s_ini), 0, 100);
     s_smoke_opacity = clampi(GetPrivateProfileIntA("effects", "smoke_opacity", s_smoke_opacity, s_ini), 0, 100);
     /* GetPrivateProfileIntA returns UINT: a missing key comes back as
@@ -317,6 +326,9 @@ static void settings_apply_env(void)
      * the kernel (the console's audio setting), all at their start. */
     if (s_surround && !getenv("RECOMP_AUDIO_SURROUND"))
         _putenv_s("RECOMP_AUDIO_SURROUND", "1");
+    /* Applied in main.c, before the game starts. */
+    if (s_language && !getenv("VEXX_LANGUAGE"))
+        _putenv_s("VEXX_LANGUAGE", k_lang[s_language]);
 }
 
 static void settings_save(void)
@@ -335,6 +347,7 @@ static void settings_save(void)
     WritePrivateProfileStringA("display", "aspect", aspect_name(s_set.aspect), s_ini);
     snprintf(v, sizeof v, "%d", s_volume);        WritePrivateProfileStringA("audio", "volume", v, s_ini);
     WritePrivateProfileStringA("audio", "output", s_surround ? "surround" : "stereo", s_ini);
+    WritePrivateProfileStringA("game", "language", k_lang[s_language], s_ini);
     snprintf(v, sizeof v, "%d", s_smoke_bright);  WritePrivateProfileStringA("effects", "smoke_brightness", v, s_ini);
     snprintf(v, sizeof v, "%d", s_smoke_opacity); WritePrivateProfileStringA("effects", "smoke_opacity", v, s_ini);
     /* remap: target=source pairs, e.g. "a=b,b=a" swaps A and B. Names: a b x y
@@ -1848,7 +1861,7 @@ static LARGE_INTEGER           s_next_frame;
 static int                     s_pending_targets, s_pending_tex;
 
 enum { M_RES, M_FILTER, M_AA, M_VSYNC, M_FPS, M_FULL, M_WSIZE, M_ASPECT,
-       M_VOLUME, M_AUDIO, M_CONTROLS, M_PAD, M_LEVELS, M_REPORT, M_CLOSE, M_QUIT, M_COUNT };
+       M_VOLUME, M_AUDIO, M_LANG, M_CONTROLS, M_PAD, M_LEVELS, M_REPORT, M_CLOSE, M_QUIT, M_COUNT };
 static int s_menu_open, s_menu_sel, s_menu_dirty = 1;
 static int s_report;            /* the bug report: 1 written, -1 could not be */
 extern int vexx_bug_report(const char *graphics);          /* main.c */
@@ -2246,6 +2259,9 @@ static void menu_change(int item, int dir)
     case M_AUDIO:
         s_surround = !s_surround;
         break;
+    case M_LANG:
+        s_language = (s_language + LANG_COUNT + dir) % LANG_COUNT;
+        break;
     default:
         return;
     }
@@ -2282,6 +2298,12 @@ static void menu_line(int item, char *buf, size_t n)
         int live = now && *now && *now != '0';
         snprintf(buf, n, "Sound output       < %s >%s", s_surround ? "Surround 5.1" : "Stereo",
                  live != s_surround ? "  (next start)" : "");
+        break;
+    }
+    case M_LANG: {
+        const char *now = getenv("VEXX_LANGUAGE");
+        snprintf(buf, n, "Language           < %s >%s", k_lang_name[s_language],
+                 _stricmp(now && *now ? now : k_lang[0], k_lang[s_language]) ? "  (next start)" : "");
         break;
     }
     case M_CONTROLS: snprintf(buf, n, "Keyboard controls..."); break;
@@ -2807,7 +2829,7 @@ static void win_pump_maybe(void)
 /* -- overlay: drawn with GDI into a DIB, uploaded, blended over the frame -- */
 
 #define OV_W 640
-#define OV_H 558       /* 16 rows of 28 from y = 50, two footer lines */
+#define OV_H 586       /* 17 rows of 28 from y = 50, two footer lines */
 static HDC                       s_ov_dc;
 static HBITMAP                   s_ov_bmp;
 static HFONT                     s_ov_font;
