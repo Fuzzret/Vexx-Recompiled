@@ -593,6 +593,9 @@ static void set_default_env(void)
          * and after some ten the game stopped at "There's a problem with the
          * disc you're using" (docs/status.md). */
         { "RECOMP_CONTIG_RECLAIM", "1" },
+        /* The same for the ordinary heap: 32 of its 48 MB are the game's own arenas,
+         * and level buffers broke up the rest until a load stopped for good. */
+        { "RECOMP_HEAP_RECLAIM", "1" },
         /* The executor's status report: hundreds of lines, written on the
          * thread that draws. Every 10 s by default, which is a regular
          * hitch in play; hourly here. Set it lower to debug. */

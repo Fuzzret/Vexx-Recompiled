@@ -98,6 +98,12 @@ follows it now; `tests/nv2a_pb_walk` covers both ways and the ring wrap.
 - **A save cut short by quitting** (2026-12-27): closing the window at the first
   sign of a save left only `SaveMeta.xbx`. Quitting now waits until no file has
   changed for a second, 6 s at most; the same test leaves a save that loads.
+- **A load that never ended** (2026-12-28), in a long session: `xbox_HeapAlloc:
+  out of memory` in the log, a 4 MB buffer refused, and the loading screen stays.
+  The game's arenas reserve 32 of the heap's 48 MB at start (free on the console
+  until used), and freed level buffers were not joined up again in the rest.
+  `RECOMP_HEAP_RECLAIM=1` is now the default. It may explain earlier reports of
+  freezes while loading; not shown.
 - **Level titles** (2026-12-27): the F10 level select groups files by the title
   the game shows on entering them, read off the screen in tours in different
   orders. The game's text also holds an older plan of 18 levels (The Overwood,
@@ -177,6 +183,7 @@ git diff e71693b -- . ':!src/game' > ../patches/xboxrecomp-local-changes.patch
 | `RECOMP_FRAME_TRACE_METHODS=1` | Also log every method of a traced frame |
 | `RECOMP_VBLANK_HZ=N` | Guest vblank rate, default 60 (experiment only) |
 | `VEXX_GPU_SCISSOR=0` | Ignore the game's window clip (scissor) |
+| `RECOMP_HEAP_RECLAIM=0` | Reuse freed heap memory the toolkit's way, which breaks it up (the old behaviour) |
 | `RECOMP_CONTIG_RECLAIM=0` | Never reuse freed GPU memory (the old behaviour) |
 | `VEXX_GPU_CULL=0` | OpenGL ES: draw back faces too |
 | `VEXX_SHOT=<file.bmp>,N` | OpenGL ES: write a screenshot every N s |

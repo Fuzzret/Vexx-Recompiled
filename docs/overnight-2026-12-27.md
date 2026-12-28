@@ -7,9 +7,10 @@ On the local branch `overnight` (on top of `language-setting`), not pushed.
 | Change | Checked how |
 |---|---|
 | Quitting waits (6 s at most) until the game has left its files alone for a second. **This lost saves before** | Window closed at the first sign of a save: the old build left 1 of 3 files; the new one all 3, and that save loads |
+| **A level that never finished loading in a long session.** Freed memory is now reused properly (`RECOMP_HEAP_RECLAIM=1`) | Seen in the overnight soak after 37 levels. Same random level orders: off, 1 of 3 copies stuck after 26 loads; on, 725 loads, none stuck, peak 40.6 of 48.5 MB |
 | New effects no longer stop the picture: a shader for any combiner program draws them while worker threads build their own | World 3, empty shader cache: longest frame 2387 ms before, 87 ms after. `rc_any_check`: 900 random programs alike in both, 5 of 5 planted faults caught |
-| The frame cap waited a whole extra frame after any frame over 83 ms, on Windows and Linux; fixed, and a precise timer replaces the sleep | By reading and the pace log; gain not measured |
-| The drawing thread sleeps until the game submits work | Uncapped `ac1`: 118 fps against 104, one run each |
+| The frame cap waited a whole extra frame after any frame over 83 ms, on Windows and Linux; fixed, and a precise timer replaces the sleep | By reading and the pace log. In three quiet comparisons of all the changes, the longest frame at 60 fps went from 26-29 to 18 ms, uncapped from 23-27 to 10 ms |
+| The drawing thread sleeps until the game submits work | No faster: 139 to 149 fps uncapped before and after, in three quiet comparisons (an earlier single run said 118 against 104). Processor use at 60 fps not clearly different either |
 | `[game] background=` and F10 "In the background": play, mute (new default) or pause | Picture and sound stop in a pause and go on after it, twice in a row; the same in a movie (with a stand-in for the other window) |
 | Level select grouped by the titles the game shows | Titles read off the screen in tours in two orders |
 | First run: a line at the bottom says how to open the menu | Looked at |
@@ -33,5 +34,8 @@ which plays right.
    all 16 processors busy; the same build gave 7 and 60 fps a minute apart.
 5. **Set the no-reply address** in both repositories' git config, which still
    has the private one, so that no commit can carry it by accident.
-6. Next, if wanted: compressed 16-bit textures on the R36S; offering the memory
+6. **Compare the yellow poles** in `lighthouse` and `risingarena` with footage of
+   an Xbox. They are flat, bright yellow; the game asks for them opaque and with
+   a plain yellow texture, so this is probably right.
+7. Next, if wanted: compressed 16-bit textures on the R36S; offering the memory
    and vertex-compiler fixes to XboxRecomp.
