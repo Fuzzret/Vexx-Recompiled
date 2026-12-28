@@ -3,10 +3,30 @@
 Notes from the graphics and performance work on the Windows build
 (December 2026). Test machine: ThinkPad with an NVS 5400M, 8 logical CPUs.
 
-## Next step
+## Resume here (2026-12-28)
 
-Run it on a real R36S and with a real controller; see
-[recommendations.md](recommendations.md).
+v0.1.0-beta.5 is out, made from `main`. No pull request is open. What was done
+and how it was checked: [overnight-2026-12-27.md](overnight-2026-12-27.md).
+
+In this order:
+
+1. Play beta 5 with a real controller, from start to finish if possible. After
+   any trouble: F10, "Make a bug report file".
+2. Issue #9 (German): close it when the reporter says the text is right, or fix
+   what they list.
+3. Fix what playing turns up, worst first.
+4. Then the work in [recommendations.md](recommendations.md).
+
+Not known yet:
+
+- Why the game's own heap and its list of names grow with every level load. It
+  matters only after thousands of loads (see "Known limit" below).
+- Whether the endless loading screen was the cause of the freezes reported on
+  2026-12-21.
+- Whether the release workflow now skips its second draft: tested only with a
+  stand-in. Look at the drafts after the next release.
+
+## Earlier: the flicker
 
 The flicker in Timberdale's starting room (fire, skylight, water, parts of the
 UI) is fixed, confirmed by play on 2026-12-19. The cause was in our push buffer reader, not the game. Recording every guest

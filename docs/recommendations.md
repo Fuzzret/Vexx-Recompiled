@@ -1,18 +1,19 @@
-# Recommendations (2026-12-22)
+# Recommendations (2026-12-28)
 
 ## Needs you
 
-1. **Release the work since v0.1.0-beta.3** (`status.md`): a much lighter load
-   on the processor, the menu from a controller, bug report files and safer
-   updates.
-2. **Play a long session** (an hour or more, through many levels and doors). If
-   anything goes wrong, use F10, "Make a bug report file".
-3. **Try a real controller on Windows:** open the menu by clicking both sticks,
-   and check button remapping and rumble. None of this has met a real pad.
-4. **Try it on the R36S.** Build with `r36s/build.sh` (needs Docker), play five
-   minutes, keep `ports/vexx/log.txt`, then again with `quality=speed`.
-5. **On a lit 144 Hz display, try the 72 fps cap** (F10) and say whether it is
+1. **Play beta 5 with a real controller on Windows**, start to finish if
+   possible: the menu (click both sticks), button remapping and rumble too. None
+   of this has met a real pad.
+2. **Try it on the R36S**, or ask for a volunteer. Build with `r36s/build.sh`
+   (needs Docker), play five minutes, keep `ports/vexx/log.txt`, then again with
+   `quality=speed`. The Linux build has only ever been compiled.
+3. **Try `VexxSetup.exe` on another PC**, without developer tools and with a
+   real disc dump.
+4. **On a lit 144 Hz display, try the 72 fps cap** (F10) and say whether it is
    smoother than 60.
+5. **Compare the yellow poles** in `lighthouse` and `risingarena` with footage
+   of an Xbox.
 
 ## Before a release
 
@@ -23,7 +24,9 @@
 - Run `r36s/build.sh` once from a clean checkout.
 - Keep to the v0.16 translator. The v0.19 output is untested and the Microsoft
   compiler gets stuck on it.
-- Try `VexxSetup.exe` with a real disc dump on a PC without developer tools.
+- After a change to memory or level loading, hop levels for an hour in one
+  session. The first fix of the endless loading screen passed 725 loads and
+  still failed at about 1000.
 
 ## Worth doing next
 
