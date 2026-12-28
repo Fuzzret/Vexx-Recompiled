@@ -108,6 +108,11 @@ follows it now; `tests/nv2a_pb_walk` covers both ways and the ring wrap.
   mapped, as on a development console, and the game is still told 64
   (`VEXX_MAP_64MB=1` for the old map). Pointer checks must allow for it. It may
   explain earlier reports of freezes while loading; not shown.
+- **Known limit: about 7800 level loads in one session** (2026-12-28). Two copies
+  hopping levels for hours crashed at 7779 and 7846 loads, both in
+  `sub_00032610`: the game's list of names has 1280 slots, its code adds to it
+  without a check, and some names are never let go. Nobody plays that long
+  without a restart, so it is left alone. Memory peaked at 104 of 112 MB there.
 - **Level titles** (2026-12-27): the F10 level select groups files by the title
   the game shows on entering them, read off the screen in tours in different
   orders. The game's text also holds an older plan of 18 levels (The Overwood,
