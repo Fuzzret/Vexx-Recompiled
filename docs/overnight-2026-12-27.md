@@ -17,7 +17,7 @@ On the local branch `overnight` (on top of `language-setting`), not pushed.
 | First run: a line at the bottom says how to open the menu | Looked at |
 | A damaged `vexx_shaders.bin` keeps its good part | Flipped byte, cut short, garbage and empty file |
 | Linux: `language=` in the ini, and quitting waits for a save | Compiles for x86-64 and arm64; **not run** |
-| Installer: rebuilt | The build before the level titles and the frame cap: silent install from the disc image, game ran, uninstall left nothing. The last one was only built |
+| Installer: rebuilt with everything above | Silent install from the disc image in 5 minutes. The installed copy then ran 4 h 45 min at normal settings: 513 of 520 level visits, the other 7 ended in "game over" (nobody steers); no crash, stall or memory error |
 
 Tests: all 65 levels, 195 of 195 quick hops with VSync off, no crash, stall or
 bad command stream; 82 toolkit tests pass, none fail (14 need Linux, SDL or
