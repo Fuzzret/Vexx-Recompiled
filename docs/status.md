@@ -91,6 +91,16 @@ follows it now; `tests/nv2a_pb_walk` covers both ways and the ring wrap.
   off. Some levels hitch for half a second or more now and then (seen most in
   `waterhead_interior`), with either fence wait: effect shaders compiling for
   the first time (see recommendations).
+- **Shader hitches** (2026-12-27): an effect met for the first time is drawn by
+  one shader that reads the combiner program from a constant buffer, while
+  worker threads build its own. `rc_any_check` (a CMake target) compares the two
+  on random programs; change `rc_source()` and `k_rc_any` together.
+- **A save cut short by quitting** (2026-12-27): closing the window at the first
+  sign of a save left only `SaveMeta.xbx`. Quitting now waits until no file has
+  changed for a second, 6 s at most; the same test leaves a save that loads.
+- **Level titles after the F10 level select**: the game shows a wrong name on
+  entry (one of its texts 25 to 33). Whatever its own doors set is not set by
+  our switch. Cosmetic; not looked into further.
 - **Black screen after Quit to Menu, seen once** (2026-12-22). The fault above
   may explain it; not shown.
 - **`w6_minigame_fighthar` crashes when booted directly**, 8 of 8, both
@@ -174,6 +184,10 @@ git diff e71693b -- . ':!src/game' > ../patches/xboxrecomp-local-changes.patch
 | `VEXX_FENCE_SPIN=1` | Windows: wait for graphics fences by spinning, as before |
 | `VEXX_REPORT_QUIET=1` | Write the bug report without opening Explorer |
 | `RECOMP_LOG_BRIEF=0` | Log every file read and every 200th draw (off by default since 2026-12-22) |
+| `VEXX_GPU_ANY=0` | Windows: build each new effect's shader on the drawing thread, as before; `2` draws everything with the any-program shader |
+| `RECOMP_GPU_WAKE=0` | Windows: the drawing thread polls without rest, as before |
+| `VEXX_PACE_LOG=1` | Windows: where the time between frames went, once a second |
+| `VEXX_LANGUAGE=<name>` | Wins over `[game] language=` |
 | `VEXX_SHADER_CACHE=0` | Do not keep compiled shaders in `vexx_shaders.bin` |
 | `VEXX_SAVE_DIR=<folder>` | Saves and the emulated hard disk go there: a test leaves the player's alone |
 | `VEXX_BOOT_LEVEL=<path>` | Start in a level, named as in `Game.txt` (at most 47 characters). Pause and saving do not work this way |

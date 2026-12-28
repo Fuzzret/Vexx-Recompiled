@@ -241,7 +241,7 @@ endif()
 
 # A check of the renderer's two combiner shaders against each other; it needs a
 # graphics card but no game. Not part of the normal build.
-if(WIN32)
+if(WIN32 AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/rc_any_check.c)    # the installer copies only src/
     add_executable(rc_any_check EXCLUDE_FROM_ALL tests/rc_any_check.c)
     target_include_directories(rc_any_check PRIVATE ${XBOXRECOMP_DIR}/src/d3d ${XBOXRECOMP_DIR}/include)
     target_link_libraries(rc_any_check PRIVATE xboxrecomp d3d11 dxgi dxguid d3dcompiler winmm
