@@ -2061,10 +2061,34 @@ static void pad_line(int item, char *buf, size_t n)
  * (recomp_manual.c, on the game's thread): booting a level directly instead
  * would skip the setup its pause menu needs. */
 #define MAX_LEVELS 128
-static struct { char path[128], name[48]; } s_lv[MAX_LEVELS];
+static struct { char path[128], name[80]; } s_lv[MAX_LEVELS];
 static int s_lv_count = -1;
 extern int  vexx_level_request(const char *path);   /* 1 taken */
 extern int  vexx_level_state(void);                 /* 0 ready, 1 no game running, 2 paused, 3 changing */
+
+/* What the game calls the level a file belongs to, or "". Its own text numbers
+ * the names (world - 1) * 4 + level, and the disc keeps most files in a folder
+ * for the world and one for the level; "ac" is that number too. A world's
+ * outdoor file can serve several levels, and has no name here then. */
+static const char *level_title(const char *path, int world)
+{
+    static const char *const k[6][3] = {
+        { "Timberdale", "The Overwood", "The Neverglades" },
+        { "Dragonreach", "Temple of Nanyk", "Daggercrag" },
+        { "Summit of the Sages", "Tempest Peak Manor", "Talon's Maw" },
+        { "Undertow Tower", "Submarilis", "The Below" },
+        { "Devil's Well", "Pyroseum", "Sorrow's End" },
+        { "Frostblight Mill", "Mirrorrim", "Citadel of Shadows" },
+    };
+    const char *l = strstr(path, "\\level"), *a = strstr(path, "\\ac");
+    if (strstr(path, "sundial")) return "Sundial Rift";
+    if (strstr(path, "dragonsreach")) return k[1][0];
+    if (strstr(path, "daggercrag")) return k[1][2];
+    if (l && !strncmp(l, "\\levels\\", 8)) l = strstr(l + 1, "\\level");
+    if (l && l[6] >= '1' && l[6] <= '3') return k[world - 1][l[6] - '1'];
+    if (a && a[3] >= '1' && a[3] <= '3') return k[world - 1][a[3] - '1'];
+    return "";
+}
 
 static void levels_load(void)
 {
@@ -2078,6 +2102,7 @@ static void levels_load(void)
     if (!f) return;
     while (s_lv_count < MAX_LEVELS && fgets(line, sizeof line, f)) {
         char *p, *e, *base, *w, *o;
+        const char *title;
         if (strncmp(line, "*Level", 6) || !(p = strchr(line, '"')) || !(e = strchr(++p, '"'))) continue;
         *e = 0;
         if (e - p < 5 || (size_t)(e - p) >= sizeof s_lv[0].path || _stricmp(e - 4, ".atr")) continue;
@@ -2089,10 +2114,11 @@ static void levels_load(void)
             || strstr(p, "_bak") || strstr(p, "gate_cinema") || strstr(p, "gate_beta")
             || strstr(p, "training_level_portal")) continue;
         base = strrchr(p, '\\') + 1;
+        title = level_title(p, w[6] - '0');
         snprintf(s_lv[s_lv_count].path, sizeof s_lv[0].path, "%s", p);
-        snprintf(s_lv[s_lv_count].name, sizeof s_lv[0].name, "World %c   %.*s", w[6],
-                 (int)strlen(base) - 4, base);
-        o = s_lv[s_lv_count].name + 10;
+        snprintf(s_lv[s_lv_count].name, sizeof s_lv[0].name, "World %c   %s%s%.*s", w[6],
+                 title, *title ? ": " : "", (int)strlen(base) - 4, base);
+        o = s_lv[s_lv_count].name + 10 + strlen(title) + (*title ? 2 : 0);
         if (*o >= 'a' && *o <= 'z') *o -= 32;
         for (; *o; o++) if (*o == '_') *o = ' ';
         s_lv_count++;
@@ -3277,6 +3303,7 @@ static void background(void)
     XBOX_VIBRATION still;
     int away = bg_away(), want = away && s_background != BG_PLAY;
 
+    if (s_quitting) return;             /* silent already, and stays so */
     if (want != quiet) {
         quiet = want;
         xa2_set_volume(want ? 0.0f : s_volume / 100.0f);
