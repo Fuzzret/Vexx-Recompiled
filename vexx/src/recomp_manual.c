@@ -143,7 +143,7 @@ void sub_00191DD0_enter(void)
  */
 static int vexx_is_ptr(uint32_t p)
 {
-    return (p >= 0x00010000u && p < 0x04000000u)       /* RAM */
+    return (p >= 0x00010000u && p < 0x08000000u)       /* RAM; 128 MB is mapped, see main.c */
         || (p >= 0x80000000u && p < 0x84000000u);      /* contiguous window */
 }
 
@@ -526,6 +526,8 @@ void sub_00056330_enter(void)
  *
  * VEXX_AHEAD=0: as before.
  */
+extern void xbox_Nv2aKicked(void);            /* wakes the drawing thread; toolkit */
+extern int  xbox_HostPaused(void);
 static int vexx_ahead(void)
 {
     static int on = -1;
@@ -584,6 +586,11 @@ static void vexx_fence_wait(void)
             YieldProcessor();
             continue;
         }
+        if (xbox_HostPaused()) {                                            /* held in the background */
+            Sleep(5);
+            QueryPerformanceCounter(&start);
+            continue;
+        }
         if (now.QuadPart - start.QuadPart > hz.QuadPart / 4) return;       /* stuck */
         {
             LARGE_INTEGER due;
@@ -616,6 +623,7 @@ void sub_00191BD0(void)
     __atomic_thread_fence(__ATOMIC_RELEASE);
 #endif
     vexx_guest_wr32(vexx_guest_rd32(dev + 0x17BC) + 0x40, put);
+    xbox_Nv2aKicked();
     if (vexx_guest_rd32(0x0019C0A0)) {
         do { g_esp -= 4; vexx_guest_wr32(g_esp, 0x00191C3Du); sub_0018DE40(); } while (g_eax);
         vexx_guest_wr32(dev + 8, vexx_guest_rd32(dev + 8) | 0x2000);
@@ -640,7 +648,7 @@ void sub_0018DC90_enter(void)
     if (!tex) return;
     i = vexx_guest_rd32(g_esp);         /* D3D itself binds surfaces this way */
     if (i >= 0x0018C000u && i < 0x0019EB00u) return;
-    if (!(tex & 3) && ((tex >= 0x10000u && tex < 0x04000000u) || (tex >= 0x80000000u && tex < 0x84000000u))
+    if (!(tex & 3) && ((tex >= 0x10000u && tex < 0x08000000u) || (tex >= 0x80000000u && tex < 0x84000000u))
         && (vexx_guest_rd32(tex) & 0x70000u) == 0x40000u)      /* D3DCOMMON_TYPE_TEXTURE */
         return;
     *(volatile uint32_t *)((uintptr_t)(g_esp + 8) + g_xbox_mem_offset) = 0;
@@ -871,6 +879,36 @@ void sub_00120850_enter(void)
     g_eax = sv[0]; g_ecx = sv[1]; g_edx = sv[2]; g_ebx = sv[3]; g_esi = sv[4]; g_edi = sv[5]; g_esp = sv[6];
     s_level_state = 3;
     s_level_wanted = 0;
+}
+
+/* ── Vexx: language ────────────────────────────────────────────
+ *
+ * The North American game never asks the console for its language: a start-up
+ * routine copies the "American" entry of its language table (0x002434A8) into
+ * the current language. Put another entry there before it runs, and the game
+ * loads its text from that language's folder on the disc. VEXX_LANGUAGE is set
+ * from [game] language= in the ini. Called before the entry point. */
+void vexx_language_apply(void)
+{
+    static const struct { const char *name; uint32_t entry; } k[] = {
+        { "french", 0x002434B0u }, { "german", 0x002434B4u },
+        { "spanish", 0x002434BCu }, { "italian", 0x002434C0u },
+    };
+    static const uint32_t american[] = { 0x002434A8u, 0x0021D8D0u, 0x0021D8D4u };
+    const char *e = getenv("VEXX_LANGUAGE");
+    char lang[16];
+    size_t i, j;
+
+    if (!e || !*e) return;
+    for (i = 0; e[i] && i < sizeof lang - 1; i++) lang[i] = (char)(e[i] >= 'A' && e[i] <= 'Z' ? e[i] + 32 : e[i]);
+    lang[i] = 0;
+    for (i = 0; i < sizeof k / sizeof *k; i++) {
+        uint32_t name;
+        if (strcmp(lang, k[i].name)) continue;
+        name = vexx_guest_rd32(k[i].entry);
+        for (j = 0; j < 3; j++) vexx_guest_wr32(american[j], name);
+        printf("Language: %s\n", lang);
+    }
 }
 
 /* Called where the game loads an x87 control word asking for single precision.

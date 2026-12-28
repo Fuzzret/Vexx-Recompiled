@@ -91,6 +91,33 @@ follows it now; `tests/nv2a_pb_walk` covers both ways and the ring wrap.
   off. Some levels hitch for half a second or more now and then (seen most in
   `waterhead_interior`), with either fence wait: effect shaders compiling for
   the first time (see recommendations).
+- **Shader hitches** (2026-12-27): an effect met for the first time is drawn by
+  one shader that reads the combiner program from a constant buffer, while
+  worker threads build its own. `rc_any_check` (a CMake target) compares the two
+  on random programs; change `rc_source()` and `k_rc_any` together.
+- **A save cut short by quitting** (2026-12-27): closing the window at the first
+  sign of a save left only `SaveMeta.xbx`. Quitting now waits until no file has
+  changed for a second, 6 s at most; the same test leaves a save that loads.
+- **A load that never ended** (2026-12-28), in a long session: `xbox_HeapAlloc:
+  out of memory` in the log, a 4 MB buffer refused, and the loading screen stays.
+  The game's arenas reserve 32 of the heap's 48 MB at start (free on the console
+  until used), and freed level buffers were not joined up again in the rest.
+  `RECOMP_HEAP_RECLAIM=1` is now the default. That alone only put it off to some
+  1000 loads: the game's own heap grows slowly with every level (its own leak or
+  ours, not looked into) and doubles its arenas. So 128 MB of address space is
+  mapped, as on a development console, and the game is still told 64
+  (`VEXX_MAP_64MB=1` for the old map). Pointer checks must allow for it. It may
+  explain earlier reports of freezes while loading; not shown.
+- **Known limit: about 7800 level loads in one session** (2026-12-28). Two copies
+  hopping levels for hours crashed at 7779 and 7846 loads, both in
+  `sub_00032610`: the game's list of names has 1280 slots, its code adds to it
+  without a check, and some names are never let go. Nobody plays that long
+  without a restart, so it is left alone. Memory peaked at 104 of 112 MB there.
+- **Level titles** (2026-12-27): the F10 level select groups files by the title
+  the game shows on entering them, read off the screen in tours in different
+  orders. The game's text also holds an older plan of 18 levels (The Overwood,
+  Temple of Nanyk ...) that matches the disc's folders, not the finished game.
+  Seven files show whatever title came before (listed under Other).
 - **Black screen after Quit to Menu, seen once** (2026-12-22). The fault above
   may explain it; not shown.
 - **`w6_minigame_fighthar` crashes when booted directly**, 8 of 8, both
@@ -165,6 +192,7 @@ git diff e71693b -- . ':!src/game' > ../patches/xboxrecomp-local-changes.patch
 | `RECOMP_FRAME_TRACE_METHODS=1` | Also log every method of a traced frame |
 | `RECOMP_VBLANK_HZ=N` | Guest vblank rate, default 60 (experiment only) |
 | `VEXX_GPU_SCISSOR=0` | Ignore the game's window clip (scissor) |
+| `RECOMP_HEAP_RECLAIM=0` | Reuse freed heap memory the toolkit's way, which breaks it up (the old behaviour) |
 | `RECOMP_CONTIG_RECLAIM=0` | Never reuse freed GPU memory (the old behaviour) |
 | `VEXX_GPU_CULL=0` | OpenGL ES: draw back faces too |
 | `VEXX_SHOT=<file.bmp>,N` | OpenGL ES: write a screenshot every N s |
@@ -174,6 +202,10 @@ git diff e71693b -- . ':!src/game' > ../patches/xboxrecomp-local-changes.patch
 | `VEXX_FENCE_SPIN=1` | Windows: wait for graphics fences by spinning, as before |
 | `VEXX_REPORT_QUIET=1` | Write the bug report without opening Explorer |
 | `RECOMP_LOG_BRIEF=0` | Log every file read and every 200th draw (off by default since 2026-12-22) |
+| `VEXX_GPU_ANY=0` | Windows: build each new effect's shader on the drawing thread, as before; `2` draws everything with the any-program shader |
+| `RECOMP_GPU_WAKE=0` | Windows: the drawing thread polls without rest, as before |
+| `VEXX_PACE_LOG=1` | Windows: where the time between frames went, once a second |
+| `VEXX_LANGUAGE=<name>` | Wins over `[game] language=` |
 | `VEXX_SHADER_CACHE=0` | Do not keep compiled shaders in `vexx_shaders.bin` |
 | `VEXX_SAVE_DIR=<folder>` | Saves and the emulated hard disk go there: a test leaves the player's alone |
 | `VEXX_BOOT_LEVEL=<path>` | Start in a level, named as in `Game.txt` (at most 47 characters). Pause and saving do not work this way |

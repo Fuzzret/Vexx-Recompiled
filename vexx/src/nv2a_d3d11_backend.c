@@ -65,6 +65,8 @@
 #include "../../xboxrecomp/src/d3d/d3d8_swizzle.h"   /* xbox_swizzle_masks, swizzle_deposit, DXT sizes */
 
 extern ptrdiff_t xbox_GetMemoryOffset(void);
+extern void     xbox_HostPauseSet(int on);      /* stops the game's clocks; kernel_hal.c */
+extern uint32_t xbox_FileQuietMs(void);         /* since the game last changed a file */
 
 #define Z24_MAX 16777215.0f
 
@@ -164,6 +166,12 @@ static const char *const k_lang[]      = { "english", "french", "german", "spani
 static const char *const k_lang_name[] = { "English", "French", "German", "Spanish", "Italian" };
 enum { LANG_COUNT = 5 };
 static int  s_language;
+/* [game] background: what the game does while another window has the focus. */
+enum { BG_PLAY, BG_MUTE, BG_PAUSE, BG_COUNT };
+static const char *const k_bg[]      = { "play", "mute", "pause" };
+static const char *const k_bg_name[] = { "Keeps playing", "Sound off", "Pauses" };
+static int  s_background = BG_MUTE;
+static int  s_first_run;                      /* there was no ini: say how to open the menu */
 extern void xa2_set_volume(float volume);     /* xboxrecomp src/apu */
 
 static const char *aspect_name(int a)
@@ -240,6 +248,7 @@ static void settings_load(void)
 {
     char buf[32];
     settings_path();
+    s_first_run = GetFileAttributesA(s_ini) == INVALID_FILE_ATTRIBUTES;
     s_set.res_scale    = clampi(GetPrivateProfileIntA("graphics", "resolution_scale", s_set.res_scale, s_ini), 1, 4);
     GetPrivateProfileStringA("graphics", "texture_filter", "bilinear", buf, sizeof buf, s_ini);
     s_set.filter = !strcmp(buf, "point") ? FILT_POINT : !strcmp(buf, "anisotropic4") ? FILT_ANISO4
@@ -270,6 +279,11 @@ static void settings_load(void)
     for (s_language = LANG_COUNT - 1; s_language > 0 && _stricmp(buf, k_lang[s_language]); s_language--) {}
     if (!buf[0])                                            /* older ini: add the key */
         WritePrivateProfileStringA("game", "language", k_lang[0], s_ini);
+    GetPrivateProfileStringA("game", "background", "", buf, sizeof buf, s_ini);
+    for (s_background = BG_COUNT - 1; s_background >= 0 && _stricmp(buf, k_bg[s_background]); s_background--) {}
+    if (s_background < 0) s_background = BG_MUTE;
+    if (!buf[0])
+        WritePrivateProfileStringA("game", "background", k_bg[s_background], s_ini);
     s_smoke_bright  = clampi(GetPrivateProfileIntA("effects", "smoke_brightness", s_smoke_bright, s_ini), 0, 100);
     s_smoke_opacity = clampi(GetPrivateProfileIntA("effects", "smoke_opacity", s_smoke_opacity, s_ini), 0, 100);
     /* GetPrivateProfileIntA returns UINT: a missing key comes back as
@@ -348,6 +362,7 @@ static void settings_save(void)
     snprintf(v, sizeof v, "%d", s_volume);        WritePrivateProfileStringA("audio", "volume", v, s_ini);
     WritePrivateProfileStringA("audio", "output", s_surround ? "surround" : "stereo", s_ini);
     WritePrivateProfileStringA("game", "language", k_lang[s_language], s_ini);
+    WritePrivateProfileStringA("game", "background", k_bg[s_background], s_ini);
     snprintf(v, sizeof v, "%d", s_smoke_bright);  WritePrivateProfileStringA("effects", "smoke_brightness", v, s_ini);
     snprintf(v, sizeof v, "%d", s_smoke_opacity); WritePrivateProfileStringA("effects", "smoke_opacity", v, s_ini);
     /* remap: target=source pairs, e.g. "a=b,b=a" swaps A and B. Names: a b x y
@@ -440,7 +455,6 @@ typedef struct { uint64_t hash; uint32_t len, sum; } ShcRecord;
 static uint8_t *s_shc;                 /* the file as it was at the start */
 static size_t   s_shc_len;
 static char     s_shc_path[MAX_PATH];
-static int      s_shc_hits, s_shc_built;
 
 static uint64_t shc_hash(uint64_t h, const void *p, size_t n)
 {
@@ -478,52 +492,78 @@ static void shc_open(void)
                 at += sizeof r + r.len;
             }
             if (at == s_shc_len) return;
+        } else {
+            at = 0;
         }
-        fprintf(stderr, "[GPU11] vexx_shaders.bin is damaged or full: starting a new one\n");
+        fprintf(stderr, "[GPU11] vexx_shaders.bin is damaged or full: %u of %u bytes kept\n",
+                (unsigned)at, (unsigned)s_shc_len);
+    } else {
+        at = 0;
     }
-    s_shc_len = 0;
+    s_shc_len = at;                             /* the records before the damage are good */
     f = fopen(s_shc_path, "wb");
     if (!f) { s_shc_path[0] = 0; return; }      /* a folder we may not write to */
-    fwrite(&magic, 4, 1, f);
+    if (at) fwrite(s_shc, 1, at, f);
+    else    fwrite(&magic, 4, 1, f);
     fclose(f);
 }
 
-static ID3DBlob *compile_kept(const char *src, size_t len, const char *entry, const char *target)
+static uint64_t shc_key(const char *src, size_t len, const char *entry, const char *target)
+{
+    uint64_t h = 14695981039346656037ull;
+    h = shc_hash(h, target, strlen(target) + 1);
+    h = shc_hash(h, entry, strlen(entry) + 1);
+    return shc_hash(h, src, len);
+}
+
+static ID3DBlob *shc_find(uint64_t h)
 {
     ShcRecord r;
     ID3DBlob *b = NULL;
     size_t at;
-    uint64_t h = 14695981039346656037ull;
-
-    h = shc_hash(h, target, strlen(target) + 1);
-    h = shc_hash(h, entry, strlen(entry) + 1);
-    h = shc_hash(h, src, len);
     for (at = 4; at + sizeof r <= s_shc_len; at += sizeof r + r.len) {
         memcpy(&r, s_shc + at, sizeof r);
         if (r.hash == h && SUCCEEDED(D3DCreateBlob(r.len, &b))) {
             memcpy(ID3D10Blob_GetBufferPointer(b), s_shc + at + sizeof r, r.len);
-            s_shc_hits++;
             return b;
         }
     }
-    b = compile_src(src, len, entry, target);
-    if (b && s_shc_path[0]) {
-        size_t n = ID3D10Blob_GetBufferSize(b);
-        uint8_t *rec = (uint8_t *)malloc(sizeof r + n);
-        FILE *f = rec ? fopen(s_shc_path, "ab") : NULL;
-        if (f) {                        /* one write: a second copy may be running */
-            r.hash = h;
-            r.len = (uint32_t)n;
-            memcpy(rec + sizeof r, ID3D10Blob_GetBufferPointer(b), n);
-            r.sum = (uint32_t)shc_hash(h, rec + sizeof r, n);
-            memcpy(rec, &r, sizeof r);
-            setvbuf(f, NULL, _IONBF, 0);
-            fwrite(rec, 1, sizeof r + n, f);
-            fclose(f);
-        }
-        free(rec);
+    return NULL;
+}
+
+/* Any thread. */
+static void shc_store(uint64_t h, ID3DBlob *b)
+{
+    static SRWLOCK lock = SRWLOCK_INIT;
+    size_t n = ID3D10Blob_GetBufferSize(b);
+    ShcRecord r;
+    uint8_t *rec;
+    FILE *f;
+
+    if (!s_shc_path[0] || !(rec = (uint8_t *)malloc(sizeof r + n))) return;
+    r.hash = h;
+    r.len = (uint32_t)n;
+    memcpy(rec + sizeof r, ID3D10Blob_GetBufferPointer(b), n);
+    r.sum = (uint32_t)shc_hash(h, rec + sizeof r, n);
+    memcpy(rec, &r, sizeof r);
+    AcquireSRWLockExclusive(&lock);
+    f = fopen(s_shc_path, "ab");
+    if (f) {                            /* one write: a second copy may be running */
+        setvbuf(f, NULL, _IONBF, 0);
+        fwrite(rec, 1, sizeof r + n, f);
+        fclose(f);
     }
-    s_shc_built++;
+    ReleaseSRWLockExclusive(&lock);
+    free(rec);
+}
+
+static ID3DBlob *compile_kept(const char *src, size_t len, const char *entry, const char *target)
+{
+    uint64_t h = shc_key(src, len, entry, target);
+    ID3DBlob *b = shc_find(h);
+    if (b) return b;
+    b = compile_src(src, len, entry, target);
+    if (b) shc_store(h, b);
     return b;
 }
 
@@ -1861,7 +1901,7 @@ static LARGE_INTEGER           s_next_frame;
 static int                     s_pending_targets, s_pending_tex;
 
 enum { M_RES, M_FILTER, M_AA, M_VSYNC, M_FPS, M_FULL, M_WSIZE, M_ASPECT,
-       M_VOLUME, M_AUDIO, M_LANG, M_CONTROLS, M_PAD, M_LEVELS, M_REPORT, M_CLOSE, M_QUIT, M_COUNT };
+       M_VOLUME, M_AUDIO, M_LANG, M_BACK, M_CONTROLS, M_PAD, M_LEVELS, M_REPORT, M_CLOSE, M_QUIT, M_COUNT };
 static int s_menu_open, s_menu_sel, s_menu_dirty = 1;
 static int s_report;            /* the bug report: 1 written, -1 could not be */
 extern int vexx_bug_report(const char *graphics);          /* main.c */
@@ -2021,10 +2061,49 @@ static void pad_line(int item, char *buf, size_t n)
  * (recomp_manual.c, on the game's thread): booting a level directly instead
  * would skip the setup its pause menu needs. */
 #define MAX_LEVELS 128
-static struct { char path[128], name[48]; } s_lv[MAX_LEVELS];
+typedef struct { char path[128], name[80]; int title, at; } LevelRow;
+static LevelRow s_lv[MAX_LEVELS];
 static int s_lv_count = -1;
 extern int  vexx_level_request(const char *path);   /* 1 taken */
 extern int  vexx_level_state(void);                 /* 0 ready, 1 no game running, 2 paused, 3 changing */
+
+/* The title the game shows on entering each file, read off the screen: the same
+ * in tours of all levels in different orders. The disc's folders (world1/level3)
+ * are an older plan and do not match. A file that is not here shows whatever
+ * the level before it did. */
+static const struct { const char *title, *files; } k_level_title[] = {
+    { "Timberdale",          " ac1 hallofheroes tower_1 tower_2 tower_3 " },
+    { "Dragonreach",         " dragonsreach ribcity ruins sand_minaret " },
+    { "The Neverglades",     " ac3 temple hiddencity fish_pond " },
+    { "Tempest Peak Manor",  " castle_interior clock_interior down_the_drain piano_interior sundialworld " },
+    { "The Below",           " lower_island h2o_sculpture panic_room podling_garden sumo_midboss "
+                             "inside_leviathan inside_ghost_ship inside_volcano " },
+    { "Daggercrag",          " daggercrag monestary mummyarena risingarena block_puzzle lighthouse " },
+    { "Summit of the Sages", " world3_ext mechhead_interior waterhead_interior escher_1 escher_2 escher_3 "
+                             "escher_4 escher_5 escher_6 pyramid_below sundial " },
+    { "Frostblight Mill",    " world6 ice_slide igloo_inside labyrinth_maze windmill_inside catacombs " },
+    { "Citadel of Shadows",  " citadelexterior level3 theheart compass " },
+    { "Sundial Rift",        " w4_sundial sundial6 " },
+    { "Shadowrealm",         " endgamefinal " },
+    { "Other",               "" },
+};
+#define LEVEL_TITLES ((int)(sizeof k_level_title / sizeof *k_level_title))
+
+static int level_title(const char *base, size_t n)
+{
+    char word[64];
+    int i;
+    snprintf(word, sizeof word, " %.*s ", (int)n, base);
+    for (i = 0; i < LEVEL_TITLES - 1; i++)
+        if (strstr(k_level_title[i].files, word)) break;
+    return i;
+}
+
+static int level_order(const void *a, const void *b)
+{
+    int d = ((const LevelRow *)a)->title - ((const LevelRow *)b)->title;
+    return d ? d : ((const LevelRow *)a)->at - ((const LevelRow *)b)->at;
+}
 
 static void levels_load(void)
 {
@@ -2049,15 +2128,18 @@ static void levels_load(void)
             || strstr(p, "_bak") || strstr(p, "gate_cinema") || strstr(p, "gate_beta")
             || strstr(p, "training_level_portal")) continue;
         base = strrchr(p, '\\') + 1;
+        s_lv[s_lv_count].title = level_title(base, strlen(base) - 4);
+        s_lv[s_lv_count].at = s_lv_count;
         snprintf(s_lv[s_lv_count].path, sizeof s_lv[0].path, "%s", p);
-        snprintf(s_lv[s_lv_count].name, sizeof s_lv[0].name, "World %c   %.*s", w[6],
-                 (int)strlen(base) - 4, base);
-        o = s_lv[s_lv_count].name + 10;
+        snprintf(s_lv[s_lv_count].name, sizeof s_lv[0].name, "%-21s%.*s",
+                 k_level_title[s_lv[s_lv_count].title].title, (int)strlen(base) - 4, base);
+        o = s_lv[s_lv_count].name + 21;
         if (*o >= 'a' && *o <= 'z') *o -= 32;
         for (; *o; o++) if (*o == '_') *o = ' ';
         s_lv_count++;
     }
     fclose(f);
+    qsort(s_lv, s_lv_count, sizeof s_lv[0], level_order);
 }
 
 static void level_line(int item, char *buf, size_t n)
@@ -2080,13 +2162,37 @@ static void page_open(int page)
     s_menu_dirty = 1;
 }
 
-/* Leave now, as closing the window does. */
-static void app_quit(void)
+/* Leaving: "Quit to desktop" or the window closed. The window goes away at once,
+ * but the program only ends once the game has not touched a file for a second,
+ * so that a save being written is finished (6 s at most). The game needs its
+ * frames drawn meanwhile, so another thread does the waiting. */
+#define QUIT_QUIET_MS 1000
+#define QUIT_LIMIT_MS 6000
+static volatile LONG s_quitting;
+
+static DWORD WINAPI quit_thread(LPVOID unused)
 {
-    fprintf(stderr, "[GPU11] quit from the menu: exiting\n");
+    ULONGLONG t0 = GetTickCount64(), t;
+    (void)unused;
+    while (xbox_FileQuietMs() < QUIT_QUIET_MS && GetTickCount64() - t0 < QUIT_LIMIT_MS) Sleep(20);
+    t = GetTickCount64() - t0;
+    if (t > 100) fprintf(stderr, "[GPU11] waited %u ms for the game's files\n", (unsigned)t);
     fflush(stdout);
     fflush(stderr);
     TerminateProcess(GetCurrentProcess(), 0);
+    return 0;
+}
+
+static void app_quit(const char *why)
+{
+    HANDLE h;
+    if (InterlockedExchange(&s_quitting, 1)) return;
+    fprintf(stderr, "[GPU11] %s: exiting\n", why);
+    xa2_set_volume(0.0f);
+    if (s_hwnd) ShowWindow(s_hwnd, SW_HIDE);
+    h = CreateThread(NULL, 0, quit_thread, NULL, 0, NULL);
+    if (!h) quit_thread(NULL);
+    else CloseHandle(h);
 }
 
 /* Hand control c's keys to the input layer now and keep them in the ini. */
@@ -2262,6 +2368,9 @@ static void menu_change(int item, int dir)
     case M_LANG:
         s_language = (s_language + LANG_COUNT + dir) % LANG_COUNT;
         break;
+    case M_BACK:
+        s_background = (s_background + BG_COUNT + dir) % BG_COUNT;
+        break;
     default:
         return;
     }
@@ -2306,6 +2415,7 @@ static void menu_line(int item, char *buf, size_t n)
                  _stricmp(now && *now ? now : k_lang[0], k_lang[s_language]) ? "  (next start)" : "");
         break;
     }
+    case M_BACK:   snprintf(buf, n, "In the background  < %s >", k_bg_name[s_background]); break;
     case M_CONTROLS: snprintf(buf, n, "Keyboard controls..."); break;
     case M_PAD:    snprintf(buf, n, "Controller controls..."); break;
     case M_LEVELS: snprintf(buf, n, "Level select..."); break;
@@ -2483,7 +2593,7 @@ static void menu_key(WPARAM vk)
     case VK_SPACE:
         if (s_menu_sel == M_CLOSE) s_menu_open = 0;
         else if (s_menu_sel == M_QUIT) {
-            if (s_quit_armed) app_quit();
+            if (s_quit_armed) app_quit("quit from the menu");
             s_quit_armed = 1;
             s_menu_dirty = 1;
         } else if (s_menu_sel == M_CONTROLS) page_open(PAGE_KEYS);
@@ -2518,10 +2628,7 @@ static LRESULT CALLBACK win_proc(HWND h, UINT m, WPARAM w, LPARAM l)
     switch (m) {
     case WM_CLOSE:
     case WM_DESTROY:
-        fprintf(stderr, "[GPU11] window closed: exiting\n");
-        fflush(stdout);
-        fflush(stderr);
-        TerminateProcess(GetCurrentProcess(), 0);
+        app_quit("window closed");
         return 0;
     case WM_SIZE:
         s_resize_pending = 1;
@@ -2829,13 +2936,87 @@ static void win_pump_maybe(void)
 /* -- overlay: drawn with GDI into a DIB, uploaded, blended over the frame -- */
 
 #define OV_W 640
-#define OV_H 586       /* 17 rows of 28 from y = 50, two footer lines */
-static HDC                       s_ov_dc;
-static HBITMAP                   s_ov_bmp;
-static HFONT                     s_ov_font;
-static uint32_t                 *s_ov_px;
-static ID3D11Texture2D          *s_ov_tex;
-static ID3D11ShaderResourceView *s_ov_srv;
+#define OV_H 614       /* 18 rows of 28 from y = 50, two footer lines */
+static HFONT s_ov_font;
+
+typedef struct {
+    int                       w, h;
+    HDC                       dc;
+    uint32_t                 *px;
+    ID3D11Texture2D          *tex;
+    ID3D11ShaderResourceView *srv;
+} Panel;
+static Panel s_ov = { OV_W, OV_H };           /* the menu */
+static Panel s_tip = { 464, 40 };             /* one line at the bottom, on the first run */
+
+static int panel_make(Panel *p)
+{
+    BITMAPINFO bi;
+    HBITMAP bmp;
+    D3D11_TEXTURE2D_DESC td;
+    if (p->dc) return p->srv != NULL;
+    memset(&bi, 0, sizeof bi);
+    bi.bmiHeader.biSize = sizeof bi.bmiHeader;
+    bi.bmiHeader.biWidth = p->w;
+    bi.bmiHeader.biHeight = -p->h;                   /* top-down */
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    p->dc = CreateCompatibleDC(NULL);
+    bmp = CreateDIBSection(p->dc, &bi, DIB_RGB_COLORS, (void **)&p->px, NULL, 0);
+    if (!p->dc || !bmp || !p->px) return 0;
+    SelectObject(p->dc, bmp);
+    if (!s_ov_font)
+        s_ov_font = CreateFontA(20, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+                                FIXED_PITCH | FF_MODERN, "Consolas");
+    SelectObject(p->dc, s_ov_font);
+    SetBkMode(p->dc, TRANSPARENT);
+    memset(&td, 0, sizeof td);
+    td.Width = p->w; td.Height = p->h; td.MipLevels = 1; td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    return SUCCEEDED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &p->tex))
+        && SUCCEEDED(ID3D11Device_CreateShaderResourceView(s_dev, (ID3D11Resource *)p->tex, NULL, &p->srv));
+}
+
+static void panel_clear(Panel *p)
+{
+    size_t k;
+    for (k = 0; k < (size_t)p->w * p->h; k++) p->px[k] = 0x00141820u;
+}
+
+static void panel_upload(Panel *p)
+{
+    size_t k;
+    GdiFlush();
+    for (k = 0; k < (size_t)p->w * p->h; k++)        /* GDI leaves alpha 0: panel is ~90% opaque */
+        p->px[k] = (p->px[k] & 0x00FFFFFFu) | 0xE6000000u;
+    ID3D11DeviceContext_UpdateSubresource(s_ctx, (ID3D11Resource *)p->tex, 0, NULL, p->px, p->w * 4, 0);
+}
+
+/* On the first run, for its first half minute: how to open the menu. */
+#define TIP_MS 30000
+static int tip_ready(void)
+{
+    static const char text[] = "F10, or both sticks clicked: settings, controls";
+    static ULONGLONG until;
+    static int drawn;
+    if (!s_first_run) return 0;
+    if (!until) until = GetTickCount64() + TIP_MS;
+    if (s_menu_open || GetTickCount64() >= until) { s_first_run = 0; return 0; }
+    if (!drawn) {
+        drawn = 1;
+        if (!panel_make(&s_tip)) { s_first_run = 0; return 0; }
+        panel_clear(&s_tip);
+        SetTextColor(s_tip.dc, RGB(255, 210, 60));
+        TextOutA(s_tip.dc, 20, 10, text, (int)sizeof text - 1);
+        panel_upload(&s_tip);
+    }
+    return 1;
+}
 
 static int overlay_render(void)
 {
@@ -2843,47 +3024,17 @@ static int overlay_render(void)
     int i;
     size_t k;
 
-    if (!s_ov_dc) {
-        BITMAPINFO bi;
-        D3D11_TEXTURE2D_DESC td;
-        memset(&bi, 0, sizeof bi);
-        bi.bmiHeader.biSize = sizeof bi.bmiHeader;
-        bi.bmiHeader.biWidth = OV_W;
-        bi.bmiHeader.biHeight = -OV_H;               /* top-down */
-        bi.bmiHeader.biPlanes = 1;
-        bi.bmiHeader.biBitCount = 32;
-        bi.bmiHeader.biCompression = BI_RGB;
-        s_ov_dc = CreateCompatibleDC(NULL);
-        s_ov_bmp = CreateDIBSection(s_ov_dc, &bi, DIB_RGB_COLORS, (void **)&s_ov_px, NULL, 0);
-        if (!s_ov_dc || !s_ov_bmp || !s_ov_px) return 0;
-        SelectObject(s_ov_dc, s_ov_bmp);
-        s_ov_font = CreateFontA(20, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
-                                FIXED_PITCH | FF_MODERN, "Consolas");
-        SelectObject(s_ov_dc, s_ov_font);
-        SetBkMode(s_ov_dc, TRANSPARENT);
-        memset(&td, 0, sizeof td);
-        td.Width = OV_W; td.Height = OV_H; td.MipLevels = 1; td.ArraySize = 1;
-        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-        td.SampleDesc.Count = 1;
-        td.Usage = D3D11_USAGE_DEFAULT;
-        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-        if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &s_ov_tex))
-            || FAILED(ID3D11Device_CreateShaderResourceView(s_dev, (ID3D11Resource *)s_ov_tex,
-                                                            NULL, &s_ov_srv)))
-            return 0;
-    }
-    for (k = 0; k < (size_t)OV_W * OV_H; k++)
-        s_ov_px[k] = 0x00141820u;
+    if (!panel_make(&s_ov)) return 0;
+    panel_clear(&s_ov);
     for (k = 0; k < (size_t)OV_W * 2; k++)           /* accent line under the title */
-        s_ov_px[(size_t)OV_W * 38 + k] = 0x00C08030u;
+        s_ov.px[(size_t)OV_W * 38 + k] = 0x00C08030u;
 
-    SetTextColor(s_ov_dc, RGB(255, 255, 255));
+    SetTextColor(s_ov.dc, RGB(255, 255, 255));
     if (s_page != PAGE_SETTINGS) {
         const char *title = s_page == PAGE_KEYS ? "Vexx  -  Keyboard controls"
                           : s_page == PAGE_PAD ? "Vexx  -  Controller controls" : "Vexx  -  Level select";
         int rows = page_rows();
-        TextOutA(s_ov_dc, 18, 10, title, (int)strlen(title));
+        TextOutA(s_ov.dc, 18, 10, title, (int)strlen(title));
         for (i = 0; i < C_ROWS && s_ctl_top + i < rows; i++) {
             int item = s_ctl_top + i, sel = item == s_ctl_sel;
             int wait = s_page == PAGE_KEYS ? item == s_bind_wait : s_page == PAGE_PAD && item == s_pad_wait;
@@ -2892,17 +3043,17 @@ static int overlay_render(void)
             else level_line(item, line + 2, sizeof line - 2);
             line[0] = sel ? '>' : ' ';
             line[1] = ' ';
-            SetTextColor(s_ov_dc, wait ? RGB(120, 220, 255)
+            SetTextColor(s_ov.dc, wait ? RGB(120, 220, 255)
                                   : sel ? RGB(255, 210, 60) : RGB(220, 220, 220));
-            TextOutA(s_ov_dc, 18, 50 + i * 28, line, (int)strlen(line));
+            TextOutA(s_ov.dc, 18, 50 + i * 28, line, (int)strlen(line));
         }
-        SetTextColor(s_ov_dc, RGB(150, 160, 170));
+        SetTextColor(s_ov.dc, RGB(150, 160, 170));
         if (s_page == PAGE_LEVELS) {
             int st = vexx_level_state();
             snprintf(line, sizeof line, st == 1 ? "Load a saved game or start a new one first"
                                       : st == 2 ? "Leave the pause menu first"
                                       : st == 3 ? "Changing level..." : "Enter: go to this level");
-            if (st == 1 || st == 2) SetTextColor(s_ov_dc, RGB(235, 150, 150));
+            if (st == 1 || st == 2) SetTextColor(s_ov.dc, RGB(235, 150, 150));
         } else if (s_page == PAGE_PAD)
             snprintf(line, sizeof line, s_pad_wait >= 0 ? "Press a button on the controller   Esc: cancel"
                                                         : "Enter: press a button   Left/Right: pick   Del: default");
@@ -2910,33 +3061,29 @@ static int overlay_render(void)
             snprintf(line, sizeof line, "Press a key or mouse button   Esc: cancel");
         else
             snprintf(line, sizeof line, "Enter: set key   Right: add a key   Del: clear");
-        TextOutA(s_ov_dc, 18, OV_H - 48, line, (int)strlen(line));
-        SetTextColor(s_ov_dc, RGB(150, 160, 170));
+        TextOutA(s_ov.dc, 18, OV_H - 48, line, (int)strlen(line));
+        SetTextColor(s_ov.dc, RGB(150, 160, 170));
         snprintf(line, sizeof line, s_page == PAGE_LEVELS ? "Esc: back   PgUp/PgDn: scroll"
                                                           : "Esc: back   Changes apply now, saved to the ini");
-        TextOutA(s_ov_dc, 18, OV_H - 26, line, (int)strlen(line));
+        TextOutA(s_ov.dc, 18, OV_H - 26, line, (int)strlen(line));
     } else {
-        TextOutA(s_ov_dc, 18, 10, "Vexx  -  Settings", 17);
+        TextOutA(s_ov.dc, 18, 10, "Vexx  -  Settings", 17);
         for (i = 0; i < M_COUNT; i++) {
             int sel = i == s_menu_sel;
             menu_line(i, line + 2, sizeof line - 2);
             line[0] = sel ? '>' : ' ';
             line[1] = ' ';
-            SetTextColor(s_ov_dc, sel ? RGB(255, 210, 60)
+            SetTextColor(s_ov.dc, sel ? RGB(255, 210, 60)
                                   : i == M_QUIT ? RGB(235, 150, 150) : RGB(220, 220, 220));
-            TextOutA(s_ov_dc, 18, 50 + i * 28, line, (int)strlen(line));
+            TextOutA(s_ov.dc, 18, 50 + i * 28, line, (int)strlen(line));
         }
-        SetTextColor(s_ov_dc, RGB(150, 160, 170));
+        SetTextColor(s_ov.dc, RGB(150, 160, 170));
         snprintf(line, sizeof line, "Up/Down select   Left/Right change   F10/Esc close");
-        TextOutA(s_ov_dc, 18, OV_H - 48, line, (int)strlen(line));
+        TextOutA(s_ov.dc, 18, OV_H - 48, line, (int)strlen(line));
         snprintf(line, sizeof line, "Saved to vexx_settings.ini   F11: fullscreen   Pad: L3+R3");
-        TextOutA(s_ov_dc, 18, OV_H - 26, line, (int)strlen(line));
+        TextOutA(s_ov.dc, 18, OV_H - 26, line, (int)strlen(line));
     }
-    GdiFlush();
-    for (k = 0; k < (size_t)OV_W * OV_H; k++)        /* GDI leaves alpha 0: panel is ~90% opaque */
-        s_ov_px[k] = (s_ov_px[k] & 0x00FFFFFFu) | 0xE6000000u;
-    ID3D11DeviceContext_UpdateSubresource(s_ctx, (ID3D11Resource *)s_ov_tex, 0, NULL,
-                                          s_ov_px, OV_W * 4, 0);
+    panel_upload(&s_ov);
     s_menu_dirty = 0;
     return 1;
 }
@@ -3044,6 +3191,29 @@ static void present_chain(void)
     retry = GetTickCount64() + BLIND_RETRY_MS;
 }
 
+/* VEXX_PACE_LOG=1: once a second, where the time between frames went. */
+static void pace_log(double present_ms, double cap_ms)
+{
+    static int on = -1, n, longs;
+    static double from, sum_p, max_p, sum_c, last, max_f;
+    double t;
+    if (on < 0) { const char *e = getenv("VEXX_PACE_LOG"); on = e && *e && *e != '0'; }
+    if (!on) return;
+    t = now_ms();
+    if (!from) from = last = t;
+    if (t - last > max_f) max_f = t - last;
+    last = t;
+    n++; sum_p += present_ms; sum_c += cap_ms;
+    if (present_ms > max_p) max_p = present_ms;
+    if (present_ms > 25.0) longs++;
+    if (t - from < 1000.0) return;
+    fprintf(stderr, "[PACE] %.1f fps, longest frame %.0f ms | present %.1f ms a frame, longest %.0f, %d over 25 | "
+                    "cap %.1f ms a frame | %d Hz, interval %d, blind %d, front %d, iconic %d\n",
+            n * 1000.0 / (t - from), max_f, sum_p / n, max_p, longs, sum_c / n, display_hz(), vsync_interval(),
+            s_blind, GetForegroundWindow() == s_hwnd, IsIconic(s_hwnd));
+    from = t; n = longs = 0; sum_p = max_p = sum_c = max_f = 0;
+}
+
 /* Windows does not count a gamepad as someone being there, so the screen went
  * to sleep in the middle of play. Says so while ours is the active window. */
 static void keep_display_awake(void)
@@ -3058,6 +3228,8 @@ static void keep_display_awake(void)
 
 static void frame_cap(void)
 {
+    static HANDLE timer;                /* high resolution: Windows 10 1803 and later */
+    static int tried;
     LARGE_INTEGER now;
     LONGLONG period;
     int cap = s_set.fps_cap;
@@ -3071,10 +3243,16 @@ static void frame_cap(void)
      * and those of a cap that divides the refresh rate; any other cap (60 on
      * 144 Hz) is the timer's. */
     if (vsync_interval()) { s_next_frame.QuadPart = 0; return; }
+    if (!tried) {
+        tried = 1;
+        timer = CreateWaitableTimerExW(NULL, NULL, 0x00000002, TIMER_ALL_ACCESS);
+    }
     period = s_qpf.QuadPart / cap;
     QueryPerformanceCounter(&now);
-    if (!s_next_frame.QuadPart || now.QuadPart - s_next_frame.QuadPart > period * 4)
-        s_next_frame.QuadPart = now.QuadPart;
+    if (!s_next_frame.QuadPart || now.QuadPart - s_next_frame.QuadPart > period * 4) {
+        s_next_frame.QuadPart = now.QuadPart;       /* far too late already: start again, */
+        return;                                     /* and do not wait on top of it */
+    }
     s_next_frame.QuadPart += period;
     for (;;) {
         LONGLONG left;
@@ -3083,8 +3261,16 @@ static void frame_cap(void)
         left = s_next_frame.QuadPart - now.QuadPart;
         if (left <= 0) break;
         ms = (double)left * 1000.0 / (double)s_qpf.QuadPart;
-        if (ms > 2.0) Sleep((DWORD)(ms - 1.5));
-        else SwitchToThread();
+        if (timer && ms > 0.8) {
+            LARGE_INTEGER due;
+            due.QuadPart = -(LONGLONG)((ms - 0.6) * 10000.0);
+            SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE);
+            WaitForSingleObject(timer, 100);
+        } else if (!timer && ms > 2.0) {
+            Sleep((DWORD)(ms - 1.5));
+        } else {
+            SwitchToThread();
+        }
     }
 }
 
@@ -3106,16 +3292,73 @@ static void present(void)
     t = front_target();
     if (t)
         blit(target_read(t), s_bb_rtv, x, y, w, h, s_set.filter == FILT_POINT, NULL);
-    if (s_menu_open && (!s_menu_dirty || overlay_render()) && s_ov_srv) {
+    if (tip_ready()) {
+        float ui = s_bbh >= 1400 ? 2.0f : s_bbh >= 1000 ? 1.5f : 1.0f;
+        if (s_tip.w * ui > (float)s_bbw - 32) ui = ((float)s_bbw - 32) / s_tip.w;
+        blit(s_tip.srv, s_bb_rtv, ((float)s_bbw - s_tip.w * ui) * 0.5f, (float)s_bbh - s_tip.h * ui - 16.0f,
+             s_tip.w * ui, s_tip.h * ui, 0, s_blend_alpha);
+    }
+    if (s_menu_open && (!s_menu_dirty || overlay_render()) && s_ov.srv) {
         float ui = s_bbh >= 1400 ? 2.0f : s_bbh >= 1000 ? 1.5f : 1.0f;
         float ow = OV_W * ui, oh = OV_H * ui;
         if (ow > (float)s_bbw - 32) { ui *= ((float)s_bbw - 32) / ow; ow = OV_W * ui; oh = OV_H * ui; }
         if (oh > (float)s_bbh - 32) { ui *= ((float)s_bbh - 32) / oh; ow = OV_W * ui; oh = OV_H * ui; }
-        blit(s_ov_srv, s_bb_rtv, x + 16.0f, y + 16.0f, ow, oh, 0, s_blend_alpha);
+        blit(s_ov.srv, s_bb_rtv, x + 16.0f, y + 16.0f, ow, oh, 0, s_blend_alpha);
     }
-    present_chain();
-    frame_cap();
+    {
+        double a = now_ms(), b;
+        present_chain();
+        b = now_ms();
+        frame_cap();
+        pace_log(b - a, now_ms() - b);
+    }
     keep_display_awake();
+}
+
+/* ---- another window in front ---- */
+
+extern void mcpx_apu_hold(int on);            /* xboxrecomp src/apu */
+
+static int bg_away(void)
+{
+    static ULONGLONG since;
+    if (GetForegroundWindow() == s_hwnd || s_quitting) { since = 0; return 0; }
+    if (!since) since = GetTickCount64();
+    return GetTickCount64() - since >= 200;   /* not for the moment between two windows */
+}
+
+/* At each flip. Pausing holds the frame here, which holds the game; its clocks
+ * and the sound stand still, so it goes on as if nothing had happened. */
+static void background(void)
+{
+    static int quiet;
+    XBOX_VIBRATION still;
+    int away = bg_away(), want = away && s_background != BG_PLAY;
+
+    if (s_quitting) return;             /* silent already, and stays so */
+    if (want != quiet) {
+        quiet = want;
+        xa2_set_volume(want ? 0.0f : s_volume / 100.0f);
+    }
+    if (!away || s_background != BG_PAUSE) return;
+    xbox_HostPauseSet(1);
+    mcpx_apu_hold(1);
+    memset(&still, 0, sizeof still);
+    xbox_InputSetState(0, &still);
+    xbox_InputPadRumbleEnable(0);
+    fprintf(stderr, "[GPU11] another window is in front: paused\n");
+    while (bg_away()) {
+        MsgWaitForMultipleObjects(0, NULL, FALSE, 50, QS_ALLINPUT);
+        win_pump();
+        if (s_resize_pending) present();
+    }
+    xbox_InputPadRumbleEnable(s_rumble);
+    mcpx_apu_hold(0);
+    xbox_HostPauseSet(0);
+    if (!s_quitting) xa2_set_volume(s_volume / 100.0f);
+    quiet = 0;
+    s_next_frame.QuadPart = 0;
+    fprintf(stderr, "[GPU11] going on\n");
 }
 
 /* ---- the three callbacks ---------------------------------------------- */
@@ -3282,7 +3525,8 @@ typedef struct {
 
 typedef struct {
     uint32_t           key[RC_KEY_WORDS];
-    ID3D11PixelShader *ps;              /* NULL: failed to build */
+    ID3D11PixelShader *ps;              /* NULL: failed to build, or not built yet */
+    int                pending;         /* a worker is building it */
 } RcShader;
 
 typedef struct {
@@ -3332,6 +3576,104 @@ static const char k_rc_prelude[] =
 "    if (m == 0x30) return x * 0.5; return x; }\n"
 "float mo1(float x, int m) { return mo3(x.xxx, m).x; }\n"
 "PSIn vs_rc(PSIn i) { return i; }\n";
+
+/* The same for any program, read from a second constant buffer instead of
+ * folded in: what a new effect is drawn with while its own shader is built
+ * (rc_shader). Slower on the graphics card, but it needs no compiler, and the
+ * arithmetic is that of rc_source(): change the two together
+ * (tests/rc_any_check.c compares them). */
+typedef struct {
+    uint32_t cw[8][4];                  /* colour ICW, alpha ICW, colour OCW, alpha OCW */
+    uint32_t control, program, bound, clip;
+    uint32_t bump, final0, final1, pad;
+} RcAnyConsts;
+
+static const char k_rc_any[] =
+"cbuffer P : register(b1) {\n"
+"    uint4 cw[8]; uint control; uint program; uint bound; uint clipm;\n"
+"    uint bumpin; uint final0; uint final1; uint pad3; };\n"
+"static float4 R[16];\n"
+"static float2 du[4];\n"
+"float3 irgb(uint b) { float4 r = R[b & 15]; return mi3((b & 16) ? r.aaa : r.rgb, (b >> 5) & 7); }\n"
+"float  ia(uint b)   { float4 r = R[b & 15]; return mi1((b & 16) ? r.a : r.b, (b >> 5) & 7); }\n"
+"#define STAGE(n, tx, sm, sc, tc) { \\\n"
+"    uint mode = (program >> (n * 5)) & 31, from = (bumpin >> (n * 4)) & 15; \\\n"
+"    bool has = ((bound >> n) & 1) != 0; float4 r = 0.0; float q = tc.w != 0.0 ? tc.w : 1.0; \\\n"
+"    [branch] if (mode == 0) r = float4(0, 0, 0, 1); \\\n"
+"    else if (mode <= 3) { \\\n"
+"        [branch] if (!has) r = 1.0; \\\n"
+"        else if ((bound >> (4 + n)) & 1) \\\n"
+"            r = tx.SampleCmpLevelZero(sc, tc.xy / q * uvs[n].xy, saturate(tc.z / q / 16777215.0)); \\\n"
+"        else r = tx.Sample(sm, (mode == 3 ? tc.xy : tc.xy / q) * uvs[n].xy); } \\\n"
+"    else if (mode == 4) r = saturate(tc); \\\n"
+"    else if (mode == 5) { \\\n"
+"        bool4 ge = (uint4(clipm, clipm, clipm, clipm) >> uint4(n * 4, n * 4 + 1, n * 4 + 2, n * 4 + 3)) & 1; \\\n"
+"        if (any(ge ? tc >= 0.0 : tc < 0.0)) discard; } \\\n"
+"    else if (mode <= 7 && from < n) { \\\n"
+"        float2 d = du[from], o = float2(bmat[n].x * d.x + bmat[n].w * d.y, bmat[n].y * d.x + bmat[n].z * d.y); \\\n"
+"        [branch] if (has) r = tx.Sample(sm, (tc.xy + o) * uvs[n].xy); else r = 1.0; \\\n"
+"        if (mode == 7) r.rgb *= saturate(R[8 + from].r * uvs[n].z + uvs[n].w); } \\\n"
+"    if ((bound >> (8 + n)) & 1) { \\\n"
+"        du[n] = (r.bg * 255.0 - 128.0) / 127.0; \\\n"
+"        r.gb = frac(r.gb * (255.0 / 256.0) + 0.5) * (256.0 / 255.0); } \\\n"
+"    R[8 + n] = r; }\n"
+"float4 ps_any(PSIn i) : SV_Target {\n"
+"    uint k, n = min(control & 255, 8), flags = control >> 8;\n"
+"    for (k = 0; k < 16; k++) R[k] = 0.0;\n"
+"    for (k = 0; k < 4; k++) du[k] = 0.0;\n"
+"    R[3] = float4(fogcol.rgb, i.fog); R[4] = i.d0; R[5] = i.d1;\n"
+"    STAGE(0, tx0, sm0, sc0, i.tc0)\n"
+"    STAGE(1, tx1, sm1, sc1, i.tc1)\n"
+"    STAGE(2, tx2, sm2, sc2, i.tc2)\n"
+"    STAGE(3, tx3, sm3, sc3, i.tc3)\n"
+"    R[12].a = (program & 31) ? R[8].a : 1.0;\n"
+"    [loop] for (k = 0; k < n; k++) {\n"
+"        uint icw = cw[k].x, aicw = cw[k].y, ocw = cw[k].z, aocw = cw[k].w, fl = ocw >> 12, afl = aocw >> 12, d;\n"
+"        R[1] = c0[(flags & 0x010) ? k : 0]; R[2] = c1[(flags & 0x100) ? k : 0];\n"
+"        bool mux = (flags & 1) ? R[12].a >= 0.5 : (((int)(R[12].a * 255.0)) & 1) != 0;\n"
+"        float3 A = irgb(icw >> 24), B = irgb(icw >> 16), C = irgb(icw >> 8), D = irgb(icw);\n"
+"        float aA = ia(aicw >> 24), aB = ia(aicw >> 16), aC = ia(aicw >> 8), aD = ia(aicw);\n"
+"        float3 pab = (fl & 2) ? dot(A, B).xxx : A * B, pcd = (fl & 1) ? dot(C, D).xxx : C * D;\n"
+"        float3 both = (fl & 4) ? (mux ? pcd : pab) : pab + pcd;\n"
+"        float3 vab = clamp(mo3(pab, fl & 0x38), -1.0, 1.0), vcd = clamp(mo3(pcd, fl & 0x38), -1.0, 1.0);\n"
+"        float3 vms = clamp(mo3(both, fl & 0x38), -1.0, 1.0);\n"
+"        float sab = aA * aB, scd = aC * aD, ssum = (afl & 4) ? (mux ? scd : sab) : sab + scd;\n"
+"        float wab = clamp(mo1(sab, afl & 0x38), -1.0, 1.0), wcd = clamp(mo1(scd, afl & 0x38), -1.0, 1.0);\n"
+"        float wms = clamp(mo1(ssum, afl & 0x38), -1.0, 1.0);\n"
+"        d = (ocw >> 4) & 15;  if (d) { R[d].rgb = vab; if (fl & 0x80) R[d].a = vab.b; }\n"
+"        d = ocw & 15;         if (d) { R[d].rgb = vcd; if (fl & 0x40) R[d].a = vcd.b; }\n"
+"        d = (ocw >> 8) & 15;  if (d) R[d].rgb = vms;\n"
+"        d = (aocw >> 4) & 15; if (d) R[d].a = wab;\n"
+"        d = aocw & 15;        if (d) R[d].a = wcd;\n"
+"        d = (aocw >> 8) & 15; if (d) R[d].a = wms;\n"
+"    }\n"
+"    float4 o = R[12];\n"
+"    if (final0 | final1) {\n"
+"        R[1] = fc0; R[2] = fc1;\n"
+"        float3 a = (final1 & 0x40) ? 1.0 - R[5].rgb : R[5].rgb, b = (final1 & 0x20) ? 1.0 - R[12].rgb : R[12].rgb;\n"
+"        R[14] = float4((final1 & 0x80) ? saturate(a + b) : a + b, 0.0);\n"
+"        R[15] = float4(irgb(final1 >> 24) * irgb(final1 >> 16), 0.0);\n"
+"        float3 A = irgb(final0 >> 24), B = irgb(final0 >> 16), C = irgb(final0 >> 8), D = irgb(final0);\n"
+"        o = float4(D + C * (1.0 - A) + B * A, ia(final1 >> 8));\n"
+"    }\n"
+"    o = saturate(o);\n"
+"    if (alpha_test) {\n"
+"        float a = o.a, r = alpha_ref; bool ok = true;\n"
+"        if (alpha_func == 0x200) ok = false;\n"
+"        else if (alpha_func == 0x201) ok = a < r;\n"
+"        else if (alpha_func == 0x202) ok = abs(a - r) < (0.5 / 255.0);\n"
+"        else if (alpha_func == 0x203) ok = a <= r;\n"
+"        else if (alpha_func == 0x204) ok = a > r;\n"
+"        else if (alpha_func == 0x205) ok = abs(a - r) >= (0.5 / 255.0);\n"
+"        else if (alpha_func == 0x206) ok = a >= r;\n"
+"        if (!ok) discard;\n"
+"    }\n"
+"    return o;\n"
+"}\n";
+
+static ID3D11PixelShader *s_rc_any;     /* NULL: build each shader when it is first drawn */
+static ID3D11Buffer      *s_rc_any_cb;
+static int                s_rc_any_always;  /* VEXX_GPU_ANY=2: never the shaders of their own */
 
 static char   s_src[65536];
 static size_t s_srclen;
@@ -3497,6 +3839,151 @@ static void rc_source(const Nv2aCombiner *rc, uint32_t bound, uint32_t clip_mode
        "return o;\n}\n");
 }
 
+/* ---- building shaders beside the drawing ----
+ *
+ * One effect takes the compiler 15 to 140 ms, and a new place shows dozens at
+ * once: half a second and more without a picture. So worker threads build
+ * them. The drawing thread hands over the text and collects what is done at
+ * each flip; only it touches s_rcs. */
+typedef struct RcJob {
+    struct RcJob      *next;
+    uint32_t           key[RC_KEY_WORDS];
+    uint64_t           hash;
+    ID3D11PixelShader *ps;
+    double             ms;
+    size_t             len;
+    char               src[1];
+} RcJob;
+
+static SRWLOCK            s_job_lock = SRWLOCK_INIT;
+static CONDITION_VARIABLE s_job_wake = CONDITION_VARIABLE_INIT;
+static RcJob             *s_job_first, **s_job_tail = &s_job_first, *s_job_done;
+static int                s_job_workers;
+static ID3D11PixelShader *volatile s_rc_any_new;    /* the any-program shader, from its worker */
+
+static ID3D11PixelShader *rc_create(ID3DBlob *b)
+{
+    ID3D11PixelShader *ps = NULL;
+    if (b) ID3D11Device_CreatePixelShader(s_dev, ID3D10Blob_GetBufferPointer(b),
+                                          ID3D10Blob_GetBufferSize(b), NULL, &ps);
+    return ps;
+}
+
+/* The any-program shader itself takes over a second, once per PC (it is kept).
+ * Until it is there each shader is built when first drawn. */
+static void rc_any_build(void)
+{
+    double t0 = now_ms();
+    size_t n = strlen(k_rc_prelude), m = strlen(k_rc_any);
+    char *src = (char *)malloc(n + m);
+    ID3DBlob *b;
+    if (!src) return;
+    memcpy(src, k_rc_prelude, n);
+    memcpy(src + n, k_rc_any, m);
+    b = compile_kept(src, n + m, "ps_any", s_ps_target);
+    InterlockedExchangePointer((void *volatile *)&s_rc_any_new, rc_create(b));
+    if (b) ID3D10Blob_Release(b);
+    free(src);
+    fprintf(stderr, "[GPU11] any-program shader %s in %.0f ms\n", s_rc_any_new ? "ready" : "NOT available",
+            now_ms() - t0);
+}
+
+static DWORD WINAPI rc_worker(LPVOID first)
+{
+    if (first) rc_any_build();
+    for (;;) {
+        RcJob *j;
+        ID3DBlob *b;
+        double t0;
+        AcquireSRWLockExclusive(&s_job_lock);
+        while (!s_job_first) SleepConditionVariableSRW(&s_job_wake, &s_job_lock, INFINITE, 0);
+        j = s_job_first;
+        s_job_first = j->next;
+        if (!s_job_first) s_job_tail = &s_job_first;
+        ReleaseSRWLockExclusive(&s_job_lock);
+        t0 = now_ms();
+        b = compile_src(j->src, j->len, "ps_rc", s_ps_target);
+        j->ps = rc_create(b);
+        if (b) { shc_store(j->hash, b); ID3D10Blob_Release(b); }
+        j->ms = now_ms() - t0;
+        AcquireSRWLockExclusive(&s_job_lock);
+        j->next = s_job_done;
+        s_job_done = j;
+        ReleaseSRWLockExclusive(&s_job_lock);
+    }
+}
+
+static int rc_job_add(const uint32_t *key, uint64_t hash)
+{
+    RcJob *j = (RcJob *)malloc(sizeof *j + s_srclen);
+    if (!j) return 0;
+    memset(j, 0, sizeof *j);
+    memcpy(j->key, key, sizeof j->key);
+    j->hash = hash;
+    j->len = s_srclen;
+    memcpy(j->src, s_src, s_srclen);
+    AcquireSRWLockExclusive(&s_job_lock);
+    *s_job_tail = j;
+    s_job_tail = &j->next;
+    ReleaseSRWLockExclusive(&s_job_lock);
+    WakeConditionVariable(&s_job_wake);
+    return 1;
+}
+
+/* At a flip: the shaders finished since the last one. */
+static void rc_jobs_collect(void)
+{
+    RcJob *j, *next;
+    int i;
+    if (!s_job_workers) return;
+    if (!s_rc_any) s_rc_any = (ID3D11PixelShader *)InterlockedExchangePointer((void *volatile *)&s_rc_any_new, NULL);
+    AcquireSRWLockExclusive(&s_job_lock);
+    j = s_job_done;
+    s_job_done = NULL;
+    ReleaseSRWLockExclusive(&s_job_lock);
+    for (; j; j = next) {
+        next = j->next;
+        for (i = 0; i < s_nrcs; i++)
+            if (s_rcs[i].pending && !memcmp(s_rcs[i].key, j->key, sizeof j->key)) break;
+        fprintf(stderr, "[GPU11] combiner program %d: %u stages, textures %05X, %.0f ms beside the drawing%s\n",
+                i + 1, j->key[0] & 0xFF, j->key[1], j->ms, j->ps ? "" : " FAILED");
+        if (i < s_nrcs) {
+            s_rcs[i].ps = j->ps;
+            s_rcs[i].pending = 0;
+        } else if (j->ps) {
+            ID3D11PixelShader_Release(j->ps);   /* the table was started over */
+        }
+        free(j);
+    }
+}
+
+/* The any-program shader and the workers. VEXX_GPU_ANY=0 leaves both out,
+ * 2 draws everything with it. */
+static void rc_any_init(void)
+{
+    const char *e = getenv("VEXX_GPU_ANY");
+    D3D11_BUFFER_DESC bd;
+    SYSTEM_INFO si;
+    int i, n;
+
+    if (e && e[0] == '0') return;
+    s_rc_any_always = e && e[0] == '2';
+    memset(&bd, 0, sizeof bd);
+    bd.ByteWidth = sizeof(RcAnyConsts);
+    bd.Usage = D3D11_USAGE_DEFAULT;
+    bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    if (FAILED(ID3D11Device_CreateBuffer(s_dev, &bd, NULL, &s_rc_any_cb))) return;
+    GetSystemInfo(&si);
+    n = si.dwNumberOfProcessors >= 8 ? 2 : 1;
+    for (i = 0; i < n; i++) {
+        HANDLE t = CreateThread(NULL, 0, rc_worker, (LPVOID)(uintptr_t)(i == 0), 0, NULL);
+        if (!t) break;
+        SetThreadPriority(t, THREAD_PRIORITY_BELOW_NORMAL);
+        CloseHandle(t);
+        s_job_workers++;
+    }
+}
+
 static int rc_init(void)
 {
     static const D3D11_INPUT_ELEMENT_DESC il[8] = {
@@ -3532,16 +4019,34 @@ static int rc_init(void)
         fprintf(stderr, "[GPU11] combiner setup failed: stage 0 * diffuse only\n");
         return 0;
     }
+    rc_any_init();
     s_rc_state = 1;
     return 1;
 }
 
-static ID3D11PixelShader *rc_shader(const Nv2aBatch *b, uint32_t bound)
+static void rc_any_setup(const Nv2aCombiner *rc, uint32_t n, uint32_t bound, uint32_t clip, uint32_t bump)
+{
+    RcAnyConsts c;
+    uint32_t s;
+    memset(&c, 0, sizeof c);
+    for (s = 0; s < n; s++) {
+        c.cw[s][0] = rc->color_icw[s]; c.cw[s][1] = rc->alpha_icw[s];
+        c.cw[s][2] = rc->color_ocw[s]; c.cw[s][3] = rc->alpha_ocw[s];
+    }
+    c.control = rc->control; c.program = rc->stage_program;
+    c.bound = bound; c.clip = clip; c.bump = bump;
+    c.final0 = rc->final0; c.final1 = rc->final1;
+    ID3D11DeviceContext_UpdateSubresource(s_ctx, (ID3D11Resource *)s_rc_any_cb, 0, NULL, &c, 0, 0);
+}
+
+/* The shader for a batch; *any: it is the any-program one, set up for it. */
+static ID3D11PixelShader *rc_shader(const Nv2aBatch *b, uint32_t bound, int *any)
 {
     const Nv2aCombiner *rc = b->rc;
     uint32_t key[RC_KEY_WORDS], n = rc->control & 0xFF, s, clip = 0, mode, bump = 0;
-    int k = 0, i, st, built;
+    int k = 0, i, st;
     uint32_t h, h0;
+    uint64_t kept;
     double t0;
     RcShader *e;
     ID3DBlob *psb;
@@ -3566,8 +4071,12 @@ static ID3D11PixelShader *rc_shader(const Nv2aBatch *b, uint32_t bound)
     for (h0 = h;; h++) {
         i = s_rc_slot[h & (RC_HASH - 1)];
         if (!i) break;
-        if (!memcmp(s_rcs[i - 1].key, key, sizeof key))
-            return s_rcs[i - 1].ps;
+        if (memcmp(s_rcs[i - 1].key, key, sizeof key)) continue;
+        if (s_rcs[i - 1].ps && !s_rc_any_always) return s_rcs[i - 1].ps;
+        if (!s_rcs[i - 1].pending && !(s_rcs[i - 1].ps && s_rc_any_always)) return NULL;
+        rc_any_setup(rc, n, bound, clip, bump);
+        *any = 1;
+        return s_rc_any;
     }
     if (s_nrcs == RC_CACHE) {           /* full: start over, from the kept shaders */
         for (i = 0; i < s_nrcs; i++)
@@ -3580,18 +4089,25 @@ static ID3D11PixelShader *rc_shader(const Nv2aBatch *b, uint32_t bound)
     s_rc_slot[h & (RC_HASH - 1)] = (uint16_t)s_nrcs;
     memcpy(e->key, key, sizeof key);
     e->ps = NULL;
+    e->pending = 0;
     rc_source(rc, bound, clip, b->bump_input);
-    t0 = now_ms();
-    built = s_shc_built;
-    psb = compile_kept(s_src, s_srclen, "ps_rc", s_ps_target);
-    if (psb) {
-        ID3D11Device_CreatePixelShader(s_dev, ID3D10Blob_GetBufferPointer(psb),
-                                       ID3D10Blob_GetBufferSize(psb), NULL, &e->ps);
-        ID3D10Blob_Release(psb);
+    kept = shc_key(s_src, s_srclen, "ps_rc", s_ps_target);
+    psb = shc_find(kept);
+    if (!psb && s_rc_any && rc_job_add(key, kept)) {
+        e->pending = 1;
+        rc_any_setup(rc, n, bound, clip, bump);
+        *any = 1;
+        return s_rc_any;
     }
-    if (built != s_shc_built || !e->ps)
+    t0 = now_ms();
+    if (!psb) {
+        psb = compile_src(s_src, s_srclen, "ps_rc", s_ps_target);
+        if (psb) shc_store(kept, psb);
         fprintf(stderr, "[GPU11] combiner program %d: %u stages, textures %05X, %.0f ms%s\n",
-                s_nrcs, n, rc->stage_program, now_ms() - t0, e->ps ? "" : " FAILED");
+                s_nrcs, n, rc->stage_program, now_ms() - t0, psb ? "" : " FAILED");
+    }
+    e->ps = rc_create(psb);
+    if (psb) ID3D10Blob_Release(psb);
     return e->ps;
 }
 
@@ -3706,7 +4222,7 @@ static int be_draw_rc(const Nv2aSurface *s, const Nv2aBatch *b)
     RcConsts pc;
     Target *t;
     uint32_t bound = 0, bumps = 0;
-    int got;
+    int got, any = 0;
     float inv_w, inv_h, bf[4], squeeze = flat_squeeze(s, b);
     UINT i, n = 0, nv, stride = sizeof(RcVertex), offset = 0;
     D3D11_MAPPED_SUBRESOURCE m;
@@ -3730,7 +4246,7 @@ static int be_draw_rc(const Nv2aSurface *s, const Nv2aBatch *b)
         }
     if (s_rc_stage3 && (bound & 8u))
         log_stage3(s, b);
-    ps = rc_shader(b, bound);
+    ps = rc_shader(b, bound, &any);
     if (!ps) return 0;
     t = bind_target(s, r, &dsv);
     if (!t) return 1;
@@ -3819,6 +4335,7 @@ static int be_draw_rc(const Nv2aSurface *s, const Nv2aBatch *b)
     ID3D11DeviceContext_VSSetShader(s_ctx, s_rc_vs, NULL, 0);
     ID3D11DeviceContext_PSSetShader(s_ctx, ps, NULL, 0);
     ID3D11DeviceContext_PSSetConstantBuffers(s_ctx, 0, 1, &s_rc_cb);
+    if (any) ID3D11DeviceContext_PSSetConstantBuffers(s_ctx, 1, 1, &s_rc_any_cb);
     draw_rasterizer(r, t, squeeze);
     for (st = 0; st < 4; st++) {
         ID3D11SamplerState *smp;
@@ -4024,6 +4541,7 @@ static void be_flip(void)
 
     InterlockedIncrement(&vexx_flip_count);
     if (!s_ready) return;
+    rc_jobs_collect();
     if (s_port_window && !s_hwnd && !win_create()) {
         /* No window of our own: say how to get the toolkit's back. */
         fprintf(stderr, "[GPU11] port window failed; run with VEXX_WINDOW=toolkit "
@@ -4036,6 +4554,7 @@ static void be_flip(void)
          * evicted, never per frame. */
         win_pump();
         present();
+        background();
         if (s_pending_targets) { targets_flush(); s_pending_targets = 0; }
         if (s_pending_tex) { samplers_flush(); textures_flush(); s_pending_tex = 0; }
     } else {
@@ -4080,7 +4599,7 @@ void vexx_gpu_backend_install(void)
      * not depend on that. */
     timeBeginPeriod(1);
     settings_load();
-    if (GetFileAttributesA(s_ini) == INVALID_FILE_ATTRIBUTES)
+    if (s_first_run)
         settings_save();                 /* first run: write the defaults where people can find them */
     settings_apply_env();
     xa2_set_volume(s_volume / 100.0f);  /* kept until the audio device opens */

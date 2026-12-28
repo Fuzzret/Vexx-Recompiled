@@ -67,8 +67,9 @@ window has the focus. Its pages:
 - **Controller controls**: Enter, then press the button that should do that
   job; Left/Right pick it from the menu, Del puts the default back. Also
   inverted sticks, rumble on or off, and a rumble test.
-- **Level select**: goes to any level of the six worlds. Load a saved game or
-  start a new one first; it changes level inside that game.
+- **Level select**: goes to any level. Load a saved game or
+  start a new one first; it changes level inside that game. Levels are grouped
+  by the title the game shows for them.
 
 Everything is in `vexx_settings.ini` beside `Vexx.exe` (written with the
 defaults on first run, and added to an older file at the next start):
@@ -101,6 +102,8 @@ invert=right_y
 ; Read at start. Videos keep their English sound.
 [game]
 language=english
+; while another window is in front: play, mute or pause
+background=mute
 
 ; volume: 0-100. output: stereo or surround (5.1; read at start).
 [audio]
@@ -119,8 +122,8 @@ when started with script `04`). The window must have focus;
 the mouse is only captured while it does. The same bindings can be set with
 environment variables, e.g. `RECOMP_KEY_A="Space"`, which win over the ini at start (a
 change made in the F10 menu replaces them for that run).
-The Linux build reads the same `[keys]` section of its ini; it has no menu for
-it, so edit the file.
+The Linux build reads the same `[keys]` section of its ini, and `language=` in
+`[game]`; it has no menu for them, so edit the file.
 
 ## If something goes wrong (Windows)
 

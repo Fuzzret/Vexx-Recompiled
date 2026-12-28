@@ -593,6 +593,9 @@ static void set_default_env(void)
          * and after some ten the game stopped at "There's a problem with the
          * disc you're using" (docs/status.md). */
         { "RECOMP_CONTIG_RECLAIM", "1" },
+        /* The same for the ordinary heap: 32 of its 48 MB are the game's own arenas,
+         * and level buffers broke up the rest until a load stopped for good. */
+        { "RECOMP_HEAP_RECLAIM", "1" },
         /* The executor's status report: hundreds of lines, written on the
          * thread that draws. Every 10 s by default, which is a regular
          * hitch in play; hourly here. Set it lower to debug. */
@@ -600,6 +603,8 @@ static void set_default_env(void)
         /* No log line for each file read and every 200 draws: thousands a
          * minute, 600 KB of log. "0" brings them back. */
         { "RECOMP_LOG_BRIEF", "1" },
+        /* The thread that draws sleeps until the game submits something. */
+        { "RECOMP_GPU_WAKE", "1" },
     };
     size_t i;
 
@@ -628,6 +633,7 @@ static void set_default_env(void)
  * It only reads; the game keeps running. RECOMP_STALL_SECS=0 turns it off. */
 #define STALL_SECS_DEFAULT 20
 extern volatile LONG vexx_flip_count;          /* nv2a_d3d11_backend.c */
+extern int xbox_HostPaused(void);
 static uint32_t *s_stall_esp;
 static uint32_t *s_stall_regs[6];
 
@@ -672,6 +678,7 @@ static DWORD WINAPI stall_thread(LPVOID arg)
         LONG now;
         Sleep(1000);
         now = vexx_flip_count;
+        if (xbox_HostPaused()) { idle = 0; next = limit; continue; }      /* in the background */
         if (now != last || now == 0) {    /* drawing, or not started yet */
             if (idle >= limit)
                 fprintf(stderr, "[STALL] frames again after %us\n", idle);
@@ -1018,6 +1025,13 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
 
     /* Step 2: Initialize Xbox memory layout */
     printf("Initializing Xbox memory layout...\n");
+    /* Address space for 128 MB, as on a development console; the game is still
+     * told 64. Its own heap grows a little with the levels it loads, in arenas
+     * that double in size, and each is reserved whole: on the console that is
+     * free, here it needs mapped space. With 64 MB mapped, a level stopped
+     * loading for good after 700 to 1000 loads in one session. */
+    if (!getenv("VEXX_MAP_64MB"))
+        xbox_SetMapSize(128u << 20);
     if (!xbox_MemoryLayoutInit(xbe_data, xbe_size)) {
         MessageBoxA(NULL, "Failed to initialize Xbox memory layout.\n"
                     "The required virtual address range may be unavailable.",
@@ -1146,25 +1160,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
         vexx_gpu_backend_install();
     }
 
-    /* The North American game never asks the console for its language: a start-up
-     * routine copies the "American" entry of its language table (0x002434A8)
-     * into the current language. Put another entry there before it runs, and
-     * the game loads its text from that language's folder on the disc. */
     {
-        const char *lang = getenv("VEXX_LANGUAGE");   /* set from [game] language= */
-        uint32_t from = 0;
-        if (lang && !_stricmp(lang, "french"))  from = 0x002434B0u;
-        if (lang && !_stricmp(lang, "german"))  from = 0x002434B4u;
-        if (lang && !_stricmp(lang, "spanish")) from = 0x002434BCu;
-        if (lang && !_stricmp(lang, "italian")) from = 0x002434C0u;
-        if (from) {
-            static const uint32_t american[] = { 0x002434A8u, 0x0021D8D0u, 0x0021D8D4u };
-            uint32_t name = *(const uint32_t *)((uintptr_t)from + g_xbox_mem_offset);
-            int i;
-            for (i = 0; i < 3; i++)
-                *(uint32_t *)((uintptr_t)american[i] + g_xbox_mem_offset) = name;
-            printf("Language: %s\n", lang);
-        }
+        extern void vexx_language_apply(void);
+        vexx_language_apply();
     }
 
     /* Step 7: Call the recompiled entry point */
