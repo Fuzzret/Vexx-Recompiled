@@ -98,9 +98,11 @@ follows it now; `tests/nv2a_pb_walk` covers both ways and the ring wrap.
 - **A save cut short by quitting** (2026-12-27): closing the window at the first
   sign of a save left only `SaveMeta.xbx`. Quitting now waits until no file has
   changed for a second, 6 s at most; the same test leaves a save that loads.
-- **Level titles after the F10 level select**: the game shows a wrong name on
-  entry (one of its texts 25 to 33). Whatever its own doors set is not set by
-  our switch. Cosmetic; not looked into further.
+- **Level titles** (2026-12-27): the F10 level select groups files by the title
+  the game shows on entering them, read off the screen in tours in different
+  orders. The game's text also holds an older plan of 18 levels (The Overwood,
+  Temple of Nanyk ...) that matches the disc's folders, not the finished game.
+  Seven files show whatever title came before (listed under Other).
 - **Black screen after Quit to Menu, seen once** (2026-12-22). The fault above
   may explain it; not shown.
 - **`w6_minigame_fighthar` crashes when booted directly**, 8 of 8, both

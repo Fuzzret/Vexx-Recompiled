@@ -34,7 +34,6 @@
 
 ## Feature ideas
 
-- The right title on entering a level from the level select (`status.md`).
 - Screenshots in the README. Some PNGs lie loose in the project folder; keep or
   delete them.
 

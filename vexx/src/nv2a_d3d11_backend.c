@@ -2061,33 +2061,48 @@ static void pad_line(int item, char *buf, size_t n)
  * (recomp_manual.c, on the game's thread): booting a level directly instead
  * would skip the setup its pause menu needs. */
 #define MAX_LEVELS 128
-static struct { char path[128], name[80]; } s_lv[MAX_LEVELS];
+typedef struct { char path[128], name[80]; int title, at; } LevelRow;
+static LevelRow s_lv[MAX_LEVELS];
 static int s_lv_count = -1;
 extern int  vexx_level_request(const char *path);   /* 1 taken */
 extern int  vexx_level_state(void);                 /* 0 ready, 1 no game running, 2 paused, 3 changing */
 
-/* What the game calls the level a file belongs to, or "". Its own text numbers
- * the names (world - 1) * 4 + level, and the disc keeps most files in a folder
- * for the world and one for the level; "ac" is that number too. A world's
- * outdoor file can serve several levels, and has no name here then. */
-static const char *level_title(const char *path, int world)
+/* The title the game shows on entering each file, read off the screen: the same
+ * in tours of all levels in different orders. The disc's folders (world1/level3)
+ * are an older plan and do not match. A file that is not here shows whatever
+ * the level before it did. */
+static const struct { const char *title, *files; } k_level_title[] = {
+    { "Timberdale",          " ac1 hallofheroes tower_1 tower_2 tower_3 " },
+    { "Dragonreach",         " dragonsreach ribcity ruins sand_minaret " },
+    { "The Neverglades",     " ac3 temple hiddencity fish_pond " },
+    { "Tempest Peak Manor",  " castle_interior clock_interior down_the_drain piano_interior sundialworld " },
+    { "The Below",           " lower_island h2o_sculpture panic_room podling_garden sumo_midboss "
+                             "inside_leviathan inside_ghost_ship inside_volcano " },
+    { "Daggercrag",          " daggercrag monestary mummyarena risingarena block_puzzle lighthouse " },
+    { "Summit of the Sages", " world3_ext mechhead_interior waterhead_interior escher_1 escher_2 escher_3 "
+                             "escher_4 escher_5 escher_6 pyramid_below sundial " },
+    { "Frostblight Mill",    " world6 ice_slide igloo_inside labyrinth_maze windmill_inside catacombs " },
+    { "Citadel of Shadows",  " citadelexterior level3 theheart compass " },
+    { "Sundial Rift",        " w4_sundial sundial6 " },
+    { "Shadowrealm",         " endgamefinal " },
+    { "Other",               "" },
+};
+#define LEVEL_TITLES ((int)(sizeof k_level_title / sizeof *k_level_title))
+
+static int level_title(const char *base, size_t n)
 {
-    static const char *const k[6][3] = {
-        { "Timberdale", "The Overwood", "The Neverglades" },
-        { "Dragonreach", "Temple of Nanyk", "Daggercrag" },
-        { "Summit of the Sages", "Tempest Peak Manor", "Talon's Maw" },
-        { "Undertow Tower", "Submarilis", "The Below" },
-        { "Devil's Well", "Pyroseum", "Sorrow's End" },
-        { "Frostblight Mill", "Mirrorrim", "Citadel of Shadows" },
-    };
-    const char *l = strstr(path, "\\level"), *a = strstr(path, "\\ac");
-    if (strstr(path, "sundial")) return "Sundial Rift";
-    if (strstr(path, "dragonsreach")) return k[1][0];
-    if (strstr(path, "daggercrag")) return k[1][2];
-    if (l && !strncmp(l, "\\levels\\", 8)) l = strstr(l + 1, "\\level");
-    if (l && l[6] >= '1' && l[6] <= '3') return k[world - 1][l[6] - '1'];
-    if (a && a[3] >= '1' && a[3] <= '3') return k[world - 1][a[3] - '1'];
-    return "";
+    char word[64];
+    int i;
+    snprintf(word, sizeof word, " %.*s ", (int)n, base);
+    for (i = 0; i < LEVEL_TITLES - 1; i++)
+        if (strstr(k_level_title[i].files, word)) break;
+    return i;
+}
+
+static int level_order(const void *a, const void *b)
+{
+    int d = ((const LevelRow *)a)->title - ((const LevelRow *)b)->title;
+    return d ? d : ((const LevelRow *)a)->at - ((const LevelRow *)b)->at;
 }
 
 static void levels_load(void)
@@ -2102,7 +2117,6 @@ static void levels_load(void)
     if (!f) return;
     while (s_lv_count < MAX_LEVELS && fgets(line, sizeof line, f)) {
         char *p, *e, *base, *w, *o;
-        const char *title;
         if (strncmp(line, "*Level", 6) || !(p = strchr(line, '"')) || !(e = strchr(++p, '"'))) continue;
         *e = 0;
         if (e - p < 5 || (size_t)(e - p) >= sizeof s_lv[0].path || _stricmp(e - 4, ".atr")) continue;
@@ -2114,16 +2128,18 @@ static void levels_load(void)
             || strstr(p, "_bak") || strstr(p, "gate_cinema") || strstr(p, "gate_beta")
             || strstr(p, "training_level_portal")) continue;
         base = strrchr(p, '\\') + 1;
-        title = level_title(p, w[6] - '0');
+        s_lv[s_lv_count].title = level_title(base, strlen(base) - 4);
+        s_lv[s_lv_count].at = s_lv_count;
         snprintf(s_lv[s_lv_count].path, sizeof s_lv[0].path, "%s", p);
-        snprintf(s_lv[s_lv_count].name, sizeof s_lv[0].name, "World %c   %s%s%.*s", w[6],
-                 title, *title ? ": " : "", (int)strlen(base) - 4, base);
-        o = s_lv[s_lv_count].name + 10 + strlen(title) + (*title ? 2 : 0);
+        snprintf(s_lv[s_lv_count].name, sizeof s_lv[0].name, "%-21s%.*s",
+                 k_level_title[s_lv[s_lv_count].title].title, (int)strlen(base) - 4, base);
+        o = s_lv[s_lv_count].name + 21;
         if (*o >= 'a' && *o <= 'z') *o -= 32;
         for (; *o; o++) if (*o == '_') *o = ' ';
         s_lv_count++;
     }
     fclose(f);
+    qsort(s_lv, s_lv_count, sizeof s_lv[0], level_order);
 }
 
 static void level_line(int item, char *buf, size_t n)

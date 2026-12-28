@@ -67,9 +67,9 @@ window has the focus. Its pages:
 - **Controller controls**: Enter, then press the button that should do that
   job; Left/Right pick it from the menu, Del puts the default back. Also
   inverted sticks, rumble on or off, and a rumble test.
-- **Level select**: goes to any level of the six worlds. Load a saved game or
-  start a new one first; it changes level inside that game. The names are the
-  game's own where the disc says which level a file belongs to.
+- **Level select**: goes to any level. Load a saved game or
+  start a new one first; it changes level inside that game. Levels are grouped
+  by the title the game shows for them.
 
 Everything is in `vexx_settings.ini` beside `Vexx.exe` (written with the
 defaults on first run, and added to an older file at the next start):
