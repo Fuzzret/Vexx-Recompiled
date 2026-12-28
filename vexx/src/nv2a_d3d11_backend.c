@@ -3228,6 +3228,8 @@ static void keep_display_awake(void)
 
 static void frame_cap(void)
 {
+    static HANDLE timer;                /* high resolution: Windows 10 1803 and later */
+    static int tried;
     LARGE_INTEGER now;
     LONGLONG period;
     int cap = s_set.fps_cap;
@@ -3241,10 +3243,16 @@ static void frame_cap(void)
      * and those of a cap that divides the refresh rate; any other cap (60 on
      * 144 Hz) is the timer's. */
     if (vsync_interval()) { s_next_frame.QuadPart = 0; return; }
+    if (!tried) {
+        tried = 1;
+        timer = CreateWaitableTimerExW(NULL, NULL, 0x00000002, TIMER_ALL_ACCESS);
+    }
     period = s_qpf.QuadPart / cap;
     QueryPerformanceCounter(&now);
-    if (!s_next_frame.QuadPart || now.QuadPart - s_next_frame.QuadPart > period * 4)
-        s_next_frame.QuadPart = now.QuadPart;
+    if (!s_next_frame.QuadPart || now.QuadPart - s_next_frame.QuadPart > period * 4) {
+        s_next_frame.QuadPart = now.QuadPart;       /* far too late already: start again, */
+        return;                                     /* and do not wait on top of it */
+    }
     s_next_frame.QuadPart += period;
     for (;;) {
         LONGLONG left;
@@ -3253,8 +3261,16 @@ static void frame_cap(void)
         left = s_next_frame.QuadPart - now.QuadPart;
         if (left <= 0) break;
         ms = (double)left * 1000.0 / (double)s_qpf.QuadPart;
-        if (ms > 2.0) Sleep((DWORD)(ms - 1.5));
-        else SwitchToThread();
+        if (timer && ms > 0.8) {
+            LARGE_INTEGER due;
+            due.QuadPart = -(LONGLONG)((ms - 0.6) * 10000.0);
+            SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE);
+            WaitForSingleObject(timer, 100);
+        } else if (!timer && ms > 2.0) {
+            Sleep((DWORD)(ms - 1.5));
+        } else {
+            SwitchToThread();
+        }
     }
 }
 

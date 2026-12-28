@@ -1680,7 +1680,10 @@ static void frame_cap(void)
     if (s_set.fps_cap <= 0) return;
     period = 1000.0 / s_set.fps_cap;
     now = now_ms();
-    if (!next || now - next > period * 4) next = now;
+    if (!next || now - next > period * 4) {    /* far too late: do not wait on top of it */
+        next = now;
+        return;
+    }
     next += period;
     while ((now = now_ms()) < next) {
         double ms = next - now;
