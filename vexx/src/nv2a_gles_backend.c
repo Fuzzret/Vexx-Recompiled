@@ -140,6 +140,7 @@ static uint32_t scale_halves(void)
     default:           return (uint32_t)s_set.res_scale * 2;
     }
 }
+static char     s_language[16] = "english";    /* [game] language */
 static int      s_smoke_bright  = 55;
 static int      s_smoke_opacity = 35;
 
@@ -229,6 +230,8 @@ static void settings_load(void)
         } else if (!strcmp(sect, "controls")) {
             if (!strcmp(k, "remap")) snprintf(s_pad_remap, sizeof s_pad_remap, "%s", v);
             else if (!strcmp(k, "invert")) snprintf(s_pad_invert, sizeof s_pad_invert, "%s", v);
+        } else if (!strcmp(sect, "game")) {
+            if (!strcmp(k, "language")) snprintf(s_language, sizeof s_language, "%s", v);
         }
     }
     fclose(f);
@@ -271,6 +274,7 @@ static void settings_apply_env(void)
     /* A 4:3 picture should not be drawn for a 16:9 screen: tell the game
      * the TV is widescreen only when it will be shown that way. */
     setenv("RECOMP_VIDEO_WIDESCREEN", s_set.aspect == ASPECT_4_3 ? "0" : "1", 0);
+    setenv("VEXX_LANGUAGE", s_language, 0);     /* applied before the game starts */
     keys_apply_env();
 }
 
@@ -302,6 +306,9 @@ static void settings_save(void)
     fprintf(f, "remap=%s\n", s_pad_remap);
     fprintf(f, "; invert: any of left_x left_y right_x right_y\n");
     fprintf(f, "invert=%s\n", s_pad_invert);
+    fprintf(f, "[game]\n");
+    fprintf(f, "; language of the text and menus: english, french, german, spanish or italian\n");
+    fprintf(f, "language=%s\n", s_language);
     fprintf(f, "[keys]\n");
     if (s_keys_text[0]) {
         fputs(s_keys_text, f);
@@ -1550,18 +1557,25 @@ static void set_fullscreen(int on)
     s_is_fullscreen = on;
 }
 
-/* Leave without losing a save: the game writes its saves through ordinary
- * file calls, and on a handheld those can still sit in the page cache when
- * the power switch is used. sync() puts them on the SD card first. */
+/* Leave without losing a save: main_posix.c waits until the game has finished
+ * writing and puts the files on the disk. Returns, and the game goes on until
+ * then. */
 void vexx_quit_clean(const char *why)
 {
+    static int asked;
+    if (asked) return;
+    asked = 1;
     fprintf(stderr, "[GLES] %s: saving and exiting\n", why);
     fflush(stdout);
     fflush(stderr);
-#if !defined(_WIN32)
-    sync();
-#endif
+#if defined(_WIN32)
     _exit(0);
+#else
+    {
+        extern void vexx_quit_request(void);
+        vexx_quit_request();
+    }
+#endif
 }
 
 /* Select+Start (Back+Start on an Xbox layout) held for a second quits. Both
@@ -1595,6 +1609,7 @@ static void pump(void)
         switch (ev.type) {
         case SDL_QUIT:
             vexx_quit_clean("window closed");
+            break;
         case SDL_WINDOWEVENT:
             if (ev.window.event == SDL_WINDOWEVENT_FOCUS_LOST)
                 xbox_InputKeysClear();

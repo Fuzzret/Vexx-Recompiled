@@ -1238,7 +1238,7 @@ index 2c61727..9380636 100644
          uint32_t got = (uint32_t)ios.Information;
          /* The offset matters as much as the length. A title streaming a pack
 diff --git a/src/kernel/kernel_file.c b/src/kernel/kernel_file.c
-index 398ae5e..35e7a99 100644
+index 398ae5e..c351a51 100644
 --- a/src/kernel/kernel_file.c
 +++ b/src/kernel/kernel_file.c
 @@ -141,6 +141,22 @@ uint32_t xbox_LastFileError(void)
@@ -1290,6 +1290,55 @@ index 398ae5e..35e7a99 100644
      switch (FileInformationClass) {
          case XboxFilePositionInformation: {
              PXBOX_FILE_POSITION_INFORMATION info = (PXBOX_FILE_POSITION_INFORMATION)FileInformation;
+@@ -1342,6 +1363,8 @@ NTSTATUS __stdcall xbox_NtCreateFile(
+         if (defer)
+             flags &= ~O_TRUNC;
+         fd = open(host_path, flags, 0644);
++        if (fd >= 0 && (flags & (O_CREAT | O_TRUNC) || defer))
++            file_changed();             /* a file made or about to be rewritten */
+         if (fd >= 0 && fd < FATX_PENDING_MAX)
+             s_overwrite_pending[fd] = (unsigned char)defer;
+         else if (fd >= 0 && defer && ftruncate(fd, 0) != 0) {
+@@ -1451,6 +1474,7 @@ NTSTATUS __stdcall xbox_NtWriteFile(
+         lseek(fd, (off_t)ByteOffset->QuadPart, SEEK_SET);
+ 
+     ssize_t n = write(fd, Buffer, Length);
++    file_changed();
+     if (n < 0) {
+         XBOX_TRACE(XBOX_LOG_FILE, "NtWriteFile(handle=%p) errno=%d", FileHandle, errno);
+         IoStatusBlock->Status = STATUS_UNSUCCESSFUL;
+@@ -1485,6 +1509,7 @@ NTSTATUS __stdcall xbox_NtDeleteFile(PXBOX_OBJECT_ATTRIBUTES ObjectAttributes)
+     if (!posix_obj_path(ObjectAttributes, host_path, MAX_PATH))
+         return STATUS_OBJECT_PATH_NOT_FOUND;
+     xbox_log(XBOX_LOG_INFO, XBOX_LOG_FILE, "delete %s", host_path);
++    file_changed();
+     if (unlink(host_path) == 0) return STATUS_SUCCESS;
+     if (rmdir(host_path)  == 0) return STATUS_SUCCESS;
+     return STATUS_OBJECT_NAME_NOT_FOUND;
+@@ -1594,6 +1619,7 @@ NTSTATUS __stdcall xbox_NtSetInformationFile(
+                 return STATUS_ACCESS_DENIED;
+             }
+             overwrite_take(fd);
++            file_changed();
+             if (ftruncate(fd, (off_t)info->EndOfFile.QuadPart) != 0)
+                 return STATUS_UNSUCCESSFUL;
+             IoStatusBlock->Status = STATUS_SUCCESS;
+@@ -1631,6 +1657,7 @@ NTSTATUS __stdcall xbox_NtSetInformationFile(
+                 if (p) {
+                     xbox_log(XBOX_LOG_INFO, XBOX_LOG_FILE, "delete %s", p);
+                     unlink(p);
++                    file_changed();
+                 }
+             }
+             IoStatusBlock->Status = STATUS_SUCCESS;
+@@ -1710,6 +1737,7 @@ NTSTATUS __stdcall xbox_RenameFileByHandle(
+     if (strcmp(src, dst) != 0) {
+         if (!ReplaceIfExists && stat(dst, &st) == 0)
+             return STATUS_OBJECT_NAME_COLLISION;
++        file_changed();
+         if (rename(src, dst) != 0) {
+             int e = errno;
+             fprintf(stderr, "  [FILE] rename %s -> %s FAILED (%s)\n",
 diff --git a/src/kernel/kernel_hal.c b/src/kernel/kernel_hal.c
 index 38aeeaf..163d11f 100644
 --- a/src/kernel/kernel_hal.c

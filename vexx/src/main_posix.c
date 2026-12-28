@@ -31,6 +31,7 @@
 #include <unistd.h>
 #include <limits.h>
 #include <pthread.h>
+#include <semaphore.h>
 #include <sys/stat.h>
 #include <sys/resource.h>
 #include <sys/statfs.h>
@@ -291,22 +292,62 @@ static void install_fault_handler(void)
     sigaction(SIGBUS, &sa, &s_prev_bus);
 }
 
-/* A shutdown asked for from outside (the firmware's power menu, PortMaster
- * stopping the port, Ctrl+C): put pending save writes on disk before going.
- * Only async-signal-safe calls in here. */
+/* Leaving. The game may be in the middle of a save, so the program ends once
+ * it has not changed a file for a second (6 s at most), and what it wrote is
+ * put on the disk first. A thread of its own does the waiting: the game has to
+ * keep running meanwhile. */
+#define QUIT_QUIET_MS 1000
+#define QUIT_LIMIT_MS 6000
+static sem_t s_quit_sem;
+static volatile sig_atomic_t s_quit_ready, s_quit_asked;
+
+static void *quit_thread(void *unused)
+{
+    extern uint32_t xbox_FileQuietMs(void);
+    int waited = 0;
+    (void)unused;
+    while (sem_wait(&s_quit_sem) != 0) { }
+    while (xbox_FileQuietMs() < QUIT_QUIET_MS && waited < QUIT_LIMIT_MS) {
+        usleep(20000);
+        waited += 20;
+    }
+    sync();
+    _exit(0);
+    return NULL;
+}
+
+/* Only async-signal-safe calls in here: the signal handler uses it. A second
+ * request does not wait. */
+void vexx_quit_request(void)
+{
+    if (s_quit_ready && !s_quit_asked) {
+        s_quit_asked = 1;
+        sem_post(&s_quit_sem);
+        return;
+    }
+    sync();
+    _exit(0);
+}
+
+/* A shutdown asked for from outside: the firmware's power menu, PortMaster
+ * stopping the port, Ctrl+C. */
 static void quit_handler(int sig)
 {
     static const char msg[] = "\n[BOOT] asked to stop: saving and exiting\n";
     ssize_t r = write(STDERR_FILENO, msg, sizeof msg - 1);
     (void)r;
     (void)sig;
-    sync();
-    _exit(0);
+    vexx_quit_request();
 }
 
 static void install_quit_handler(void)
 {
     struct sigaction sa;
+    pthread_t th;
+    if (sem_init(&s_quit_sem, 0, 0) == 0 && pthread_create(&th, NULL, quit_thread, NULL) == 0) {
+        pthread_detach(th);
+        s_quit_ready = 1;
+    }
     memset(&sa, 0, sizeof sa);
     sa.sa_handler = quit_handler;
     sigemptyset(&sa.sa_mask);
@@ -516,6 +557,11 @@ int main(int argc, char **argv)
     if (getenv("RECOMP_PB_EXEC")) {
         extern void vexx_gpu_backend_install(void);
         vexx_gpu_backend_install();
+    }
+
+    {
+        extern void vexx_language_apply(void);
+        vexx_language_apply();
     }
 
     printf("\nStarting game...\n");

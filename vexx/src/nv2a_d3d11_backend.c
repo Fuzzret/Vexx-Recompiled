@@ -2905,7 +2905,7 @@ typedef struct {
     ID3D11ShaderResourceView *srv;
 } Panel;
 static Panel s_ov = { OV_W, OV_H };           /* the menu */
-static Panel s_tip = { 560, 40 };             /* one line at the bottom, on the first run */
+static Panel s_tip = { 464, 40 };             /* one line at the bottom, on the first run */
 
 static int panel_make(Panel *p)
 {
