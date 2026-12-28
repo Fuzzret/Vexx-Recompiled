@@ -1025,6 +1025,13 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
 
     /* Step 2: Initialize Xbox memory layout */
     printf("Initializing Xbox memory layout...\n");
+    /* Address space for 128 MB, as on a development console; the game is still
+     * told 64. Its own heap grows a little with the levels it loads, in arenas
+     * that double in size, and each is reserved whole: on the console that is
+     * free, here it needs mapped space. With 64 MB mapped, a level stopped
+     * loading for good after 700 to 1000 loads in one session. */
+    if (!getenv("VEXX_MAP_64MB"))
+        xbox_SetMapSize(128u << 20);
     if (!xbox_MemoryLayoutInit(xbe_data, xbe_size)) {
         MessageBoxA(NULL, "Failed to initialize Xbox memory layout.\n"
                     "The required virtual address range may be unavailable.",

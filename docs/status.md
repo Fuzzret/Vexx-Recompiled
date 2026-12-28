@@ -102,8 +102,12 @@ follows it now; `tests/nv2a_pb_walk` covers both ways and the ring wrap.
   out of memory` in the log, a 4 MB buffer refused, and the loading screen stays.
   The game's arenas reserve 32 of the heap's 48 MB at start (free on the console
   until used), and freed level buffers were not joined up again in the rest.
-  `RECOMP_HEAP_RECLAIM=1` is now the default. It may explain earlier reports of
-  freezes while loading; not shown.
+  `RECOMP_HEAP_RECLAIM=1` is now the default. That alone only put it off to some
+  1000 loads: the game's own heap grows slowly with every level (its own leak or
+  ours, not looked into) and doubles its arenas. So 128 MB of address space is
+  mapped, as on a development console, and the game is still told 64
+  (`VEXX_MAP_64MB=1` for the old map). Pointer checks must allow for it. It may
+  explain earlier reports of freezes while loading; not shown.
 - **Level titles** (2026-12-27): the F10 level select groups files by the title
   the game shows on entering them, read off the screen in tours in different
   orders. The game's text also holds an older plan of 18 levels (The Overwood,

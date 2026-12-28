@@ -143,7 +143,7 @@ void sub_00191DD0_enter(void)
  */
 static int vexx_is_ptr(uint32_t p)
 {
-    return (p >= 0x00010000u && p < 0x04000000u)       /* RAM */
+    return (p >= 0x00010000u && p < 0x08000000u)       /* RAM; 128 MB is mapped, see main.c */
         || (p >= 0x80000000u && p < 0x84000000u);      /* contiguous window */
 }
 
@@ -648,7 +648,7 @@ void sub_0018DC90_enter(void)
     if (!tex) return;
     i = vexx_guest_rd32(g_esp);         /* D3D itself binds surfaces this way */
     if (i >= 0x0018C000u && i < 0x0019EB00u) return;
-    if (!(tex & 3) && ((tex >= 0x10000u && tex < 0x04000000u) || (tex >= 0x80000000u && tex < 0x84000000u))
+    if (!(tex & 3) && ((tex >= 0x10000u && tex < 0x08000000u) || (tex >= 0x80000000u && tex < 0x84000000u))
         && (vexx_guest_rd32(tex) & 0x70000u) == 0x40000u)      /* D3DCOMMON_TYPE_TEXTURE */
         return;
     *(volatile uint32_t *)((uintptr_t)(g_esp + 8) + g_xbox_mem_offset) = 0;
