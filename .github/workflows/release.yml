@@ -62,7 +62,7 @@ jobs:
           find kit -type f | sort
       - name: Refuse game files and generated code
         run: |
-          bad=$(find kit -type f | grep -i -E '\.(xbe|xbx|xmv|tre|iso|xiso|c|h|cpp|o|obj)$|/gen/|/vexx/vexx$' || true)
+          bad=$(find kit -type f | grep -i -E '\.(xbe|xbx|xmv|tre|iso|xiso|c|h|cpp|o|obj)$|/gen/|/vexx/vexx\.aarch64$' || true)
           if [ -n "$bad" ]; then
             echo "::error::The kit must not contain game files, generated code or the program:"
             echo "$bad"
@@ -111,11 +111,9 @@ jobs:
 
           **Windows:** run VexxSetup.exe and choose your own disc image (.iso).
 
-          **R36S and other arm64 handhelds (PortMaster):** unzip
-          Vexx-R36S-PortMaster-kit.zip onto the card's ports folder, build the
-          vexx program with r36s/build.sh from your own disc, copy it into
-          ports/vexx/, and copy your disc's files into ports/vexx/Vexx/.
-          ports/vexx/BUILD_THE_PROGRAM.txt has the steps.
+          **R36S and other arm64 handhelds (PortMaster):** put the handheld's SD
+          card in a Windows PC, run VexxR36SBuilder.exe and choose your own
+          disc image. Steps: r36s/README.md in the repository.
           EOF
           gh release create "$TAG" Vexx-R36S-PortMaster-kit.zip \
             --draft --title "Vexx - Recompiled $TAG" --notes-file notes.md

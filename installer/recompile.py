@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 """The part of VexxSetup.exe that turns a disc image into the game.
 
-    python recompile.py GAME.iso DEST_DIR
+    python recompile.py GAME.iso DEST_DIR            the PC game
+    python recompile.py --r36s GAME.iso PORTS_DIR    the R36S port
 
 Runs from the unpacked payload (see build_installer.py for its layout), with
 the payload folder as the working directory, on the bundled Python and clang.
 Writes DEST_DIR/Vexx/ (the disc's files), DEST_DIR/Vexx.exe and Vexx.pdb.
+With --r36s the payload holds a cross compiler instead, and PORTS_DIR (the
+"ports" folder of the handheld's card) gets Vexx.sh and vexx/: the program
+(vexx.aarch64), the disc's files and the launcher's readme. Settings and saves there are left.
 
 For the setup window it prints
     @@P <percent> <text>    progress
@@ -38,6 +42,22 @@ STAGES = [("copy", 12), ("parse", 1), ("disasm", 72), ("func_id", 2), ("abi", 2)
           ("recomp", 87), ("optimise", 8), ("compile", 25), ("link", 3)]
 CFLAGS = ["-O3", "-DNDEBUG", "-std=gnu11", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX",
           "-fno-math-errno", "-fno-trapping-math", "-ftls-model=local-exec", "-w"]
+# The handheld's program is built as vexx/CMakeLists.txt builds it, with the
+# guest registers in host registers; see that file.
+# -fPIE/-pie: what Debian's compiler, the Docker build's, does by itself.
+R36S_TARGET = ["--sysroot=sysroot", "-mcpu=cortex-a35", "-fPIE",
+               "-isystem", "sysroot/usr/include/aarch64-linux-gnu",
+               "-Bsysroot/usr/lib/aarch64-linux-gnu/"]
+R36S_CFLAGS = (["-O2", "-DNDEBUG", "-std=gnu11", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX",
+                "-DRECOMP_FIXED_REGS", "-DRECOMP_FIXED_BASE=0x1000000000",
+                "-include", "include/recomp_host_regs.h"]
+               + ["-ffixed-x%d" % r for r in range(19, 28)]
+               + ["-fno-math-errno", "-fno-trapping-math", "-ftls-model=local-exec", "-w"])
+R36S_LINK = ["-Lsysroot/usr/lib/aarch64-linux-gnu", "-Lsysroot/lib/aarch64-linux-gnu",
+             "-Wl,-rpath-link,sysroot/usr/lib/aarch64-linux-gnu",
+             "-Wl,-rpath-link,sysroot/lib/aarch64-linux-gnu",
+             "-Wl,--allow-shlib-undefined", "-Wl,--as-needed", "-fno-use-linker-plugin", "-pie"]
+R36S_LIBS = "SDL2 GLESv2 crypto m pthread".split()
 SYSLIBS = ("d3d11 dxgi dxguid d3dcompiler xinput1_4 winmm dbghelp bcrypt xaudio2_8 "
            "mfplat mfreadwrite mfuuid mf ole32 oleaut32 uuid shell32 advapi32 gdi32 "
            "user32 kernel32 m").split()
@@ -132,7 +152,9 @@ def copy_disc(iso_path, game_dir):
         done = 0
         # Each file is written here and then moved into place, so that an
         # update stopped half way leaves no half file in a game that worked.
-        part = os.path.join(HERE, "copy.part")
+        # Beside its place, which may be on another drive than this script.
+        os.makedirs(game_dir, exist_ok=True)
+        part = os.path.join(game_dir, "copy.part")
         for parts, e in files:
             progress("copy", done / total, "Copying the game files")
             try:
@@ -159,27 +181,30 @@ def memory_gb():
     return m.avail / 2.0 ** 30
 
 
-def clang(args):
+def cc(args, r36s):
     # Relative paths, from HERE: nothing depends on what the folder is called.
-    return subprocess.run([os.path.join(HERE, "toolchain", "bin", "clang.exe"),
-                           "--target=x86_64-w64-mingw32"] + args, cwd=HERE,
-                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if r36s:
+        head = [os.path.join(HERE, "toolchain", "bin", "aarch64-none-linux-gnu-gcc.exe")] + R36S_TARGET
+    else:
+        head = [os.path.join(HERE, "toolchain", "bin", "clang.exe"), "--target=x86_64-w64-mingw32"]
+    return subprocess.run(head + args, cwd=HERE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 
 
-def build(dest):
+def build(dest, r36s):
     gen = os.path.join(HERE, "gen_opt")
     sources = sorted((f for f in os.listdir(gen) if f.endswith(".c")),
                      key=lambda f: -os.path.getsize(os.path.join(gen, f)))
     os.makedirs(os.path.join(HERE, "obj"), exist_ok=True)
     # One compiler takes up to about half a gigabyte on the largest files.
     jobs = max(1, min(os.cpu_count() or 2, int(memory_gb() / 0.6)))
-    text = "Building the game for this PC"
+    text = "Building the game for the R36S" if r36s else "Building the game for this PC"
+    cflags = R36S_CFLAGS if r36s else CFLAGS
     print("--- compile: %d files, %d at a time" % (len(sources), jobs))
     progress("compile", 0, text)
     t0 = time.time()
 
     def one(f):
-        return f, clang(CFLAGS + ["-c", "gen_opt/" + f, "-o", "obj/" + f[:-2] + ".o"])
+        return f, cc(cflags + ["-c", "gen_opt/" + f, "-o", "obj/" + f[:-2] + ".o"], r36s)
 
     with ThreadPoolExecutor(jobs) as pool:
         futures = [pool.submit(one, f) for f in sources]
@@ -198,25 +223,41 @@ def build(dest):
     lines = ["obj/" + f[:-2] + ".o" for f in sources]
     lines += ["runtime/" + f for f in rt if f.endswith((".o", ".obj"))]
     lines += ["-Wl,--start-group"] + ["runtime/" + f for f in rt if f.endswith(".a")]
-    lines += ["-Wl,--end-group"] + ["-l" + l for l in SYSLIBS]
+    lines += ["-Wl,--end-group"] + ["-l" + l for l in (R36S_LIBS if r36s else SYSLIBS)]
     with open(os.path.join(HERE, "link.rsp"), "w", encoding="utf-8") as fh:
         fh.write("\n".join(lines))
-    # The PDB lets the game's crash log name functions.
-    p = clang(["-mwindows", "-Wl,--pdb=Vexx.pdb", "@link.rsp", "-o", "Vexx.exe"])
+    if r36s:
+        p = cc(R36S_LINK + ["@link.rsp", "-o", "vexx.aarch64"], r36s)
+    else:
+        # The PDB lets the game's crash log name functions.
+        p = cc(["-mwindows", "-Wl,--pdb=Vexx.pdb", "@link.rsp", "-o", "Vexx.exe"], r36s)
     print("--- link: exit %d\n%s" % (p.returncode, p.stdout.decode("utf-8", "replace")[-4000:]))
     if p.returncode:
         raise Problem("Building the game failed (link).")
-    for f in ("Vexx.exe", "Vexx.pdb"):
+    for f in ("vexx.aarch64",) if r36s else ("Vexx.exe", "Vexx.pdb"):
         try:
-            os.replace(os.path.join(HERE, f), os.path.join(dest, f))   # moved, all or nothing
+            put(os.path.join(HERE, f), os.path.join(dest, f))
         except PermissionError:
             raise Problem("%s could not be replaced. Close Vexx if it is running, "
                           "then try again." % f)
     progress("link", 1, "Finishing")
 
 
+def put(src, dst):
+    """Copy a file into place, all or nothing: dst may be on another drive."""
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    shutil.copyfile(src, dst + ".part")
+    os.replace(dst + ".part", dst)
+
+
 def main():
-    iso, dest = sys.argv[1], os.path.abspath(sys.argv[2])
+    args = sys.argv[1:]
+    r36s = args[0] == "--r36s"
+    if r36s:
+        args = args[1:]
+    iso, dest = args[0], os.path.abspath(args[1])
+    if r36s:
+        ports, dest = dest, os.path.join(dest, "vexx")
     game = os.path.join(dest, "Vexx")
     copy_disc(iso, game)
 
@@ -236,7 +277,14 @@ def main():
                                "--gen-dir", os.path.join(HERE, "gen"),
                                "--exclude-manual", os.path.join(HERE, "recomp_manual.c")], TRANSLATOR)
     run_stage("optimise", text, [os.path.join(HERE, "optimize_gen.py"), "gen", "gen_opt"], HERE)
-    build(dest)
+    build(dest, r36s)
+    if r36s:
+        put(os.path.join(HERE, "port", "Vexx.sh"), os.path.join(ports, "Vexx.sh"))
+        put(os.path.join(HERE, "port", "README.md"), os.path.join(dest, "README.md"))
+        for f in os.listdir(os.path.join(HERE, "licenses")):
+            put(os.path.join(HERE, "licenses", f), os.path.join(dest, "licenses", f))
+        for d in ("conf", "saves"):
+            os.makedirs(os.path.join(dest, d), exist_ok=True)
     print("@@P 100 Done", flush=True)
 
 

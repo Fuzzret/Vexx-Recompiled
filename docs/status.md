@@ -8,6 +8,14 @@ Notes from the graphics and performance work on the Windows build
 v0.1.0-beta.5 is out, made from `main`. No pull request is open. What was done
 and how it was checked: [overnight-2026-12-27.md](overnight-2026-12-27.md).
 
+Since then (2026-12-29): `VexxR36SBuilder.exe` (`installer/build_installer.py
+--r36s`) builds the R36S port on a Windows PC from a disc image. Run on the
+test PC: 157 s, and the program it makes asks only for SDL2, OpenGL ES and
+glibc 2.29. That program has not been run, in an emulator or on a device. The
+program is now `vexx.aarch64`: as `vexx` it was the same name as the `Vexx/`
+folder on the card's file system. Issue #14 has a tester. A European disc image
+is coming, to add a second release.
+
 In this order:
 
 1. Play beta 5 with a real controller, from start to finish if possible. After

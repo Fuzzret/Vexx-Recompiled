@@ -47,8 +47,10 @@ mkdir -p "$OUT/vexx/Vexx" "$OUT/vexx/conf" "$OUT/vexx/saves"
 cp "$ROOT/r36s/port/Vexx.sh" "$OUT/"
 cp "$ROOT/r36s/port/vexx/README.md" "$ROOT/r36s/port/vexx/BUILD_THE_PROGRAM.txt" "$OUT/vexx/"
 cp "$ROOT/r36s/port/vexx/Vexx/PUT_GAME_FILES_HERE.txt" "$OUT/vexx/Vexx/"
-cp "$BUILD/Vexx" "$OUT/vexx/vexx"
-chmod +x "$OUT/Vexx.sh" "$OUT/vexx/vexx"
+# Not "vexx": beside the Vexx/ folder that is the same name on the card's
+# file system, which ignores case.
+cp "$BUILD/Vexx" "$OUT/vexx/vexx.aarch64"
+chmod +x "$OUT/Vexx.sh" "$OUT/vexx/vexx.aarch64"
 
 # Libraries that not every handheld firmware ships go in libs.aarch64/,
 # which Vexx.sh puts on LD_LIBRARY_PATH. Only the ones the binary asks for
@@ -74,5 +76,5 @@ done
 # answered before copying anything to the device.
 echo "Shared libraries the binary needs:"
 echo "$NEEDED" | sed 's/^/  /'
-echo "Newest glibc version it needs: $($OBJDUMP -T "$OUT/vexx/vexx" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -n 1)"
+echo "Newest glibc version it needs: $($OBJDUMP -T "$OUT/vexx/vexx.aarch64" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -n 1)"
 echo "PortMaster folder ready in $OUT (copy Vexx.sh and vexx/ into ports/)."
