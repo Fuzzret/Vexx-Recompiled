@@ -28,8 +28,8 @@ In this order:
 
 1. Play beta 7 with a real controller, from start to finish if possible. After
    any trouble: F10, "Make a bug report file".
-2. Issue #9 (German): close it when the reporter says the text is right, or fix
-   what they list.
+2. Issue #9 (German): the reporter was asked to try beta 7's German cutscenes.
+   Close it when they say it is right, or fix what they list.
 3. Fix what playing turns up, worst first.
 4. Then the work in [recommendations.md](recommendations.md).
 
@@ -39,8 +39,6 @@ Not known yet:
   matters only after thousands of loads (see "Known limit" below).
 - Whether the endless loading screen was the cause of the freezes reported on
   2026-12-21.
-- Whether the release workflow now skips its second draft: tested only with a
-  stand-in. Look at the drafts after the next release.
 
 ## Earlier: the flicker
 
