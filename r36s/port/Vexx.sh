@@ -24,9 +24,11 @@ cd "$GAMEDIR"
 
 > "$GAMEDIR/log.txt" && exec > >(tee "$GAMEDIR/log.txt") 2>&1
 
-if [ ! -x "$GAMEDIR/vexx" ]; then
-  echo "The vexx program is missing. Build it from your own disc with r36s/build.sh and copy it into $GAMEDIR/"
-  pm_message "Build the vexx program with r36s/build.sh and copy it into ports/vexx/ first." 2>/dev/null
+# Not "vexx": the card's file system ignores case, and Vexx/ is the folder
+# with the game's files.
+if [ ! -f "$GAMEDIR/vexx.aarch64" ]; then
+  echo "vexx.aarch64 is missing. Run VexxR36SBuilder.exe on a PC with this card in it; see $GAMEDIR/README.md"
+  pm_message "The game is not built yet. Run VexxR36SBuilder.exe on a PC with this card in it." 2>/dev/null
   sleep 5
   pm_finish 2>/dev/null
   exit 1
@@ -61,7 +63,8 @@ export RECOMP_KEYBOARD=0
 # No gptokeyb: its Select+Start hotkey kills the game, which can cut a save
 # short. The game handles Select+Start itself (hold it for a second) and
 # writes everything to the card before it exits.
-pm_platform_helper "$GAMEDIR/vexx" 2>/dev/null
+chmod +x "$GAMEDIR/vexx.aarch64" 2>/dev/null
+pm_platform_helper "$GAMEDIR/vexx.aarch64" 2>/dev/null
 
 # Full clock speed while the game runs, and the old setting back afterwards:
 # the usual governors answer a frame's short bursts too late. VEXX_GOVERNOR=0
@@ -77,7 +80,7 @@ if [ "${VEXX_GOVERNOR:-1}" != "0" ]; then
   done
 fi
 
-./vexx
+./vexx.aarch64
 
 for e in $GOVS; do
   echo "${e##*=}" | $ESUDO tee "${e%=*}" >/dev/null 2>&1

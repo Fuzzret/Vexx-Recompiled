@@ -8,6 +8,9 @@
 //   VexxSetup.exe /silent /iso=FILE /dir=FOLDER [/noshortcuts]
 //   Uninstall.exe [/silent]
 //
+// With /define:R36S and VexxR36S.cs it is VexxR36SBuilder.exe instead, which
+// uses the unpacking and the running of recompile.py from here.
+//
 // Compiled by the C# 5 compiler that is part of Windows, so no newer syntax.
 using System;
 using System.Collections.Generic;
@@ -22,7 +25,11 @@ using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
+#if R36S
+[assembly: AssemblyTitle("Vexx Recompiled R36S Builder")]
+#else
 [assembly: AssemblyTitle("Vexx Recompiled Setup")]
+#endif
 [assembly: AssemblyProduct("Vexx Recompiled")]
 [assembly: AssemblyVersion("1.0.0.0")]
 
@@ -38,7 +45,11 @@ static class Program
     const string Marker = "VEXXPAY1";
     const long SpaceNeeded = 3L << 30;
     public static readonly string Self = Assembly.GetExecutingAssembly().Location;
+#if R36S
+    public static readonly string LogPath = Path.Combine(Path.GetTempPath(), "VexxR36SBuilder.log");
+#else
     public static readonly string LogPath = Path.Combine(Path.GetTempPath(), "VexxSetup.log");
+#endif
 
     [STAThread]
     static int Main(string[] args)
@@ -56,6 +67,9 @@ static class Program
         }
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
+#if R36S
+        return R36S.Run(iso, dir, silent);
+#else
 
         if (uninstall || PayloadLength() == 0) return Uninstall(dir, silent);
         if (!silent) { Application.Run(new SetupForm(iso, dir)); return 0; }
@@ -66,6 +80,7 @@ static class Program
             return 0;
         }
         catch (Exception e) { Log("FAILED: " + e); return 1; }
+#endif
     }
 
     public static void Log(string line)
@@ -369,11 +384,14 @@ class Installer
     readonly Action<double, string> report;
     public volatile bool Cancel;
     public string Dir;
+    public string Flags = "";       // for recompile.py
 
     public Installer(string iso, string dir, bool startMenu, bool desktop, Action<double, string> report)
     {
         this.iso = iso; wanted = dir; this.startMenu = startMenu; this.desktop = desktop; this.report = report;
     }
+
+    public void Say(double pct, string text) { report(pct, text); }
 
     public void Run()
     {
@@ -439,14 +457,17 @@ class Installer
         Program.Log("installed");
     }
 
-    void Build(string isoFull, string work)
+    public void Build(string isoFull, string work)
     {
         string problem = null;
         using (Job job = new Job())
         using (Process p = new Process())
         {
             p.StartInfo.FileName = Path.Combine(work, "python", "python.exe");
-            p.StartInfo.Arguments = "-X utf8 recompile.py \"" + isoFull + "\" \"" + Dir.TrimEnd('\\') + "\"";
+            // A drive's root keeps its backslash, doubled for the closing quote.
+            string to = Dir.TrimEnd('\\');
+            if (to.EndsWith(":")) to += "\\\\";
+            p.StartInfo.Arguments = "-X utf8 recompile.py " + Flags + "\"" + isoFull + "\" \"" + to + "\"";
             p.StartInfo.WorkingDirectory = work;
             p.StartInfo.UseShellExecute = false;
             p.StartInfo.CreateNoWindow = true;

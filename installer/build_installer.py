@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Build installer/dist/VexxSetup.exe.
 
-    py -3 installer/build_installer.py
+    py -3 installer/build_installer.py           VexxSetup.exe (Windows)
+    py -3 installer/build_installer.py --r36s    VexxR36SBuilder.exe
 
 Needs git, CMake and Ninja, and the xboxrecomp/ clone (any clone of upstream:
 only its public commits are used, plus the patches in patches/). The compiler,
@@ -18,6 +19,10 @@ Payload:
                     to work with (v0.16.0 + patches/xboxrecomp-translator-v0.16.patch)
     runtime/        toolkit runtime + vexx/src, compiled, no game code
     recompile.py, optimize_gen.py, recomp_manual.c, vexx_seeds.json, licenses/
+
+The R36S builder is the same program with another toolchain (Arm's GCC, which
+builds for the handheld), a sysroot/ with the arm64 libraries to link against
+(r36s_sdk.py), and the launcher in port/.
 """
 import hashlib
 import io
@@ -29,6 +34,8 @@ import sys
 import tarfile
 import urllib.request
 import zipfile
+
+import r36s_sdk
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -79,12 +86,13 @@ def run(args, cwd=None, **kw):
     return p.stdout
 
 
-def fetch(name):
-    url, want = DOWNLOADS[name]
+def fetch(name, url=None, want=None):
+    if url is None:
+        url, want = DOWNLOADS[name]
     path = os.path.join(CACHE, name)
     if not os.path.exists(path):
         print("  downloading " + url, flush=True)
-        os.makedirs(CACHE, exist_ok=True)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
         with urllib.request.urlopen(url) as r, open(path + ".part", "wb") as out:
             shutil.copyfileobj(r, out, 1 << 20)
         os.replace(path + ".part", path)
@@ -117,46 +125,19 @@ def copy(src, dst):
     shutil.copyfile(src, dst)
 
 
-def main():
-    pay = os.path.join(BUILD, "payload")
-    if os.path.exists(BUILD):
-        def writable(func, path, _):            # git marks its objects read-only
-            os.chmod(path, 0o700)
-            func(path)
-        shutil.rmtree(BUILD, onerror=writable)
-    os.makedirs(pay)
-    llvm_zip, py_zip, cap_whl = fetch("llvm.zip"), fetch("python.zip"), fetch("capstone.whl")
-
+def llvm_toolchain():
     print("toolchain")
+    llvm_zip = fetch("llvm.zip")
     full = os.path.join(CACHE, LLVM)
     if not os.path.exists(os.path.join(full, "ok")):
         shutil.rmtree(full, ignore_errors=True)
         with zipfile.ZipFile(llvm_zip) as z:
             z.extractall(CACHE)
         open(os.path.join(full, "ok"), "w").close()
-    clang = os.path.join(full, "bin", "x86_64-w64-mingw32-clang.exe")
+    return full
 
-    print("translator")
-    tr = os.path.join(BUILD, "translator")
-    checkout(TRANSLATOR_COMMIT, TRANSLATOR_PATCH, tr, ["tools", "templates"])
-    for d, _, files in os.walk(os.path.join(tr, "tools")):
-        for f in files:
-            rel = os.path.relpath(os.path.join(d, f), tr)
-            if not f.startswith("test_") and f.endswith((".py", ".json")):
-                copy(os.path.join(tr, rel), os.path.join(pay, "translator", rel))
-    types = os.path.join("templates", "runtime", "recomp_types.h")
-    copy(os.path.join(tr, types), os.path.join(pay, "translator", types))
 
-    print("runtime")
-    rt = os.path.join(BUILD, "xboxrecomp")
-    checkout(RUNTIME_COMMIT, RUNTIME_PATCH, rt,
-             ["src", "include", "cmake", "tests", "CMakeLists.txt", "LICENSE", "LICENSES", "NOTICE"])
-    # vexx/ without the generated code, so that none can get in.
-    proj = os.path.join(BUILD, "vexx")
-    shutil.copytree(os.path.join(ROOT, "vexx", "src"), os.path.join(proj, "src"),
-                    ignore=lambda d, names: [n for n in names if n.startswith("gen") or n.endswith(".orig")])
-    copy(os.path.join(ROOT, "vexx", "CMakeLists.txt"), os.path.join(proj, "CMakeLists.txt"))
-    obj = os.path.join(BUILD, "obj")
+def windows_runtime(pay, proj, obj, full, clang):
     run(["cmake", "-S", proj, "-B", obj, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
          "-DCMAKE_C_COMPILER=" + clang])
     run(["cmake", "--build", obj, "--target", "vexx_glue"] + RUNTIME_LIBS)
@@ -174,6 +155,9 @@ def main():
     run([os.path.join(full, "bin", "x86_64-w64-mingw32-windres.exe"), "-I", HERE, rc,
          "-o", os.path.join(pay, "runtime", "vexx.rc.o")], HERE)
 
+
+def trimmed_llvm(pay, tr, full, clang):
+    types = os.path.join("templates", "runtime", "recomp_types.h")
     print("trimmed toolchain")
     tc = os.path.join(pay, "toolchain")
     for f in TOOLCHAIN_BIN:
@@ -203,6 +187,121 @@ def main():
             if f in ("libclang_rt.builtins-x86_64.a", "libclang_rt.builtins.a") and "aarch64" not in d:
                 copy(os.path.join(d, f), os.path.join(tc, os.path.relpath(os.path.join(d, f), full)))
 
+
+def r36s_toolchain():
+    print("toolchain")
+    archive = fetch(os.path.join("r36s", r36s_sdk.GCC + ".tar.xz"), *r36s_sdk.GCC_DOWNLOAD)
+    gcc = r36s_sdk.unpack_gcc(archive, os.path.join(CACHE, "r36s"))
+    debs = [fetch(os.path.join("r36s", p.rsplit("/", 1)[1]), r36s_sdk.DEBIAN + p, h)
+            for p, h in r36s_sdk.PACKAGES]
+    sysroot = os.path.join(BUILD, "sysroot")
+    r36s_sdk.make_sysroot(debs, sysroot)
+    return gcc, sysroot
+
+
+def r36s_runtime(pay, proj, obj, gcc, sysroot):
+    libs = [l for l in RUNTIME_LIBS if l != "xbox_d3d8"] + ["platform"]     # Win32 calls, on Linux
+    run(["cmake", "-S", proj, "-B", obj, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
+         "-DCMAKE_SKIP_RPATH=ON",
+         "-DCMAKE_TOOLCHAIN_FILE=" + os.path.join(ROOT, "vexx", "cmake", "aarch64-debian-sysroot.cmake").replace("\\", "/"),
+         "-DVEXX_GCC=" + gcc.replace("\\", "/"), "-DVEXX_SYSROOT=" + sysroot.replace("\\", "/")])
+    run(["cmake", "--build", obj, "--target", "vexx_glue"] + libs)
+    found = {}
+    for d, _, files in os.walk(obj):
+        for f in files:
+            if f.endswith(".a") or (f.endswith(".o") and "vexx_glue.dir" in d):
+                found[f] = os.path.join(d, f)
+    want = ["lib%s.a" % l for l in libs] + ["main_posix.c.o", "recomp_manual.c.o", "nv2a_gles_backend.c.o"]
+    for f in want:
+        copy(found[f], os.path.join(pay, "runtime", f))
+
+
+def r36s_payload(pay, rt, gcc, sysroot):
+    print("trimmed toolchain")
+    tc = os.path.join(pay, "toolchain")
+    triple, version = "aarch64-none-linux-gnu", "10.3.1"
+    for f in ("bin/%s-gcc.exe" % triple, "%s/bin/as.exe" % triple, "%s/bin/ld.exe" % triple,
+              "%s/lib64/libgcc_s.so" % triple, "%s/lib64/libgcc_s.so.1" % triple,
+              "libexec/gcc/%s/%s/cc1.exe" % (triple, version),
+              "libexec/gcc/%s/%s/collect2.exe" % (triple, version)):
+        copy(os.path.join(gcc, f), os.path.join(tc, f))
+    lib = os.path.join("lib", "gcc", triple, version)
+    for f in ("crtbeginS.o", "crtendS.o", "libgcc.a", "libgcc_eh.a"):
+        copy(os.path.join(gcc, lib, f), os.path.join(tc, lib, f))
+    for d in ("include", "include-fixed"):
+        shutil.copytree(os.path.join(gcc, lib, d), os.path.join(tc, lib, d))
+
+    # Headers, and of the libraries only what the program is linked with.
+    shutil.copytree(os.path.join(sysroot, "usr", "include"), os.path.join(pay, "sysroot", "usr", "include"))
+    for d in ("usr/lib/aarch64-linux-gnu", "lib/aarch64-linux-gnu"):
+        for f in os.listdir(os.path.join(sysroot, d)):
+            if f.startswith(("crt", "Scrt", "ld-", "libc.", "libc-", "libc_nonshared", "libm.", "libm-",
+                             "libmvec", "libpthread", "libdl", "libSDL2", "libGLESv2", "libGLdispatch",
+                             "libcrypto")) and not f.endswith((".a", ".o")) or f in (
+                             "crt1.o", "Scrt1.o", "crti.o", "crtn.o", "libc_nonshared.a",
+                             "libpthread_nonshared.a", "libmvec_nonshared.a"):
+                copy(os.path.join(sysroot, d, f), os.path.join(pay, "sysroot", d, f))
+    copy(os.path.join(sysroot, "lib", "ld-linux-aarch64.so.1"),
+         os.path.join(pay, "sysroot", "lib", "ld-linux-aarch64.so.1"))
+
+    copy(os.path.join(rt, "src", "kernel", "recomp_host_regs.h"),
+         os.path.join(pay, "include", "recomp_host_regs.h"))
+    # A shell script with Windows line ends does not start on the handheld.
+    for src, name in ((("r36s", "port", "Vexx.sh"), "Vexx.sh"), (("r36s", "port", "vexx", "README.md"), "README.md")):
+        with open(os.path.join(ROOT, *src), "rb") as fh:
+            data = fh.read().replace(b"\r\n", b"\n")
+        os.makedirs(os.path.join(pay, "port"), exist_ok=True)
+        with open(os.path.join(pay, "port", name), "wb") as fh:
+            fh.write(data)
+
+
+def main():
+    r36s = "--r36s" in sys.argv[1:]
+    pay = os.path.join(BUILD, "payload")
+    if os.path.exists(BUILD):
+        def writable(func, path, _):            # git marks its objects read-only
+            os.chmod(path, 0o700)
+            func(path)
+        shutil.rmtree(BUILD, onerror=writable)
+    os.makedirs(pay)
+    py_zip, cap_whl = fetch("python.zip"), fetch("capstone.whl")
+
+    if not r36s:
+        full = llvm_toolchain()
+        clang = os.path.join(full, "bin", "x86_64-w64-mingw32-clang.exe")
+    else:
+        gcc, sysroot = r36s_toolchain()
+    print("translator")
+    tr = os.path.join(BUILD, "translator")
+    checkout(TRANSLATOR_COMMIT, TRANSLATOR_PATCH, tr, ["tools", "templates"])
+    for d, _, files in os.walk(os.path.join(tr, "tools")):
+        for f in files:
+            rel = os.path.relpath(os.path.join(d, f), tr)
+            if not f.startswith("test_") and f.endswith((".py", ".json")):
+                copy(os.path.join(tr, rel), os.path.join(pay, "translator", rel))
+    types = os.path.join("templates", "runtime", "recomp_types.h")
+    copy(os.path.join(tr, types), os.path.join(pay, "translator", types))
+
+    print("runtime")
+    rt = os.path.join(BUILD, "xboxrecomp")
+    checkout(RUNTIME_COMMIT, RUNTIME_PATCH, rt,
+             ["src", "include", "cmake", "tests", "CMakeLists.txt", "LICENSE", "LICENSES", "NOTICE"])
+    # vexx/ without the generated code, so that none can get in.
+    proj = os.path.join(BUILD, "vexx")
+    shutil.copytree(os.path.join(ROOT, "vexx", "src"), os.path.join(proj, "src"),
+                    ignore=lambda d, names: [n for n in names if n.startswith("gen") or n.endswith(".orig")])
+    copy(os.path.join(ROOT, "vexx", "CMakeLists.txt"), os.path.join(proj, "CMakeLists.txt"))
+    obj = os.path.join(BUILD, "obj")
+    if r36s:
+        r36s_runtime(pay, proj, obj, gcc, sysroot)
+    else:
+        windows_runtime(pay, proj, obj, full, clang)
+
+    if r36s:
+        r36s_payload(pay, rt, gcc, sysroot)
+    else:
+        trimmed_llvm(pay, tr, full, clang)
+
     print("python")
     with zipfile.ZipFile(py_zip) as z:
         for i in z.namelist():
@@ -222,7 +321,20 @@ def main():
     copy(os.path.join(rt, "LICENSE"), os.path.join(lic, "XboxRecomp.txt"))
     copy(os.path.join(rt, "NOTICE"), os.path.join(lic, "XboxRecomp-NOTICE.txt"))
     copy(os.path.join(rt, "LICENSES", "LGPL-2.1.txt"), os.path.join(lic, "LGPL-2.1.txt"))
-    copy(os.path.join(full, "LICENSE.TXT"), os.path.join(lic, "llvm-mingw.txt"))
+    if r36s:
+        # GPL compiler, LGPL C library: say where their source is.
+        for d in os.listdir(os.path.join(sysroot, "usr", "share", "doc")):
+            c = os.path.join(sysroot, "usr", "share", "doc", d, "copyright")
+            if os.path.isfile(c):
+                copy(c, os.path.join(lic, "debian-" + d + ".txt"))
+        with open(os.path.join(lic, "COMPILER-SOURCE.txt"), "w", newline="\r\n") as fh:
+            fh.write("The compiler is Arm's GNU Toolchain 10.3-2021.07 (GCC and binutils, GPL 3).\n"
+                     "Its source is on the page it was downloaded from:\n"
+                     "    https://developer.arm.com/downloads/-/gnu-a\n"
+                     "The libraries it links against are Debian 11's; their source:\n"
+                     "    " + r36s_sdk.DEBIAN + "\n")
+    else:
+        copy(os.path.join(full, "LICENSE.TXT"), os.path.join(lic, "llvm-mingw.txt"))
     copy(os.path.join(pay, "python", "LICENSE.txt"), os.path.join(lic, "Python.txt"))
     copy(os.path.join(ROOT, "patches", RUNTIME_PATCH), os.path.join(lic, RUNTIME_PATCH))
     with zipfile.ZipFile(cap_whl) as z:
@@ -231,7 +343,7 @@ def main():
                 with open(os.path.join(lic, "capstone-" + os.path.basename(i)), "wb") as fh:
                     fh.write(z.read(i))
     with open(os.path.join(lic, "SOURCE.txt"), "w", newline="\r\n") as fh:
-        fh.write("Vexx.exe contains the XboxRecomp runtime, parts of which come from xemu and are\n"
+        fh.write("The game program contains the XboxRecomp runtime, parts of which come from xemu and are\n"
                  "under the LGPL 2.1 (see XboxRecomp-NOTICE.txt). Its source:\n"
                  "    https://github.com/sp00nznet/xboxrecomp at commit\n    " + RUNTIME_COMMIT + "\n"
                  "with " + RUNTIME_PATCH + " (in this folder) applied.\n")
@@ -247,18 +359,19 @@ def main():
            or os.path.basename(f).startswith(("recomp_0", "recomp_dispatch", "recomp_funcs"))]
     if bad:
         sys.exit("game files or generated code in the payload: %s" % bad)
+    name = "VexxR36SBuilder.exe" if r36s else "VexxSetup.exe"
     csc = os.path.join(os.environ["WINDIR"], "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe")
-    stub = os.path.join(BUILD, "VexxSetup.exe")
+    stub = os.path.join(BUILD, name)
     run([csc, "/nologo", "/target:winexe", "/platform:x64", "/optimize+", "/out:" + stub,
          "/win32manifest:" + os.path.join(HERE, "VexxSetup.manifest"),
          "/r:System.IO.Compression.dll", "/r:System.IO.Compression.FileSystem.dll",
-         os.path.join(HERE, "VexxSetup.cs")])
+         os.path.join(HERE, "VexxSetup.cs")] + (["/define:R36S", os.path.join(HERE, "VexxR36S.cs")] if r36s else []))
     zpath = os.path.join(BUILD, "payload.zip")
     with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
         for f in files:
             z.write(os.path.join(pay, f), f.replace(os.sep, "/"))
     os.makedirs(DIST, exist_ok=True)
-    out = os.path.join(DIST, "VexxSetup.exe")
+    out = os.path.join(DIST, name)
     with open(out, "wb") as o:
         for part in (stub, zpath):
             with open(part, "rb") as i:

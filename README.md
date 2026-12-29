@@ -157,14 +157,14 @@ cmake --build vexx/build-linux
 
 Needs SDL2, libepoxy, OpenGL ES and OpenSSL development packages.
 
-For the R36S (RK3326, arm64), `r36s/build.sh` cross-compiles in a Docker
-image and lays out a PortMaster folder in `r36s/dist/`. Copy `Vexx.sh` and
-`vexx/` into `ports/`, then copy your own game files into
-`ports/vexx/Vexx/`. Settings are in `ports/vexx/conf/vexx_settings.ini`,
-including `quality=speed` (half resolution, for when the frame rate is low)
-and a `[controls]` section for remapping buttons. Saves go to
-`ports/vexx/saves/` on the card. Hold Select+Start for a second to quit; the
-game writes its saves to the card before it exits.
+**R36S owners need none of this:** `VexxR36SBuilder.exe` builds the port from
+your disc image on a Windows PC and writes it to the SD card. Step by step:
+[r36s/README.md](r36s/README.md).
+
+From a repository, `r36s/build.sh` does the same build in a Docker image and
+lays out a PortMaster folder in `r36s/dist/`. Settings are in
+`ports/vexx/conf/vexx_settings.ini`, saves in `ports/vexx/saves/`, and holding
+Select+Start for a second quits.
 
 Ideas for making it faster on the device are in
 [docs/r36s-optimization.md](docs/r36s-optimization.md). Open problems and where to
@@ -174,12 +174,11 @@ resume are in [docs/status.md](docs/status.md).
 
 Tagging a version (`v0.1.0`) builds a draft release with the R36S
 PortMaster kit: launcher, readmes and the libraries some firmware lacks.
-It never holds game files or the `vexx` program itself, because the
-program is made from code generated from the game. Each player builds that
-part from their own disc; `ports/vexx/BUILD_THE_PROGRAM.txt` in the kit has
-the steps. For Windows, `VexxSetup.exe` is built with
-`installer/build_installer.py` and added to the draft by hand; it holds no
-game code either.
+It never holds game files or the game program, because the program is made
+from code generated from the game. `VexxSetup.exe` (Windows) and
+`VexxR36SBuilder.exe` (R36S) make it on the player's PC from their own disc.
+Both are built with `installer/build_installer.py` and added to the draft by
+hand; they hold no game code either.
 
 ### Widescreen
 

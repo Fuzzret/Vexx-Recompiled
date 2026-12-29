@@ -1,13 +1,11 @@
-The vexx program is not included, because it is made from code generated
-from the game itself. You build it once from your own copy of Vexx:
+This kit does not contain the game: it has to be made from your own disc.
 
-1. On a PC, follow the repository README up to and including
-   "02 disassembly and recompilation.ps1" (or the same Python steps on
-   Linux), pointed at your own default.xbe.
-2. On Linux or WSL with Docker, run r36s/build.sh from the repository.
-   It writes a complete PortMaster folder to r36s/dist/.
-3. Copy r36s/dist/vexx/vexx into this folder (ports/vexx/), next to this
-   file, or copy all of r36s/dist/ over this kit.
-4. Copy the files from your own disc into ports/vexx/Vexx/.
+You do not need this kit. Download VexxR36SBuilder.exe from
+    https://github.com/Fuzzret/Vexx-Recompiled/releases
+put the handheld's SD card in a Windows PC, run it and choose your .iso.
 
-Then start Vexx from the Ports menu. Hold Select+Start for a second to quit.
+Step by step:
+    https://github.com/Fuzzret/Vexx-Recompiled/blob/main/r36s/README.md
+
+Without Windows: run the recompilation step from the repository README, then
+r36s/build.sh, which writes a finished port to r36s/dist/.

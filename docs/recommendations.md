@@ -5,9 +5,9 @@
 1. **Play beta 5 with a real controller on Windows**, start to finish if
    possible: the menu (click both sticks), button remapping and rumble too. None
    of this has met a real pad.
-2. **Try it on the R36S**, or ask for a volunteer. Build with `r36s/build.sh`
-   (needs Docker), play five minutes, keep `ports/vexx/log.txt`, then again with
-   `quality=speed`. The Linux build has only ever been compiled.
+2. **Try it on the R36S**, or ask for a volunteer (issue #14). Build with
+   `VexxR36SBuilder.exe`, play five minutes, keep `ports/vexx/log.txt`, then
+   again with `quality=speed`. It has never run on a device.
 3. **Try `VexxSetup.exe` on another PC**, without developer tools and with a
    real disc dump.
 4. **On a lit 144 Hz display, try the 72 fps cap** (F10) and say whether it is

@@ -32,6 +32,21 @@ Rebuild it after changing anything in `vexx/src`, `tools/optimize_gen.py` or
 `patches/`: the toolkit comes from the pinned commit plus the patch, so edits
 in `xboxrecomp/` count only once the patch is regenerated.
 
+## VexxR36SBuilder.exe
+
+    py -3 installer/build_installer.py --r36s
+
+The same program for the R36S: it builds the handheld's game from the player's
+disc on their PC and writes it to the SD card's `ports` folder. Player
+instructions are in [r36s/README.md](../r36s/README.md). Unattended:
+`VexxR36SBuilder.exe /silent "/iso=D:\vexx.iso" "/dir=E:\ports"`.
+
+It differs from the Windows setup in what it carries: Arm's GCC 10.3 for
+Windows instead of clang (only GCC can keep the guest's registers in the
+processor's, which matters on this chip), the Debian 11 arm64 headers and
+libraries to build against (`r36s_sdk.py`), and the launcher from `r36s/port/`.
+The program needs SDL2, OpenGL ES and glibc 2.29 or newer on the handheld.
+
 ## How it works
 
 | File | Purpose |
@@ -39,6 +54,8 @@ in `xboxrecomp/` count only once the patch is regenerated.
 | `VexxSetup.cs` | The window, unpacking, shortcuts, uninstaller |
 | `recompile.py` | ISO -> game files -> C -> `Vexx.exe`, on the player's PC |
 | `build_installer.py` | Puts the payload together |
+| `VexxR36S.cs` | The R36S builder's window |
+| `r36s_sdk.py` | Downloads and unpacks the R36S compiler and libraries |
 | `vexx_seeds.json` | Function entries the disassembler misses, found by hand (script 02 uses it too) |
 
 The toolkit's runtime and `vexx/src` are compiled in advance with clang; the
