@@ -17,6 +17,7 @@ For the setup window it prints
 Everything else on stdout is for the log.
 """
 import hashlib
+import json
 import math
 import os
 import shutil
@@ -30,12 +31,18 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 TRANSLATOR = os.path.join(HERE, "translator")
 sys.path.insert(0, TRANSLATOR)
 
-# default.xbe of the releases this port is made for. The function seeds, the
-# hand-written overrides and the entry point are addresses in this program, so
-# another release would build and then crash.
-KNOWN_XBE = {
-    "323382d5e3e083a2668ca3dbe078afdd333c32edf932793b73f5799f9eaaae31": "Vexx (Xbox)",
-}
+# default.xbe of the releases this port is made for: name and the folder here
+# that has its copies of the files with addresses in them ("" = this one). The
+# function seeds, the hand-written overrides and the entry point are addresses in
+# the program, so another release would build and then crash.
+def known_releases():
+    known = {"323382d5e3e083a2668ca3dbe078afdd333c32edf932793b73f5799f9eaaae31": ("Vexx (Xbox)", "")}
+    tables = os.path.join(HERE, "releases")
+    for f in os.listdir(tables) if os.path.isdir(tables) else []:
+        with open(os.path.join(tables, f), encoding="utf-8") as fh:
+            r = json.load(fh)
+        known[r["xbe_sha256"]] = (r["name"], f[:-len(".json")])
+    return known
 
 # Rough seconds per stage on a 2020s desktop; only their ratio matters.
 STAGES = [("copy", 12), ("parse", 1), ("disasm", 72), ("func_id", 2), ("abi", 2),
@@ -116,7 +123,7 @@ def safe_component(name):
 
 
 def copy_disc(iso_path, game_dir):
-    """Check the image, then copy its files. Returns their relative paths."""
+    """Check the image, then copy its files. Returns the release's folder."""
     from tools.xiso.xdvdfs import Xiso, XisoError
     text = "Checking the disc image"
     progress("copy", 0, text)
@@ -133,10 +140,12 @@ def copy_disc(iso_path, game_dir):
             raise Problem("There is no game in this disc image. The file may be incomplete.")
         digest = hashlib.sha256(iso.read(xbe)).hexdigest()
         print("default.xbe %d bytes, sha256 %s" % (xbe.size, digest))
-        if digest not in KNOWN_XBE:
+        known = known_releases()
+        if digest not in known:
             raise Problem("This disc image is not the Vexx release this port was made for. "
                           "It may be another game, another region, or a modified copy.\n\n"
                           "default.xbe: %s" % digest)
+        print("release: %s" % known[digest][0])
         files = []
         for d, e in iso.walk():
             parts = (d.split("/") if d else []) + [e.name]
@@ -167,6 +176,7 @@ def copy_disc(iso_path, game_dir):
             done += e.size
         progress("copy", 1, "Copying the game files")
         print("copied %d files, %d bytes" % (len(files), total))
+        return known[digest][1]
 
 
 def memory_gb():
@@ -190,7 +200,7 @@ def cc(args, r36s):
     return subprocess.run(head + args, cwd=HERE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 
 
-def build(dest, r36s):
+def build(dest, r36s, release):
     gen = os.path.join(HERE, "gen_opt")
     sources = sorted((f for f in os.listdir(gen) if f.endswith(".c")),
                      key=lambda f: -os.path.getsize(os.path.join(gen, f)))
@@ -221,7 +231,11 @@ def build(dest, r36s):
     progress("link", 0, text)
     rt = sorted(os.listdir(os.path.join(HERE, "runtime")))
     lines = ["obj/" + f[:-2] + ".o" for f in sources]
-    lines += ["runtime/" + f for f in rt if f.endswith((".o", ".obj"))]
+    # A release's own objects stand in for those of the same name.
+    own = os.path.join(release, "runtime")
+    mine = os.listdir(os.path.join(HERE, own)) if release else []
+    lines += [(own.replace(os.sep, "/") if f in mine else "runtime") + "/" + f
+              for f in rt if f.endswith((".o", ".obj"))]
     lines += ["-Wl,--start-group"] + ["runtime/" + f for f in rt if f.endswith(".a")]
     lines += ["-Wl,--end-group"] + ["-l" + l for l in (R36S_LIBS if r36s else SYSLIBS)]
     with open(os.path.join(HERE, "link.rsp"), "w", encoding="utf-8") as fh:
@@ -259,13 +273,14 @@ def main():
     if r36s:
         ports, dest = dest, os.path.join(dest, "vexx")
     game = os.path.join(dest, "Vexx")
-    copy_disc(iso, game)
+    release = copy_disc(iso, game)
+    files = os.path.join(HERE, release)
 
     # The tools name their output after the folder they run in.
     work = os.path.join(TRANSLATOR, "game")
     os.makedirs(work, exist_ok=True)
     shutil.copyfile(os.path.join(game, "default.xbe"), os.path.join(work, "default.xbe"))
-    shutil.copyfile(os.path.join(HERE, "vexx_seeds.json"), os.path.join(work, "vexx_seeds.json"))
+    shutil.copyfile(os.path.join(files, "vexx_seeds.json"), os.path.join(work, "vexx_seeds.json"))
     xbe = "game/default.xbe"
     text = "Translating the game's code (takes a few minutes)"
     run_stage("parse", text, ["-m", "tools.xbe_parser", xbe, "--json", "game/analysis.json"], TRANSLATOR)
@@ -275,9 +290,9 @@ def main():
     run_stage("abi", text, ["-m", "tools.abi_analysis", xbe], TRANSLATOR)
     run_stage("recomp", text, ["-m", "tools.recomp", xbe, "--all", "--split", "250",
                                "--gen-dir", os.path.join(HERE, "gen"),
-                               "--exclude-manual", os.path.join(HERE, "recomp_manual.c")], TRANSLATOR)
-    run_stage("optimise", text, [os.path.join(HERE, "optimize_gen.py"), "gen", "gen_opt"], HERE)
-    build(dest, r36s)
+                               "--exclude-manual", os.path.join(files, "recomp_manual.c")], TRANSLATOR)
+    run_stage("optimise", text, [os.path.join(files, "optimize_gen.py"), "gen", "gen_opt"], HERE)
+    build(dest, r36s, release)
     if r36s:
         put(os.path.join(HERE, "port", "Vexx.sh"), os.path.join(ports, "Vexx.sh"))
         put(os.path.join(HERE, "port", "README.md"), os.path.join(dest, "README.md"))

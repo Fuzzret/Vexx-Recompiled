@@ -3,25 +3,33 @@
 Notes from the graphics and performance work on the Windows build
 (December 2026). Test machine: ThinkPad with an NVS 5400M, 8 logical CPUs.
 
-## Resume here (2026-12-28)
+## Resume here (2026-12-29)
 
-v0.1.0-beta.5 is out, made from `main`. No pull request is open. What was done
-and how it was checked: [overnight-2026-12-27.md](overnight-2026-12-27.md).
+v0.1.0-beta.7 is out, tagged on the `europe-release` branch, whose pull request
+is to be merged. What was done overnight on 2026-12-27 and how it was checked: [overnight-2026-12-27.md](overnight-2026-12-27.md).
 
 Since then (2026-12-29): `VexxR36SBuilder.exe` (`installer/build_installer.py
 --r36s`) builds the R36S port on a Windows PC from a disc image. Run on the
 test PC: 157 s, and the program it makes asks only for SDL2, OpenGL ES and
 glibc 2.29. That program has not been run, in an emulator or on a device. The
 program is now `vexx.aarch64`: as `vexx` it was the same name as the `Vexx/`
-folder on the card's file system. Issue #14 has a tester. A European disc image
-is coming, to add a second release.
+folder on the card's file system. Issue #14 has a tester.
+
+The European Xbox release builds with both builders (in v0.1.0-beta.7). All 65
+levels load on Windows; the German cutscene videos open, their sound has not
+been listened to.
+Its addresses are in `installer/releases/eu.json`; a new address used in
+`recomp_manual.c`, `main.c` or `optimize_gen.py` must be added there, or the
+installer build stops. The European game asks the console for its language and
+its scripts pick the cutscene by it, so `language=` now sets that too
+(`xbox_SetLanguage`).
 
 In this order:
 
-1. Play beta 5 with a real controller, from start to finish if possible. After
+1. Play beta 7 with a real controller, from start to finish if possible. After
    any trouble: F10, "Make a bug report file".
-2. Issue #9 (German): close it when the reporter says the text is right, or fix
-   what they list.
+2. Issue #9 (German): the reporter was asked to try beta 7's German cutscenes.
+   Close it when they say it is right, or fix what they list.
 3. Fix what playing turns up, worst first.
 4. Then the work in [recommendations.md](recommendations.md).
 
@@ -31,8 +39,6 @@ Not known yet:
   matters only after thousands of loads (see "Known limit" below).
 - Whether the endless loading screen was the cause of the freezes reported on
   2026-12-21.
-- Whether the release workflow now skips its second draft: tested only with a
-  stand-in. Look at the drafts after the next release.
 
 ## Earlier: the flicker
 

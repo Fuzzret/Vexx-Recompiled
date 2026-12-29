@@ -11,11 +11,11 @@ run slowly or not start. If you try it, please report how it goes (see
 ## What you need
 
 - A Windows 10 or 11 PC (64-bit) with 2 GB free.
-- Your own Vexx disc image (`.iso`). Only one release of the game is supported
-  so far; the builder tells you if yours is a different one.
+- Your own Vexx Xbox disc image (`.iso`), North American or European. The
+  builder tells you if yours is something else.
 - An R36S, or a similar handheld, with firmware that has **PortMaster**
   (ArkOS and dArkOS do).
-- The handheld's SD card, with 2 GB free, and a card reader.
+- The handheld's SD card, with 3 GB free, and a card reader.
 
 ## Steps
 
@@ -32,7 +32,7 @@ run slowly or not start. If you try it, please report how it goes (see
 5. **The card's ports folder:** the builder usually finds it. If the box is
    empty, press Change and choose the `ports` folder on the card.
 6. Press **Build**. It takes about three minutes on a fast PC and longer on a
-   slow one, plus the time to copy 1.6 GB to the card.
+   slow one, plus the time to copy 1.6 GB (European disc: 2.4 GB) to the card.
 7. When it says Done, eject the card safely, put it back in the handheld and
    start **Vexx** from the Ports menu. If it is not listed, restart the
    handheld.
@@ -58,7 +58,7 @@ appears after the game has run once.
 |---|---|
 | `quality=speed` | Lower resolution, faster. `balanced` is the default, `quality` is sharper |
 | `aspect=4:3` | Or `16:9`, or `stretch` |
-| `language=english` | Or `french`, `german`, `spanish`, `italian` (text and menus; videos stay English) |
+| `language=english` | Or `french`, `german`, `spanish`, `italian` (text and menus; cutscenes too with the European disc) |
 | `remap=a=b,b=a` | Swap buttons |
 | `invert=right_y` | Flip a stick direction |
 

@@ -4,6 +4,11 @@ A static recompilation port of the original Xbox game **Vexx** (Acclaim, 2003), 
 
 > **No game assets or binaries are included.** You must supply your own legally obtained copy of the game (`default.xbe` and data files).
 
+Two releases are supported: the North American and the European Xbox disc.
+`VexxSetup.exe` and `VexxR36SBuilder.exe` tell them apart themselves. The
+European one has French, German, Spanish and Italian cutscenes, which follow the
+language setting. The PlayStation 2 and GameCube versions will not work.
+
 ## Layout
 
 | Path | Purpose |
@@ -32,6 +37,10 @@ Install, and it builds the game on your PC. See
    git checkout e71693bb389e604cefd2f39dc35cc18b1a8ff5c2
    git apply ../patches/xboxrecomp-local-changes.patch
    ```
+The numbered scripts build the North American release only. The sources hold its
+addresses; `installer/retarget.py` rewrites them for another release from the
+table in `installer/releases/`.
+
 3. Put your game files in `xboxrecomp/game_files/` (`default.xbe`, `supertree*.tre`, `data/`).
 4. Run `02 disassembly and recompilation.ps1` (a few minutes; it takes the
    v0.16 translator from the clone's history into `translator-v0.16/`), then `03 build the exe.ps1`, then `04 run the game.ps1`.
@@ -99,7 +108,7 @@ remap=a=b,b=a
 invert=right_y
 
 ; language of the text and menus: english, french, german, spanish or italian.
-; Read at start. Videos keep their English sound.
+; Read at start. Cutscenes follow it with the European disc only.
 [game]
 language=english
 ; while another window is in front: play, mute or pause
