@@ -887,12 +887,17 @@ void sub_00120850_enter(void)
  * routine copies the "American" entry of its language table (0x002434A8) into
  * the current language. Put another entry there before it runs, and the game
  * loads its text from that language's folder on the disc. VEXX_LANGUAGE is set
- * from [game] language= in the ini. Called before the entry point. */
+ * from [game] language= in the ini. Called before the entry point.
+ *
+ * The European game does the same for its text, and also asks the console:
+ * its scripts choose each cutscene's language by the answer. So the console
+ * says the same language. */
+extern void xbox_SetLanguage(unsigned language);
 void vexx_language_apply(void)
 {
-    static const struct { const char *name; uint32_t entry; } k[] = {
-        { "french", 0x002434B0u }, { "german", 0x002434B4u },
-        { "spanish", 0x002434BCu }, { "italian", 0x002434C0u },
+    static const struct { const char *name; uint32_t entry; unsigned id; } k[] = {
+        { "french", 0x002434B0u, 4 }, { "german", 0x002434B4u, 3 },
+        { "spanish", 0x002434BCu, 5 }, { "italian", 0x002434C0u, 6 },
     };
     static const uint32_t american[] = { 0x002434A8u, 0x0021D8D0u, 0x0021D8D4u };
     const char *e = getenv("VEXX_LANGUAGE");
@@ -907,6 +912,7 @@ void vexx_language_apply(void)
         if (strcmp(lang, k[i].name)) continue;
         name = vexx_guest_rd32(k[i].entry);
         for (j = 0; j < 3; j++) vexx_guest_wr32(american[j], name);
+        xbox_SetLanguage(k[i].id);
         printf("Language: %s\n", lang);
     }
 }

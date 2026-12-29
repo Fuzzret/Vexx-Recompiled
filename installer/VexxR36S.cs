@@ -16,7 +16,7 @@ static class R36S
 {
     public const string Title = "Vexx for R36S";
     const long TempNeeded = 2L << 30;       // tools, translated code, objects
-    const long CardNeeded = 2L << 30;       // the game's files and the program
+    const long CardNeeded = 3L << 30;       // the game's files and the program
 
     public static int Run(string iso, string dir, bool silent)
     {

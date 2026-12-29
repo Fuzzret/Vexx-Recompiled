@@ -43,7 +43,7 @@ static class Program
     const string ManifestHead = "Vexx Recompiled: files to remove when uninstalling";
     const string RegKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\VexxRecompiled";
     const string Marker = "VEXXPAY1";
-    const long SpaceNeeded = 3L << 30;
+    const long SpaceNeeded = 4L << 30;
     public static readonly string Self = Assembly.GetExecutingAssembly().Location;
 #if R36S
     public static readonly string LogPath = Path.Combine(Path.GetTempPath(), "VexxR36SBuilder.log");
@@ -187,7 +187,7 @@ static class Program
             long free = new DriveInfo(Path.GetPathRoot(dir)).AvailableFreeSpace;
             if (free < SpaceNeeded)
                 throw new SetupError("There is not enough free space on " + Path.GetPathRoot(dir)
-                    + " Setup needs 3 GB; the installed game takes about 1.7 GB.");
+                    + " Setup needs 4 GB; the installed game takes about 1.7 to 2.5 GB.");
         }
         catch (ArgumentException) { }      // a network folder: no drive to ask
     }

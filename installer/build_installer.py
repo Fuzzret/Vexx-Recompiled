@@ -19,6 +19,9 @@ Payload:
                     to work with (v0.16.0 + patches/xboxrecomp-translator-v0.16.patch)
     runtime/        toolkit runtime + vexx/src, compiled, no game code
     recompile.py, optimize_gen.py, recomp_manual.c, vexx_seeds.json, licenses/
+    releases/       address tables of the other releases, one .json each, and
+    <release>/      the same files and objects again, rewritten with them
+                    (retarget.py)
 
 The R36S builder is the same program with another toolchain (Arm's GCC, which
 builds for the handheld), a sysroot/ with the arm64 libraries to link against
@@ -36,6 +39,7 @@ import urllib.request
 import zipfile
 
 import r36s_sdk
+import retarget
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -44,6 +48,8 @@ BUILD = os.path.join(HERE, "build")
 DIST = os.path.join(HERE, "dist")
 TOOLKIT = os.path.join(ROOT, "xboxrecomp")
 
+# Releases besides the North American one: installer/releases/<name>.json.
+RELEASES = ("eu",)
 RUNTIME_COMMIT = "e71693bb389e604cefd2f39dc35cc18b1a8ff5c2"     # v0.19.0, as in README.md
 RUNTIME_PATCH = "xboxrecomp-local-changes.patch"
 # The v0.19 translator's output differs in every file and is untested with
@@ -137,6 +143,21 @@ def llvm_toolchain():
     return full
 
 
+def release_runtimes(pay, proj, obj, objects):
+    """The files with addresses in them, rewritten and compiled once per
+    release, into <release>/runtime/."""
+    for r in RELEASES:
+        table = os.path.join(HERE, "releases", r + ".json")
+        for f in objects:
+            src = f.rsplit(".", 1)[0]
+            retarget.convert(table, os.path.join(ROOT, "vexx", "src", src), os.path.join(proj, "src", src))
+        run(["cmake", "--build", obj, "--target", "vexx_glue"])
+        for d, _, files in os.walk(obj):
+            for f in files:
+                if f in objects and "vexx_glue.dir" in d:
+                    copy(os.path.join(d, f), os.path.join(pay, r, "runtime", f))
+
+
 def windows_runtime(pay, proj, obj, full, clang):
     run(["cmake", "-S", proj, "-B", obj, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
          "-DCMAKE_C_COMPILER=" + clang])
@@ -149,6 +170,7 @@ def windows_runtime(pay, proj, obj, full, clang):
     want = ["lib%s.a" % l for l in RUNTIME_LIBS] + ["main.c.obj", "recomp_manual.c.obj", "nv2a_d3d11_backend.c.obj"]
     for f in want:
         copy(found[f], os.path.join(pay, "runtime", f))
+    release_runtimes(pay, proj, obj, ["main.c.obj", "recomp_manual.c.obj"])
     rc = os.path.join(BUILD, "vexx.rc")
     with open(rc, "w") as fh:
         fh.write('1 24 "Vexx.manifest"\n')
@@ -214,6 +236,7 @@ def r36s_runtime(pay, proj, obj, gcc, sysroot):
     want = ["lib%s.a" % l for l in libs] + ["main_posix.c.o", "recomp_manual.c.o", "nv2a_gles_backend.c.o"]
     for f in want:
         copy(found[f], os.path.join(pay, "runtime", f))
+    release_runtimes(pay, proj, obj, ["main_posix.c.o", "recomp_manual.c.o"])
 
 
 def r36s_payload(pay, rt, gcc, sysroot):
@@ -352,6 +375,13 @@ def main():
         copy(os.path.join(HERE, f), os.path.join(pay, f))
     copy(os.path.join(ROOT, "tools", "optimize_gen.py"), os.path.join(pay, "optimize_gen.py"))
     copy(os.path.join(ROOT, "vexx", "src", "recomp_manual.c"), os.path.join(pay, "recomp_manual.c"))
+
+    for r in RELEASES:
+        table = os.path.join(HERE, "releases", r + ".json")
+        copy(table, os.path.join(pay, "releases", r + ".json"))
+        for src in (("installer", "vexx_seeds.json"), ("tools", "optimize_gen.py"),
+                    ("vexx", "src", "recomp_manual.c")):
+            retarget.convert(table, os.path.join(ROOT, *src), os.path.join(pay, r, src[-1]))
 
     print("setup program")
     files = sorted(os.path.relpath(os.path.join(d, f), pay) for d, _, fs in os.walk(pay) for f in fs)

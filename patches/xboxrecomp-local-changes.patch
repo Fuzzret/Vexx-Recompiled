@@ -1537,10 +1537,37 @@ index 79a2715..377ad3d 100644
  
  /* A guest backtrace, printed where the guest is standing.
 diff --git a/src/kernel/kernel_xbox.c b/src/kernel/kernel_xbox.c
-index c2aece7..b78d86b 100644
+index c2aece7..ada146e 100644
 --- a/src/kernel/kernel_xbox.c
 +++ b/src/kernel/kernel_xbox.c
-@@ -244,9 +244,13 @@ NTSTATUS __stdcall xbox_ExQueryNonVolatileSetting(
+@@ -213,6 +213,15 @@ static void tz_init(void)
+ #endif
+ }
+ 
++/* The console's language, as XGetLanguage reports it (1 English, 3 German,
++ * 4 French, 5 Spanish, 6 Italian ...). A title that has several picks by it. */
++static ULONG s_language = 1;
++
++void xbox_SetLanguage(unsigned language)
++{
++    s_language = language;
++}
++
+ NTSTATUS __stdcall xbox_ExQueryNonVolatileSetting(
+     ULONG ValueIndex, PULONG Type, PVOID Value, ULONG ValueLength, PULONG ResultLength)
+ {
+@@ -225,9 +234,8 @@ NTSTATUS __stdcall xbox_ExQueryNonVolatileSetting(
+ 
+     switch (ValueIndex) {
+     case XC_LANGUAGE:
+-        /* English = 1 */
+         if (ValueLength >= sizeof(ULONG)) {
+-            *(PULONG)Value = 1;
++            *(PULONG)Value = s_language;
+             if (Type) *Type = 4; /* REG_DWORD */
+             if (ResultLength) *ResultLength = sizeof(ULONG);
+         }
+@@ -244,9 +252,13 @@ NTSTATUS __stdcall xbox_ExQueryNonVolatileSetting(
  
      case XC_AUDIO:
          /* Stereo PCM matches the two-channel host output. 1 means mono;
@@ -1556,6 +1583,15 @@ index c2aece7..b78d86b 100644
              if (Type) *Type = 4; /* REG_DWORD */
              if (ResultLength) *ResultLength = sizeof(ULONG);
          }
+@@ -326,7 +338,7 @@ NTSTATUS __stdcall xbox_ExQueryNonVolatileSetting(
+         memcpy(blk + 0x1C, &s_tz.dlt_date, 4);
+         memcpy(blk + 0x28, &s_tz.std_bias, 4);
+         memcpy(blk + 0x2C, &s_tz.dlt_bias, 4);
+-        { ULONG v = 1; memcpy(blk + 0x30, &v, 4); }                       /* English */
++        memcpy(blk + 0x30, &s_language, 4);
+         { ULONG v = video_flags(); memcpy(blk + 0x34, &v, 4); }
+         /* 0x58 is MiscFlags (0); DvdRegion is the last field, at 0x5C. */
+         { ULONG v = 1; memcpy(blk + 0x5C, &v, 4); }                       /* DVD region 1 */
 diff --git a/src/kernel/nv2a_backend.h b/src/kernel/nv2a_backend.h
 index 87788ed..d11eacc 100644
 --- a/src/kernel/nv2a_backend.h
