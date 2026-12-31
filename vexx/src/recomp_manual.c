@@ -789,11 +789,29 @@ static int level_state_now(uint32_t game)
  * played for VEXX_TOUR_SECS (default 12) once it is running, then the next is
  * asked for as the F10 menu would. One "[TOUR]" line per level says how long
  * the load took and the frame rate; tools/level_tour.py reads them. Start in a
- * level (VEXX_BOOT_LEVEL), because the front end is not one. */
+ * level (VEXX_BOOT_LEVEL, Windows) or start a game by hand: the front end is
+ * not one. */
 #ifdef _WIN32
-#include <stdlib.h>
 #include <windows.h>
 extern volatile LONG vexx_flip_count;
+static double tour_ms(void)
+{
+    static LARGE_INTEGER hz;
+    LARGE_INTEGER c;
+    if (!hz.QuadPart) QueryPerformanceFrequency(&hz);
+    QueryPerformanceCounter(&c);
+    return (double)c.QuadPart * 1000.0 / (double)hz.QuadPart;
+}
+#else
+#include <time.h>
+extern volatile long vexx_flip_count;
+static double tour_ms(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000.0 + t.tv_nsec / 1e6;
+}
+#endif
 
 static void tour_step(void)
 {
@@ -801,13 +819,10 @@ static void tour_step(void)
     static int off;
     static unsigned secs;
     static char now[160] = "(boot)";
-    static ULONGLONG asked, running;
-    static LONG flips;
-    static LARGE_INTEGER hz, last;
-    static double worst;
+    static double asked, running, last, worst;
+    static long flips;
     static int slow;
-    LARGE_INTEGER c;
-    ULONGLONG t = GetTickCount64();
+    double t = tour_ms();
     char line[160];
 
     if (off) return;
@@ -821,25 +836,22 @@ static void tour_step(void)
     if (!running) {
         running = t;
         flips = vexx_flip_count;
-        QueryPerformanceFrequency(&hz);
-        QueryPerformanceCounter(&last);
+        last = t;
         worst = 0;
         slow = 0;
         fprintf(stderr, "[TOUR] running %s after %.1f s\n", now, (t - asked) / 1000.0);
         fflush(stderr);
     }
     {   /* time between two game updates */
-        double ms;
-        QueryPerformanceCounter(&c);
-        ms = (double)(c.QuadPart - last.QuadPart) * 1000.0 / (double)hz.QuadPart;
-        last = c;
+        double ms = t - last;
+        last = t;
         if (ms > worst) worst = ms;
         if (ms > 25.0) slow++;
         if (ms > 50.0) fprintf(stderr, "[TOUR] frame of %.0f ms, %.1f s in\n", ms, (t - running) / 1000.0);
     }
-    if (t - running < secs * 1000ull) return;
+    if (t - running < secs * 1000.0) return;
     fprintf(stderr, "[TOUR] done %s: %.1f fps over %.1f s, worst %.0f ms, %d over 25 ms\n", now,
-            (vexx_flip_count - flips) * 1000.0 / (double)(t - running), (t - running) / 1000.0, worst, slow);
+            (vexx_flip_count - flips) * 1000.0 / (t - running), (t - running) / 1000.0, worst, slow);
     do {
         if (!fgets(line, sizeof line, list)) {
             fprintf(stderr, "[TOUR] finished\n");
@@ -855,9 +867,6 @@ static void tour_step(void)
     vexx_level_request(line);
     fflush(stderr);
 }
-#else
-static void tour_step(void) { }
-#endif
 
 void sub_00120850_enter(void)
 {

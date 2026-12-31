@@ -14,7 +14,7 @@ message, install, and start with software rendering; and, after beta 8, on a
 bare Arch root (glibc 2.44, SDL2 through `sdl2-compat` on SDL3): install,
 update, menus with software rendering. Keys sent through a virtual X server
 move and choose in the game's menus and the settings menu. Not checked: a real
-Linux desktop or Steam Deck, a real pad or keyboard, sound by ear, anything past the first level. The first level
+Linux desktop or Steam Deck, a real pad or keyboard, sound by ear, playing past the first level. The first level
 runs at 60 to 67 frames a second there on an RTX 3080 (most of the CPU time is
 WSL's graphics driver); not measured on real Linux.
 
@@ -29,6 +29,13 @@ new install, title to first level with the settings menu, and an update of a
 beta 8 install through a local copy of the release list, which kept the save
 and the settings. `aspect=16:9` on Linux keeps the title, menus, cutscenes, HUD
 and pause screen in shape.
+
+Also after beta 8: level select in the settings menu, silence while another
+window has the focus (`background=play` keeps the sound), and the window class
+and mixer name set so the desktop recognises the game. `VEXX_TOUR` now works on
+Linux: all 65 levels loaded and drew in one run under a virtual X server, 8 s
+each with no input, with no crash; start a new game first, there is no
+`VEXX_BOOT_LEVEL` there.
 
 Fixed on the way: no controller reached the game on Linux or the R36S (issue
 #14), x86-64 crashed at start, and saving said the disk was full.

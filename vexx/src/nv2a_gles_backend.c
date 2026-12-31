@@ -2632,6 +2632,8 @@ static int be_draw_program(const Nv2aSurface *s, const Nv2aProgramBatch *pb)
 
 #if defined(_WIN32)
 volatile LONG vexx_flip_count;           /* main.c's stall reporter */
+#else
+volatile long vexx_flip_count;           /* the level tour's frame rates */
 #endif
 
 static void be_flip(void)
@@ -2640,6 +2642,8 @@ static void be_flip(void)
 
 #if defined(_WIN32)
     InterlockedIncrement(&vexx_flip_count);
+#else
+    vexx_flip_count++;                   /* this thread only */
 #endif
     if (!s_ready) return;
     pump();
