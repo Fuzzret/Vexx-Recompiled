@@ -188,8 +188,23 @@ static void log_system(void)
     FILE *f;
     size_t i;
 
+    /* The installer leaves the version beside the program. */
+    snprintf(line, sizeof line, "%s/VERSION", s_exe_dir);
+    f = fopen(line, "r");
+    if (f) {
+        if (fgets(line, sizeof line, f))
+            printf("[SYS] Vexx - Recompiled %.*s\n", (int)strcspn(line, "\r\n"), line);
+        fclose(f);
+    }
     if (uname(&u) == 0)
         printf("[SYS] %s %s %s\n", u.sysname, u.release, u.machine);
+    f = fopen("/etc/os-release", "r");
+    if (f) {
+        while (fgets(line, sizeof line, f))
+            if (!strncmp(line, "PRETTY_NAME=", 12))
+                printf("[SYS] %.*s\n", (int)strcspn(line + 12, "\r\n"), line + 12);
+        fclose(f);
+    }
     f = fopen("/proc/meminfo", "r");
     if (f) {
         while (fgets(line, sizeof line, f)) {
