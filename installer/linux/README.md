@@ -3,10 +3,10 @@
 `VexxSetup-Linux.run` builds the game on your own PC from your own disc image.
 It needs no root and no development packages.
 
-**This is new.** The game starts, reads a controller, starts a new game and
-saves on the one Linux system it has been tried on (Fedora under Windows'
-WSL). It has not been played through, or tried on a Steam Deck or a real Linux
-desktop. Please report what happens.
+**This is new.** Under Windows' WSL (Fedora) the game starts, reads a
+controller, starts a new game, saves and loads; on a bare Debian 11 system it
+installs and starts. It has not been played through, or tried on a Steam Deck
+or a real Linux desktop. Please report what happens.
 
 ## What you need
 

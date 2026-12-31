@@ -9,7 +9,8 @@ Notes from the graphics and performance work on the Windows build
 [installer/linux/README.md](../installer/linux/README.md)). Checked on one
 system, Fedora 44 under WSL 2 with a virtual controller: install, update from
 an installed copy, title screen, new game into the first level, save, load, quit
-with Back+Start. Not checked: a real Linux desktop or Steam Deck, a real pad,
+with Back+Start; on a bare Debian 11 root (glibc 2.31): the missing-library
+message, install, and start with software rendering. Not checked: a real Linux desktop or Steam Deck, a real pad,
 the keyboard, sound by ear, anything past the first level. Frame rate has not
 been measured properly; video and gameplay ran below their Windows rates while
 the PC was busy with other work.
