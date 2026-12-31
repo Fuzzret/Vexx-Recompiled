@@ -201,8 +201,10 @@ static void log_system(void)
     f = fopen("/etc/os-release", "r");
     if (f) {
         while (fgets(line, sizeof line, f))
-            if (!strncmp(line, "PRETTY_NAME=", 12))
-                printf("[SYS] %.*s\n", (int)strcspn(line + 12, "\r\n"), line + 12);
+            if (!strncmp(line, "PRETTY_NAME=", 12)) {
+                const char *name = line + 12 + (line[12] == '"');
+                printf("[SYS] %.*s\n", (int)strcspn(name, "\"\r\n"), name);
+            }
         fclose(f);
     }
     f = fopen("/proc/meminfo", "r");
