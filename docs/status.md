@@ -3,10 +3,23 @@
 Notes from the graphics and performance work on the Windows build
 (December 2026). Test machine: ThinkPad with an NVS 5400M, 8 logical CPUs.
 
+## Linux (2026-12-31)
+
+`installer/build_linux.py` makes `VexxSetup-Linux.run` (see
+[installer/linux/README.md](../installer/linux/README.md)). Checked on one
+system, Fedora 44 under WSL 2 with a virtual controller: install, update from
+an installed copy, title screen, new game into the first level, save, load, quit
+with Back+Start. Not checked: a real Linux desktop or Steam Deck, a real pad,
+the keyboard, sound by ear, anything past the first level. Frame rate has not
+been measured properly; video and gameplay ran below their Windows rates while
+the PC was busy with other work.
+
+Fixed on the way: no controller reached the game on Linux or the R36S (issue
+#14), x86-64 crashed at start, and saving said the disk was full.
+
 ## Resume here (2026-12-29)
 
-v0.1.0-beta.7 is out, tagged on the `europe-release` branch, whose pull request
-is to be merged. What was done overnight on 2026-12-27 and how it was checked: [overnight-2026-12-27.md](overnight-2026-12-27.md).
+v0.1.0-beta.7 is out, tagged on the `europe-release` branch, merged to `main`. What was done overnight on 2026-12-27 and how it was checked: [overnight-2026-12-27.md](overnight-2026-12-27.md).
 
 Since then (2026-12-29): `VexxR36SBuilder.exe` (`installer/build_installer.py
 --r36s`) builds the R36S port on a Windows PC from a disc image. Run on the

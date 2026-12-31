@@ -1,5 +1,7 @@
 # VexxSetup.exe
 
+(For Linux and the Steam Deck, see [linux/README.md](linux/README.md).)
+
 A Windows installer for which the player needs only their own Vexx disc image
 (`.iso`). It contains no game files and no code made from the game: it carries
 the tools, and builds the game on the player's PC.
