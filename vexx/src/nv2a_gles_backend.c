@@ -107,6 +107,11 @@ typedef struct {
 
 /* Handheld defaults: native 640x480, fullscreen. A desktop can raise the
  * scale in the ini. */
+/* Never faster than this: at some hundreds of frames a second (VSync off or
+ * not there) the game often stayed black after the title screen. 144, 240
+ * and 360 passed; above 400 nearly every run failed. */
+#define FPS_CEILING 240
+
 static Settings s_set = { 1, QUAL_BALANCED, FILT_BILINEAR, 1, 0, 1, 2, ASPECT_4_3 };
 static char     s_ini[PATH_MAX + 32];
 static char     s_pad_remap[256];        /* [controls] remap, "a=b, b=a" */
@@ -1695,8 +1700,8 @@ static void frame_cap(void)
 {
     static double next;
     double now, period;
-    if (s_set.fps_cap <= 0) return;
-    period = 1000.0 / s_set.fps_cap;
+    period = 1000.0 / (s_set.fps_cap > 0 && s_set.fps_cap < FPS_CEILING ? s_set.fps_cap
+                                                                        : FPS_CEILING);
     now = now_ms();
     if (!next || now - next > period * 4) {    /* far too late: do not wait on top of it */
         next = now;

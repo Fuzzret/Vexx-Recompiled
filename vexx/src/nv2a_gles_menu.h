@@ -96,7 +96,7 @@ static void menu_label(int item, char *name, char *value, size_t n)
                      snprintf(value, n, "%s", s_set.vsync ? "on" : "off"); break;
     case M_CAP:      snprintf(name, n, "Frame rate cap");
                      if (s_set.fps_cap) snprintf(value, n, "%d", s_set.fps_cap);
-                     else snprintf(value, n, "none");
+                     else snprintf(value, n, "%d max", FPS_CEILING);
                      break;
     case M_FULLSCREEN: snprintf(name, n, "Fullscreen");
                      snprintf(value, n, "%s", !menu_has_windows() ? "always"

@@ -108,6 +108,13 @@ follows it now; `tests/nv2a_pb_walk` covers both ways and the ring wrap.
   gate, then 0 in a sweep of 104 levels. Not yet tried over hours of play.
 - **A freeze with VSync off**, cause unknown, and one crash in the game's
   sound code in the same mode. Keep `vsync=1`.
+- **Black screen after the title at very high frame rates** (Linux, found
+  2026-12-31 under a virtual X server, which has no VSync): pressing Start left
+  the screen black, the game flipping 500 to 900 times a second, in 10 of 11
+  runs above about 400 fps; 8 of 8 at 144 to 360 passed. The cause is not
+  known. The OpenGL ES renderer now never goes above 240 fps. It may be the
+  VSync-off freeze above; the Windows renderer has no such ceiling (its default
+  cap is 60).
 - **Not modelled:** dot-product texture modes and cube maps (sampled as 2D);
   no level uses either in the first seconds after loading. Bump-env, shadow
   maps and the game's own mip levels are done.

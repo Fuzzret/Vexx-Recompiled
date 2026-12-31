@@ -78,6 +78,9 @@ quality and resolution, aspect ratio, texture filtering, VSync, frame rate cap,
 fullscreen, sound volume, language and quit. The D-pad or left stick chooses
 and changes, B goes back. The game gets no input while it is open.
 
+The frame rate never goes above 240: much faster, the game can stay black after
+the title screen.
+
 The same settings are in `vexx_settings.ini`. `quality` is `speed`, `balanced`
 or `quality`; `resolution_scale` 1 to 4; `aspect` `4:3`, `16:9` or `stretch`;
 `[game] language=` English, French, German, Spanish or Italian. Keys are
