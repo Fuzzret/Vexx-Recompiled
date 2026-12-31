@@ -292,9 +292,13 @@ def build(dest, r36s, release):
 def put(src, dst):
     """Copy a file into place, all or nothing: dst may be on another drive."""
     os.makedirs(os.path.dirname(dst), exist_ok=True)
-    shutil.copyfile(src, dst + ".part")
-    shutil.copymode(src, dst + ".part")     # Linux: a program stays one
-    os.replace(dst + ".part", dst)
+    try:
+        shutil.copyfile(src, dst + ".part")
+        shutil.copymode(src, dst + ".part")     # Linux: a program stays one
+        os.replace(dst + ".part", dst)
+    finally:
+        if os.path.exists(dst + ".part"):       # disk full, or in use
+            os.remove(dst + ".part")
 
 
 def main():
