@@ -40,6 +40,10 @@ attacking also had no crash. Two things about such sweeps: a player who runs
 out of lives leaves every later level on "Game Over" (run them in groups of
 about 12), and a script's late Start presses pause the first level.
 
+Also checked on the branch: the Windows installer built from it installs and
+plays with both discs (new game, level select), and its beta 9 Linux installer
+with the European one.
+
 Seen once, not explained: in `lighthouse`, while falling into the canyon, a
 flat pale shape behind the HUD with straight, jagged edges, like a gap in the
 scenery. Not compared with Windows or an Xbox.
