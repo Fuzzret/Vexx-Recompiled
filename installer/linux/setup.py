@@ -215,6 +215,10 @@ if command -v python3 >/dev/null 2>&1; then
 fi
 export VEXX_GAME_DIR="$here/Vexx" VEXX_CONFIG_DIR="$here"
 export RECOMP_SAVE_DIR="$here/saves" VEXX_SYSTEM_DIR="$here/system"
+# So the desktop knows the window belongs to the menu entry, and the volume
+# mixer calls it by its name.
+export SDL_VIDEO_X11_WMCLASS=vexx-recompiled SDL_VIDEO_WAYLAND_WMCLASS=vexx-recompiled
+export SDL_AUDIO_DEVICE_APP_NAME=Vexx SDL_APP_NAME=Vexx
 cd "$here" && exec ./vexx-game "$@"
 """
 
@@ -288,8 +292,8 @@ def finish(dest, shortcuts):
         command = ("/bin/sh " if "%" in launcher else "") + exec_quote(launcher)
         write(os.path.join(apps, APP + ".desktop"),
               "[Desktop Entry]\nType=Application\nName=Vexx\nComment=Vexx - Recompiled\n"
-              "Exec=%s\nIcon=%s\nTerminal=false\nCategories=Game;\n"
-              % (command, os.path.join(dest, "icon.svg")), 0o755)
+              "Exec=%s\nIcon=%s\nTerminal=false\nCategories=Game;\nStartupWMClass=%s\n"
+              % (command, os.path.join(dest, "icon.svg"), APP), 0o755)
         if shutil.which("update-desktop-database"):
             subprocess.run(["update-desktop-database", "-q", apps], stderr=subprocess.DEVNULL)
 

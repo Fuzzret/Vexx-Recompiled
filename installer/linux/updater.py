@@ -26,6 +26,7 @@ ASSET = "VexxSetup-Linux.run"
 API = os.environ.get("VEXX_UPDATE_API") or "https://api.github.com/repos/Fuzzret/Vexx-Recompiled/releases?per_page=20"
 PAGE = "https://github.com/Fuzzret/Vexx-Recompiled/releases"
 EVERY = 24 * 3600
+WAIT = 120          # seconds a dialog stays up: the game is waiting behind it
 VERSION = re.compile(r"v(\d+)\.(\d+)\.(\d+)(?:-[a-z]+\.(\d+))?$")
 
 
@@ -76,6 +77,14 @@ def desktop():
     return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
 
 
+def dialog(args):
+    """The dialog's exit status; None if nobody answered it."""
+    try:
+        return subprocess.run(args, stderr=subprocess.DEVNULL, timeout=WAIT).returncode
+    except subprocess.TimeoutExpired:
+        return None
+
+
 def ask(question):
     """True, False, or None when there is no way to ask."""
     if sys.stdin.isatty() and sys.stdout.isatty():
@@ -89,7 +98,7 @@ def ask(question):
                       "--text=" + question, "--ok-label=Update", "--cancel-label=Not now"],
                      ["kdialog", "--title", TITLE, "--yesno", question]):
             if shutil.which(args[0]):
-                return subprocess.run(args, stderr=subprocess.DEVNULL).returncode == 0
+                return dialog(args) == 0
     return None
 
 
@@ -99,7 +108,7 @@ def say(text):
         for args in (["zenity", "--info", "--no-markup", "--title=" + TITLE, "--width=420", "--text=" + text],
                      ["kdialog", "--title", TITLE, "--msgbox", text]):
             if shutil.which(args[0]):
-                subprocess.run(args, stderr=subprocess.DEVNULL)
+                dialog(args)
                 return
 
 

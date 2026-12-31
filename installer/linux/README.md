@@ -38,7 +38,8 @@ On a Steam Deck, do this in Desktop Mode. To have it in Gaming Mode, add
 ## Updating
 
 When the game starts, it looks on GitHub for a newer version, at most once a
-day, and asks before installing it. An update rebuilds the game from the files
+day, and asks before installing it (an unanswered question goes away after two
+minutes and the game starts). An update rebuilds the game from the files
 already installed, so you do not need the disc image again. Saves and settings
 are kept. If an update fails, the version you had still works. The check needs `python3` on the PC,
 which nearly every distribution has.
