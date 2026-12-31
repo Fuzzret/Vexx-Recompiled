@@ -103,7 +103,40 @@ def say(text):
                 return
 
 
-def download(asset, path):
+class Cancelled(Exception):
+    pass
+
+
+class Progress:
+    """The download, for someone without a terminal to watch it in."""
+
+    def __init__(self, text):
+        self.window = None
+        if desktop() and not sys.stdout.isatty() and shutil.which("zenity"):
+            self.window = subprocess.Popen(
+                ["zenity", "--progress", "--no-markup", "--title=" + TITLE, "--width=420",
+                 "--text=" + text, "--percentage=0"],
+                stdin=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+
+    def show(self, percent):
+        if not self.window:
+            return
+        if self.window.poll() is not None:      # Cancel, or the window closed
+            raise Cancelled
+        try:
+            self.window.stdin.write("%d\n" % percent)
+            self.window.stdin.flush()
+        except OSError:
+            raise Cancelled
+
+    def close(self):
+        if self.window:
+            self.window.kill()
+            self.window.wait()
+            self.window = None
+
+
+def download(asset, path, progress):
     digest = asset.get("digest") or ""
     if not digest.startswith("sha256:"):
         raise RuntimeError("GitHub gave no hash for the download, so it was not installed")
@@ -117,6 +150,8 @@ def download(asset, path):
             out.write(block)
             h.update(block)
             done += len(block)
+            if total:
+                progress.show(min(done * 100 // total, 99))
             if total and sys.stdout.isatty():
                 print("\rDownloading %3d%% of %.0f MB" % (done * 100 // total, total / 1e6), end="", flush=True)
     if sys.stdout.isatty():
@@ -131,12 +166,15 @@ def install(tag, asset):
     folder = os.path.join(HERE, "update")
     os.makedirs(folder, exist_ok=True)
     path = os.path.join(folder, ASSET)
+    progress = Progress("Downloading %s..." % tag)
     try:
         print("Getting %s..." % tag, flush=True)
-        download(asset, path)
+        download(asset, path, progress)
+        progress.close()
         # The installer shows its own progress, and says what went wrong.
         return subprocess.run(["sh", path, "--update", "--from-updater", "--dir", HERE]).returncode
     finally:
+        progress.close()
         shutil.rmtree(folder, ignore_errors=True)
 
 
@@ -156,8 +194,13 @@ def launch_check():
         return 0
     answer = ask("Vexx %s is out (you have %s).\nInstall it now? It takes a few minutes." % (tag, have))
     if answer:
-        if install(tag, asset):
-            say("The update did not finish; the version you had still works.")
+        try:
+            if install(tag, asset):
+                say("The update did not finish; the version you had still works.")
+        except Cancelled:
+            pass
+        except Exception as e:      # they asked for it: say why they do not have it
+            say("The update failed: %s\n\nThe version you had still works." % e)
     elif answer is None and shutil.which("notify-send"):
         subprocess.run(["notify-send", TITLE, "Version %s is out: %s" % (tag, PAGE)],
                        stderr=subprocess.DEVNULL)
@@ -187,6 +230,9 @@ def main():
         if not args and not ask("Vexx %s is out (you have %s). Install it?" % (tag, have)):
             return 0
         return install(tag, asset)
+    except Cancelled:
+        print("Cancelled.")
+        return 1
     except Exception as e:
         say("The update failed: %s\n\nReleases: %s" % (e, PAGE))
         return 1
