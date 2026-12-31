@@ -23,7 +23,7 @@ frames converted a row at a time (NEON on ARM; the menus' film was most of each
 frame on the R36S), installer fixes (dragged paths, stopping it, folders with %
 or $, a full drive), a download bar in the updater and the black screen below.
 
-v0.1.0-beta.9 is a **draft** release (built from 8b7ee02; `VexxSetup.exe` is
+v0.1.0-beta.9 is a **draft** release (built from 9bda4df; `VexxSetup.exe` is
 beta 8's file), waiting to be published. Its Linux installer was run as built:
 new install, title to first level with the settings menu, and an update of a
 beta 8 install through a local copy of the release list, which kept the save
@@ -43,6 +43,19 @@ about 12), and a script's late Start presses pause the first level.
 Also checked on the branch: the Windows installer built from it installs and
 plays with both discs (new game, level select), and its beta 9 Linux installer
 with the European one.
+
+**Open on Linux (and probably the R36S):**
+
+- **Memory grows with each new level**, in anonymous memory, in 64 MB glibc
+  heaps of the thread that draws. Windows stays near 300 MB. Detaching shaders
+  after linking took 40 levels from 870 to 605 MB; the rest is not explained.
+  About 400 programs are built over that many levels; the blocks are mostly
+  32 KB, the size of Mesa's compiler slabs. Not measured on the handheld.
+- **One segfault** entering `block_puzzle` on the GPU (WSL d3d12), with all
+  guest registers zero (not the game's thread) at a page-aligned host address.
+  Not seen again in three runs of the same levels under gdb. One in roughly
+  700 level changes. `handle SIGSEGV nostop` and `break raise if $rdi == 11`
+  get a backtrace; the runtime traps device registers with SIGSEGV.
 
 Seen once, not explained: in `lighthouse`, while falling into the canyon, a
 flat pale shape behind the HUD with straight, jagged edges, like a gap in the
