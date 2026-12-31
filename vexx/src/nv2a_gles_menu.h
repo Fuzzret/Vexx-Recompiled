@@ -72,6 +72,13 @@ static void menu_text(int x, int y, const char *s, uint32_t colour)
     }
 }
 
+/* A handheld without a desktop has nothing but the whole screen. */
+static int menu_has_windows(void)
+{
+    const char *driver = SDL_GetCurrentVideoDriver();
+    return driver && (!strcmp(driver, "x11") || !strcmp(driver, "wayland"));
+}
+
 static void menu_label(int item, char *name, char *value, size_t n)
 {
     value[0] = '\0';
@@ -92,7 +99,9 @@ static void menu_label(int item, char *name, char *value, size_t n)
                      else snprintf(value, n, "none");
                      break;
     case M_FULLSCREEN: snprintf(name, n, "Fullscreen");
-                     snprintf(value, n, "%s", s_is_fullscreen ? "on" : "off"); break;
+                     snprintf(value, n, "%s", !menu_has_windows() ? "always"
+                              : s_is_fullscreen ? "on" : "off");
+                     break;
     case M_VOLUME:   snprintf(name, n, "Sound volume");
                      snprintf(value, n, "%d%%", s_volume); break;
     case M_LANGUAGE: snprintf(name, n, "Language (next start)");
@@ -173,6 +182,7 @@ static void menu_change(int dir)
         s_set.fps_cap = caps[menu_step(i < 4 ? i : 0, d, 4)];
         break;
     case M_FULLSCREEN:
+        if (!menu_has_windows()) return;
         s_set.fullscreen = !s_is_fullscreen;
         set_fullscreen(s_set.fullscreen);
         break;
