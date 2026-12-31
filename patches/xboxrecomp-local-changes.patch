@@ -1460,7 +1460,7 @@ index 38aeeaf..163d11f 100644
      {
          uint64_t ticks = (uint64_t)(now.QuadPart - origin.QuadPart);
 diff --git a/src/kernel/kernel_path.c b/src/kernel/kernel_path.c
-index b23dcb9..b7120ef 100644
+index b23dcb9..fed2d61 100644
 --- a/src/kernel/kernel_path.c
 +++ b/src/kernel/kernel_path.c
 @@ -38,6 +38,19 @@ static int match_prefix(const char* path, const char* prefix)
@@ -1509,7 +1509,19 @@ index b23dcb9..b7120ef 100644
      {
          WCHAR remainder_wide[MAX_PATH];
          MultiByteToWideChar(CP_ACP, 0, remainder, -1, remainder_wide, MAX_PATH);
-@@ -912,8 +929,10 @@ BOOL xbox_translate_path(const char* xbox_path, xbox_host_char* host_path_buf, D
+@@ -775,6 +792,11 @@ static void fold_case(char *path, size_t keep)
+         if (!(exact || folded) || !end)
+             return;
+         comp = end + 1;
++        /* "UDATA//41430005" is how the save paths come out: without this the
++         * empty component ends the folding, and the game, which names a save
++         * folder in the other case, cannot write its save. */
++        while (*comp == '/')
++            comp++;
+     }
+ }
+ void xbox_path_init(const char* game_dir, const char* save_dir)
+@@ -912,8 +934,10 @@ BOOL xbox_translate_path(const char* xbox_path, xbox_host_char* host_path_buf, D
          if (digit) {
              snprintf(host_path_buf, buf_size, "%s/Partition%c.img",
                       s_save_dir, digit);
@@ -4092,7 +4104,7 @@ index 0b2d723..e747e93 100644
  /* A run that recurses produces trace lines without limit, and the useful
   * window is rarely the first few thousand. The budget stops a diagnostic from
 diff --git a/src/kernel/xbox_memory_layout.c b/src/kernel/xbox_memory_layout.c
-index 36739a1..b7b82ce 100644
+index 36739a1..8624aeb 100644
 --- a/src/kernel/xbox_memory_layout.c
 +++ b/src/kernel/xbox_memory_layout.c
 @@ -588,6 +588,7 @@ static const struct { uint32_t offset; uint32_t idle_mask; } NV2A_IDLE[] = {
@@ -4140,11 +4152,17 @@ index 36739a1..b7b82ce 100644
      /* One trap at a time. The page is open process-wide while the store is
       * emulated, so a second thread trapping in that window would have its
       * page closed under it by the first thread's mprotect and fault inside
-@@ -752,6 +767,28 @@ static void ac97_arm_write_trap(void)
+@@ -747,11 +762,33 @@ static void ac97_arm_write_trap(void)
+     return;
+ #endif
+     g_ac97_page = (char *)g_mcpx_memory + AC97_NABM_OFFSET;
+-#if !defined(_WIN32) && defined(__aarch64__)
++#if !defined(_WIN32)        /* arm64, or x86-64 Linux: see above */
+     (void)old;
      g_ac97_hsize = (size_t)sysconf(_SC_PAGESIZE);
      if (g_ac97_hsize < AC97_TRAP_BYTES)
          g_ac97_hsize = AC97_TRAP_BYTES;
-+#if defined(__linux__) && defined(SYS_memfd_create)
++#if defined(__aarch64__) && defined(__linux__) && defined(SYS_memfd_create)
 +    {
 +        /* The page mapped twice, read-only where the title sees it and
 +         * writable elsewhere, so that servicing a write does not have to open
@@ -4380,7 +4398,20 @@ index 36739a1..b7b82ce 100644
      h = CreateThread(NULL, 0, xbox_watchdog_thread, NULL, 0, NULL);
      if (h)
          CloseHandle(h);
-@@ -2911,7 +3067,19 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
+@@ -2907,11 +3063,31 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
+          * instead. Each fixed window is carved out of the span as it is
+          * mapped, and guest_vmem's range is handed over just before
+          * guest_vmem_init. Off by default; the stock span is unchanged. */
+-        if (ext_vma_span(g_span_size)) {
++        /* A span that reaches the contiguous window needs the whole of it held
++         * too: on x86-64 Linux a library or the C heap's own mappings sit just
++         * above a fresh 2 GB span, exactly where 0x80000000 has to go. A build
++         * with a fixed address has that room free anyway. */
++        if (ext_vma_span(g_span_size)
++#ifndef RECOMP_FIXED_BASE
++            || (sizeof(void *) == 8 && g_span_size == XBOX_CONTIG_BASE)
++#endif
++            ) {
              g_span_size = (size_t)1 << 32;
              g_span_whole_window = 1;
          }
@@ -4400,7 +4431,7 @@ index 36739a1..b7b82ce 100644
          if (g_span_base) {
              VirtualFree(g_span_base, g_memory_size, MEM_RELEASE);
              g_memory_base = MapViewOfFileEx(g_mapping_handle,
-@@ -2950,6 +3118,10 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
+@@ -2950,6 +3126,10 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
          }
      }
  
@@ -4411,7 +4442,7 @@ index 36739a1..b7b82ce 100644
      if (!g_memory_base) {
          fprintf(stderr, "xbox_MemoryLayoutInit: failed to map base view (%zu KB)\n",
                  g_memory_size / 1024);
-@@ -4035,6 +4207,7 @@ void xbox_MemoryLayoutShutdown(void)
+@@ -4035,6 +4215,7 @@ void xbox_MemoryLayoutShutdown(void)
   * a real allocator; none has yet.
   */
  static uint32_t g_reserve_next;
@@ -4419,7 +4450,7 @@ index 36739a1..b7b82ce 100644
  
  uint32_t xbox_ReserveAlloc(uint32_t size, uint32_t align)
  {
-@@ -4047,6 +4220,11 @@ uint32_t xbox_ReserveAlloc(uint32_t size, uint32_t align)
+@@ -4047,6 +4228,11 @@ uint32_t xbox_ReserveAlloc(uint32_t size, uint32_t align)
      if (!g_reserve_next)
          g_reserve_next = (uint32_t)g_xbox_total_ram;
  
@@ -4431,7 +4462,7 @@ index 36739a1..b7b82ce 100644
      base = (g_reserve_next + align - 1) & ~(align - 1);
      if ((size_t)base + size > g_memory_size)
          return 0;
-@@ -4114,8 +4292,10 @@ static SRWLOCK g_heap_lock = SRWLOCK_INIT;
+@@ -4114,8 +4300,10 @@ static SRWLOCK g_heap_lock = SRWLOCK_INIT;
  int xbox_HeapReclaimEnabled(void)
  {
      static int on = -1;
@@ -4444,7 +4475,7 @@ index 36739a1..b7b82ce 100644
      return on;
  }
  
-@@ -4382,11 +4562,21 @@ void xbox_FreeThreadStack(uint32_t stack_top)
+@@ -4382,11 +4570,21 @@ void xbox_FreeThreadStack(uint32_t stack_top)
  
  static uint8_t  g_contig_used[CONTIG_PAGES] = { CONTIG_RESERVED };
                                                 /* 1 = page belongs to a block */
@@ -4466,7 +4497,7 @@ index 36739a1..b7b82ce 100644
  static uint32_t g_contig_peak_pages;
  static DWORD    g_contig_t0;
  static volatile LONG g_contig_lock;
-@@ -4430,6 +4620,11 @@ static void contig_take(uint32_t first, uint32_t n)
+@@ -4430,6 +4628,11 @@ static void contig_take(uint32_t first, uint32_t n)
  {
      uint32_t end = (first + n) * CONTIG_PAGE;
  
@@ -4478,7 +4509,7 @@ index 36739a1..b7b82ce 100644
      memset(&g_contig_used[first], 1, n);
      g_contig_len[first] = n;
      g_contig_pages_in_use += n;
-@@ -4438,7 +4633,7 @@ static void contig_take(uint32_t first, uint32_t n)
+@@ -4438,7 +4641,7 @@ static void contig_take(uint32_t first, uint32_t n)
      if (end > g_contig_high)
          g_contig_high = end;
      while (g_contig_first_free < CONTIG_PAGES
@@ -4487,7 +4518,7 @@ index 36739a1..b7b82ce 100644
          g_contig_first_free++;
  }
  
-@@ -4467,9 +4662,39 @@ static int contig_avoid_image(void)
+@@ -4467,9 +4670,39 @@ static int contig_avoid_image(void)
      return on;
  }
  
@@ -4529,7 +4560,7 @@ index 36739a1..b7b82ce 100644
          return 0;
      return !(avoid_image && g_xbox_image_hi
               && q >= g_xbox_image_lo / CONTIG_PAGE
-@@ -4480,6 +4705,7 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
+@@ -4480,6 +4713,7 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
                                  uint32_t phys_lo, uint32_t phys_hi)
  {
      uint32_t n, align_pages, lo_page, limit, p, q, pass, result = 0;
@@ -4537,7 +4568,7 @@ index 36739a1..b7b82ce 100644
  
      if (alignment < CONTIG_PAGE) alignment = CONTIG_PAGE;
      if (alignment & (alignment - 1)) {            /* round up to a power of 2 */
-@@ -4498,8 +4724,12 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
+@@ -4498,8 +4732,12 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
  
      contig_lock();
      if (lo_page < g_contig_first_free) lo_page = g_contig_first_free;
@@ -4552,7 +4583,7 @@ index 36739a1..b7b82ce 100644
          p = (lo_page + align_pages - 1) & ~(align_pages - 1);
          while ((uint64_t)p + n <= limit) {
              /* A request free to go above 16 MB steps over the low reserve. */
-@@ -4508,7 +4738,7 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
+@@ -4508,7 +4746,7 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
                  p = (CONTIG_LOW_RESERVE_END + align_pages - 1) & ~(align_pages - 1);
                  continue;
              }
@@ -4561,7 +4592,7 @@ index 36739a1..b7b82ce 100644
                  ;
              if (q == p + n) {
                  contig_take(p, n);
-@@ -4516,7 +4746,7 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
+@@ -4516,7 +4754,7 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
                  break;
              }
              /* Skip the run that stopped us, then realign. */
@@ -4570,7 +4601,7 @@ index 36739a1..b7b82ce 100644
              p = (q + align_pages - 1) & ~(align_pages - 1);
          }
      }
-@@ -4526,7 +4756,7 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
+@@ -4526,7 +4764,7 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
      } else {
          uint32_t best = 0, run = 0;
          for (q = 0; q < CONTIG_USABLE; q++) {
@@ -4579,7 +4610,7 @@ index 36739a1..b7b82ce 100644
              if (run > best) best = run;
          }
          fprintf(stderr, "  [CONTIG] arena exhausted (%u requested, align %u, "
-@@ -4575,8 +4805,8 @@ void xbox_ContiguousClaim(uint32_t va, uint32_t size)
+@@ -4575,8 +4813,8 @@ void xbox_ContiguousClaim(uint32_t va, uint32_t size)
          return;
      contig_lock();
      for (q = first; q < first + n; q += run) {
@@ -4590,7 +4621,7 @@ index 36739a1..b7b82ce 100644
              ;
          contig_take(q, run);
          g_contig_allocs++;
-@@ -4585,7 +4815,7 @@ void xbox_ContiguousClaim(uint32_t va, uint32_t size)
+@@ -4585,7 +4823,7 @@ void xbox_ContiguousClaim(uint32_t va, uint32_t size)
      contig_unlock();
  }
  
@@ -4599,7 +4630,7 @@ index 36739a1..b7b82ce 100644
   * window, 0 if this arena never handed it out -- the caller decides whether
   * that is someone else's. */
  int xbox_ContiguousFree(uint32_t va)
-@@ -4596,9 +4826,9 @@ int xbox_ContiguousFree(uint32_t va)
+@@ -4596,9 +4834,9 @@ int xbox_ContiguousFree(uint32_t va)
      if (va < XBOX_CONTIG_BASE
              || (uint64_t)va >= (uint64_t)XBOX_CONTIG_BASE + XBOX_CONTIG_SIZE)
          return 0;
@@ -4611,7 +4642,7 @@ index 36739a1..b7b82ce 100644
          return 1;
      first = (va - XBOX_CONTIG_BASE) / CONTIG_PAGE;
  
-@@ -4613,7 +4843,14 @@ int xbox_ContiguousFree(uint32_t va)
+@@ -4613,7 +4851,14 @@ int xbox_ContiguousFree(uint32_t va)
          }
          return 0;
      }
@@ -4627,7 +4658,7 @@ index 36739a1..b7b82ce 100644
      g_contig_len[first] = 0;
      g_contig_pages_in_use -= n;
      if (first < g_contig_first_free)
-@@ -4636,7 +4873,7 @@ uint32_t xbox_ContiguousBlockSize(uint32_t va)
+@@ -4636,7 +4881,7 @@ uint32_t xbox_ContiguousBlockSize(uint32_t va)
          return 0;
      page = (va - XBOX_CONTIG_BASE) / CONTIG_PAGE;
      contig_lock();
@@ -4636,7 +4667,7 @@ index 36739a1..b7b82ce 100644
          first = page;
          while (first > 0 && !g_contig_len[first])
              first--;
-@@ -4647,6 +4884,31 @@ uint32_t xbox_ContiguousBlockSize(uint32_t va)
+@@ -4647,6 +4892,31 @@ uint32_t xbox_ContiguousBlockSize(uint32_t va)
      return result;
  }
  
@@ -4668,7 +4699,7 @@ index 36739a1..b7b82ce 100644
  /* High-water mark of the window: everything below it was, at some point,
   * memory a MmAllocateContiguousMemory call returned.
   *
-@@ -4742,6 +5004,12 @@ void xbox_PhysNoteRamName(uint32_t va)
+@@ -4742,6 +5012,12 @@ void xbox_PhysNoteRamName(uint32_t va)
      }
  }
  

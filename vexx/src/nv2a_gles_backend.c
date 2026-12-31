@@ -502,7 +502,9 @@ static int device_setup(void)
                     dm.w, dm.h, dm.refresh_rate, SDL_GetCurrentVideoDriver());
         SDL_GL_GetDrawableSize(s_win, &dw, &dh);
         fprintf(stderr, "[GLES] drawable %dx%d\n", dw, dh);
-        /* The pad has to be an SDL game controller to reach the game. */
+        /* The pad has to be an SDL game controller to reach the game. The
+         * subsystem stays up: the input layer opens the pads but never starts
+         * SDL itself, and pump() is what updates them. */
         if (SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER) == 0) {
             n = SDL_NumJoysticks();
             fprintf(stderr, "[INPUT] %d joystick(s)\n", n);
@@ -511,7 +513,8 @@ static int device_setup(void)
                         SDL_JoystickNameForIndex(i) ? SDL_JoystickNameForIndex(i) : "?",
                         SDL_IsGameController(i) ? "(game controller: used)"
                                                 : "(no controller mapping: ignored)");
-            SDL_QuitSubSystem(SDL_INIT_GAMECONTROLLER);
+        } else {
+            fprintf(stderr, "[INPUT] SDL controllers unavailable: %s\n", SDL_GetError());
         }
     }
 
