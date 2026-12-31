@@ -213,7 +213,8 @@ here=$(dirname "$(readlink -f "$0")")
 [ -f "$here/vexx-game" ] || { echo "Vexx is not installed in $here"; exit 1; }
 rm -rf "$here/Vexx" "$here/system" "$here/licenses" "$here/update"
 rm -f "$here/vexx-game" "$here/vexx.sh" "$here/updater.py" "$here/VERSION" "$here/icon.svg" \\
-      "$here/vexx_log.txt" "$here/vexx_shaders.bin" "$here/.last-update-check"
+      "$here/vexx_log.txt" "$here/vexx_log_previous.txt" "$here/xbox_kernel.log" \\
+      "$here/vexx_shaders.bin" "$here/.last-update-check"
 entry=${XDG_DATA_HOME:-$HOME/.local/share}/applications/vexx-recompiled.desktop
 grep -qsF "$here/vexx.sh" "$entry" && rm -f "$entry"
 rm -f "$here/uninstall.sh"
