@@ -23,7 +23,7 @@ frames converted a row at a time (NEON on ARM; the menus' film was most of each
 frame on the R36S), installer fixes (dragged paths, stopping it, folders with %
 or $, a full drive), a download bar in the updater and the black screen below.
 
-v0.1.0-beta.9 is a **draft** release (built from 610c015; `VexxSetup.exe` is
+v0.1.0-beta.9 is a **draft** release (built from 8b7ee02; `VexxSetup.exe` is
 beta 8's file), waiting to be published. Its Linux installer was run as built:
 new install, title to first level with the settings menu, and an update of a
 beta 8 install through a local copy of the release list, which kept the save
@@ -35,7 +35,14 @@ window has the focus (`background=play` keeps the sound), and the window class
 and mixer name set so the desktop recognises the game. `VEXX_TOUR` now works on
 Linux: all 65 levels loaded and drew in one run under a virtual X server, 8 s
 each with no input, with no crash; start a new game first, there is no
-`VEXX_BOOT_LEVEL` there.
+`VEXX_BOOT_LEVEL` there. A second sweep with random walking, jumping and
+attacking also had no crash. Two things about such sweeps: a player who runs
+out of lives leaves every later level on "Game Over" (run them in groups of
+about 12), and a script's late Start presses pause the first level.
+
+Seen once, not explained: in `lighthouse`, while falling into the canyon, a
+flat pale shape behind the HUD with straight, jagged edges, like a gap in the
+scenery. Not compared with Windows or an Xbox.
 
 Fixed on the way: no controller reached the game on Linux or the R36S (issue
 #14), x86-64 crashed at start, and saving said the disk was full.
