@@ -207,7 +207,8 @@ game itself only draws 4:3. For the other two its cameras are widened, so you
 see more of the level at the sides, and flat things (menus, HUD, text,
 movies) are kept in shape in the middle. `stretch` fits the window, up to
 twice as wide as 4:3. It can be changed while playing, in the F10
-menu. Windows only for now.
+menu (Linux and R36S: the settings menu, both stick clicks or F10). Not tried
+on the handheld itself.
 
 ### R36S status
 
