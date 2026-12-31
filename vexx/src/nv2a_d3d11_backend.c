@@ -1330,6 +1330,10 @@ static int tex_decode_fast(const Nv2aTexture *t, const uint8_t *src)
     }
     for (y = 0; y < h; y++) {
         const uint8_t *row = src + (size_t)y * t->pitch;
+        if (t->color == 0x24 || t->color == 0x25) {      /* video */
+            yuv_row(t->color, row, out + (size_t)y * w, w);
+            continue;
+        }
         for (x = 0; x < w; x++)
             out[(size_t)y * w + x] = texel(t->color, row, x);
     }
