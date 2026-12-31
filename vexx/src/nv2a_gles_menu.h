@@ -19,7 +19,7 @@ extern void xa2_set_volume(float volume);    /* xboxrecomp src/apu */
 
 
 enum { M_RESUME, M_QUALITY, M_SCALE, M_ASPECT, M_FILTER, M_VSYNC, M_CAP,
-       M_FULLSCREEN, M_VOLUME, M_LANGUAGE, M_LEVELS, M_QUIT, M_COUNT };
+       M_FULLSCREEN, M_VOLUME, M_BACKGROUND, M_LANGUAGE, M_LEVELS, M_QUIT, M_COUNT };
 
 #define MENU_W    248
 #define MENU_ROW  12
@@ -111,6 +111,8 @@ static void menu_label(int item, char *name, char *value, size_t n)
                      break;
     case M_VOLUME:   snprintf(name, n, "Sound volume");
                      snprintf(value, n, "%d%%", s_volume); break;
+    case M_BACKGROUND: snprintf(name, n, "Sound in the background");
+                     snprintf(value, n, "%s", strcmp(s_background, "play") ? "off" : "on"); break;
     case M_LANGUAGE: snprintf(name, n, "Language (next start)");
                      snprintf(value, n, "%s", s_language); break;
     case M_LEVELS:   snprintf(name, n, "Level select..."); break;
@@ -257,6 +259,9 @@ static void menu_change(int dir)
     case M_VOLUME:
         s_volume = dir ? clampi(s_volume + dir * 10, 0, 100) : s_volume;
         xa2_set_volume(s_volume / 100.0f);
+        break;
+    case M_BACKGROUND:
+        snprintf(s_background, sizeof s_background, "%s", strcmp(s_background, "play") ? "play" : "mute");
         break;
     case M_LANGUAGE:
         for (i = 0; i < 5 && strcmp(langs[i], s_language); i++) {}

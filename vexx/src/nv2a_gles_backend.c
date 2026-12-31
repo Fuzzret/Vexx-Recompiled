@@ -151,6 +151,9 @@ static char     s_language[16] = "english";    /* [game] language */
 static int      s_smoke_bright  = 55;
 static int      s_smoke_opacity = 35;
 static int      s_volume = 100;          /* [audio] volume, percent */
+/* [game] background, the Direct3D back end's key: "play" keeps the sound while
+ * another window has the focus; "mute" (and its "pause") turns it off. */
+static char     s_background[8] = "mute";
 
 /* The combiners dim the smoke here, so its texture is read as the hardware
  * reads it (nv2a_texel.h). */
@@ -242,6 +245,7 @@ static void settings_load(void)
             else if (!strcmp(k, "invert")) snprintf(s_pad_invert, sizeof s_pad_invert, "%s", v);
         } else if (!strcmp(sect, "game")) {
             if (!strcmp(k, "language")) snprintf(s_language, sizeof s_language, "%s", v);
+            else if (!strcmp(k, "background")) snprintf(s_background, sizeof s_background, "%s", v);
         }
     }
     fclose(f);
@@ -321,6 +325,8 @@ static void settings_save(void)
     fprintf(f, "[game]\n");
     fprintf(f, "; language of the text and menus: english, french, german, spanish or italian\n");
     fprintf(f, "language=%s\n", s_language);
+    fprintf(f, "; in the background: mute or play\n");
+    fprintf(f, "background=%s\n", s_background);
     fprintf(f, "[keys]\n");
     if (s_keys_text[0]) {
         fputs(s_keys_text, f);
@@ -1634,8 +1640,12 @@ static void pump(void)
             vexx_quit_clean("window closed");
             break;
         case SDL_WINDOWEVENT:
-            if (ev.window.event == SDL_WINDOWEVENT_FOCUS_LOST)
+            if (ev.window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
                 xbox_InputKeysClear();
+                if (strcmp(s_background, "play")) xa2_set_volume(0.0f);
+            } else if (ev.window.event == SDL_WINDOWEVENT_FOCUS_GAINED) {
+                xa2_set_volume(s_volume / 100.0f);
+            }
             break;
         case SDL_KEYDOWN:
             if (ev.key.keysym.sym == SDLK_F11
