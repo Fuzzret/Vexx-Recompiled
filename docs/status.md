@@ -11,9 +11,14 @@ system, Fedora 44 under WSL 2 with a virtual controller: install, update from
 an installed copy, title screen, new game into the first level, save, load, quit
 with Back+Start; on a bare Debian 11 root (glibc 2.31): the missing-library
 message, install, and start with software rendering. Not checked: a real Linux desktop or Steam Deck, a real pad,
-the keyboard, sound by ear, anything past the first level. Frame rate has not
-been measured properly; video and gameplay ran below their Windows rates while
-the PC was busy with other work.
+the keyboard, sound by ear, anything past the first level. The first level
+runs at 60 to 67 frames a second there on an RTX 3080 (most of the CPU time is
+WSL's graphics driver); not measured on real Linux.
+
+After beta 8, on the branch: a settings menu (both sticks, or F10), video
+frames converted a row at a time (NEON on ARM; the menus' film was most of each
+frame on the R36S), and installer fixes (dragged paths, stopping it, folders
+with % or $).
 
 Fixed on the way: no controller reached the game on Linux or the R36S (issue
 #14), x86-64 crashed at start, and saving said the disk was full.
