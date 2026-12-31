@@ -409,7 +409,7 @@ def main():
         return 0
     how = "Start it from your applications menu (Vexx), or run" if has_menu_entry(dest) else "Start it with"
     ui.message("Vexx %s is %s.\n\n%s:\n    %s\n\nHold Back+Start on a controller for a second to quit; "
-               "F11 toggles fullscreen." % (version, "updated" if update else "installed", how,
+               "Click both sticks together, or press F10, for settings." % (version, "updated" if update else "installed", how,
                                             os.path.join(dest, "vexx.sh")))
     return 0
 

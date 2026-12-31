@@ -73,10 +73,16 @@ Z/X/C/V = A/B/X/Y, WASD and IJKL the sticks, arrows the D-pad. Hold
 **Back+Start** for a second to quit, or close the window. F11 or Alt+Enter
 toggles fullscreen.
 
-There is no settings menu on Linux: edit `vexx_settings.ini`. `quality` is
-`speed`, `balanced` or `quality`; `resolution_scale` 1 to 4; `aspect` `4:3`,
-`16:9` or `stretch`; `[game] language=` English, French, German, Spanish or
-Italian; `[keys]` as in the [main README](../../README.md#pc-controls).
+**Click both sticks together** (or press F10) for the settings menu: picture
+quality and resolution, aspect ratio, texture filtering, VSync, frame rate cap,
+fullscreen, sound volume, language and quit. The D-pad or left stick chooses
+and changes, B goes back. The game gets no input while it is open.
+
+The same settings are in `vexx_settings.ini`. `quality` is `speed`, `balanced`
+or `quality`; `resolution_scale` 1 to 4; `aspect` `4:3`, `16:9` or `stretch`;
+`[game] language=` English, French, German, Spanish or Italian. Keys are
+rebound there too, in `[keys]`, as in the
+[main README](../../README.md#pc-controls).
 
 ## If something goes wrong
 

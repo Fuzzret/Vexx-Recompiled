@@ -27,9 +27,10 @@
  *   - Textures are decoded on the CPU into 0xAARRGGBB words (B,G,R,A bytes),
  *     uploaded as RGBA with red and blue swapped by the texture's swizzle.
  *     Mali has no S3TC, so DXT is decoded on the CPU too, once per change.
- *   - No settings overlay: vexx_settings.ini beside the executable holds
- *     resolution scale, a speed/quality preset, filtering, vsync, frame
- *     cap, fullscreen, aspect and the pad layout.
+ *   - vexx_settings.ini beside the executable holds resolution scale, a
+ *     speed/quality preset, filtering, vsync, frame cap, fullscreen, aspect,
+ *     volume and the pad layout; clicking both sticks or F10 opens a menu
+ *     for most of it (nv2a_gles_menu.h).
  *   - Holding Select+Start (Back+Start) for a second quits cleanly: the
  *     save files are flushed to the SD card before the process ends.
  *   - The window and the GL context live on the NV2A poll thread, which
@@ -143,6 +144,7 @@ static uint32_t scale_halves(void)
 static char     s_language[16] = "english";    /* [game] language */
 static int      s_smoke_bright  = 55;
 static int      s_smoke_opacity = 35;
+static int      s_volume = 100;          /* [audio] volume, percent */
 
 /* The combiners dim the smoke here, so its texture is read as the hardware
  * reads it (nv2a_texel.h). */
@@ -224,6 +226,8 @@ static void settings_load(void)
             if (!strcmp(k, "fullscreen")) s_set.fullscreen = atoi(v) ? 1 : 0;
             else if (!strcmp(k, "window_scale")) s_set.window_scale = clampi(atoi(v), 1, 4);
             else if (!strcmp(k, "aspect")) s_set.aspect = aspect_from_name(v);
+        } else if (!strcmp(sect, "audio")) {
+            if (!strcmp(k, "volume")) s_volume = clampi(atoi(v), 0, 100);
         } else if (!strcmp(sect, "effects")) {
             if (!strcmp(k, "smoke_brightness")) s_smoke_bright = clampi(atoi(v), 0, 100);
             else if (!strcmp(k, "smoke_opacity")) s_smoke_opacity = clampi(atoi(v), 0, 100);
@@ -296,6 +300,8 @@ static void settings_save(void)
     fprintf(f, "window_scale=%d\n", s_set.window_scale);
     fprintf(f, "; aspect: 4:3, 16:9 (the game is told the screen is widescreen), stretch\n");
     fprintf(f, "aspect=%s\n", aspect_name(s_set.aspect));
+    fprintf(f, "[audio]\n");
+    fprintf(f, "volume=%d\n", s_volume);
     fprintf(f, "[effects]\n");
     fprintf(f, "smoke_brightness=%d\n", s_smoke_bright);
     fprintf(f, "smoke_opacity=%d\n", s_smoke_opacity);
@@ -1609,11 +1615,14 @@ static void quit_combo_check(void)
         vexx_quit_clean("Select+Start held");
 }
 
+#include "nv2a_gles_menu.h"
+
 static void pump(void)
 {
     SDL_Event ev;
     while (SDL_PollEvent(&ev)) {
         quit_combo_event(&ev);
+        if (menu_event(&ev)) continue;
         switch (ev.type) {
         case SDL_QUIT:
             vexx_quit_clean("window closed");
@@ -1639,6 +1648,7 @@ static void pump(void)
             break;
         }
     }
+    menu_poll();
     quit_combo_check();
 }
 
@@ -1805,8 +1815,10 @@ static void present(void)
         glBindVertexArray(s_blit_vao);
         glDrawArrays(GL_TRIANGLES, 0, 3);
     }
+    menu_draw(dw, dh);
     shot_maybe(dw, dh);
     SDL_GL_SwapWindow(s_win);
+    menu_apply();
     s_rs.valid = 0;               /* the blit changed state behind the cache */
     s_cur_prog = NULL;
     frame_cap();
@@ -2655,6 +2667,7 @@ void vexx_gpu_backend_install(void)
         else settings_save();            /* first run: write the defaults */
     }
     settings_apply_env();
+    xa2_set_volume(s_volume / 100.0f);
     nv2a_backend_register(&k_backend);
     fprintf(stderr, "[GLES] OpenGL ES 3.0 back end registered (VEXX_GPU=cpu to disable)\n");
 }

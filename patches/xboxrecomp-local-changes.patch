@@ -958,7 +958,7 @@ index 664efad..6162ab6 100644
   * window, so the mouse keeps working normally in other apps.
   */
 diff --git a/src/input/xinput_device.c b/src/input/xinput_device.c
-index 5175387..9230b12 100644
+index 5175387..6f7513e 100644
 --- a/src/input/xinput_device.c
 +++ b/src/input/xinput_device.c
 @@ -13,6 +13,8 @@
@@ -970,7 +970,7 @@ index 5175387..9230b12 100644
  #include <stdlib.h>
  #include <string.h>
  
-@@ -48,6 +50,93 @@ static void keyboard_merge(XBOX_INPUT_STATE *pState)
+@@ -48,6 +50,94 @@ static void keyboard_merge(XBOX_INPUT_STATE *pState)
      pState->dwPacketNumber = kb.dwPacketNumber;
  }
  
@@ -1060,11 +1060,12 @@ index 5175387..9230b12 100644
 +
 +void xbox_InputPadReload(void) { s_remap_ready = 0; }
 +void xbox_InputPadRumbleEnable(int on) { s_rumble_off = !on; }
++void xbox_InputPadCapture(int on) { s_capture = on; }
 +
  /* ======================================================================== */
  #if defined(_WIN32)
  /* ====================  XInput backend  ================================== */
-@@ -123,6 +212,9 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
+@@ -123,6 +213,9 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
      pState->Gamepad.sThumbRX = xi_state.Gamepad.sThumbRX;
      pState->Gamepad.sThumbRY = xi_state.Gamepad.sThumbRY;
  
@@ -1074,7 +1075,7 @@ index 5175387..9230b12 100644
      if (dwPort == 0)
          keyboard_merge(pState);
  
-@@ -141,11 +233,31 @@ DWORD xbox_InputSetState(DWORD dwPort, const XBOX_VIBRATION *pVibration)
+@@ -141,11 +234,29 @@ DWORD xbox_InputSetState(DWORD dwPort, const XBOX_VIBRATION *pVibration)
      if (dwPort >= XBOX_MAX_CONTROLLERS || !pVibration)
          return ERROR_DEVICE_NOT_CONNECTED;
  
@@ -1085,8 +1086,6 @@ index 5175387..9230b12 100644
      return XInputSetState(dwPort, &xi_vib);
  }
  
-+void xbox_InputPadCapture(int on) { s_capture = on; }
-+
 +int xbox_InputPadHeld(void)
 +{
 +    XINPUT_STATE st;
@@ -1108,15 +1107,17 @@ index 5175387..9230b12 100644
  BOOL xbox_InputIsConnected(DWORD dwPort)
  {
      if (dwPort >= XBOX_MAX_CONTROLLERS) return FALSE;
-@@ -348,6 +460,7 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
+@@ -348,6 +459,9 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
          (SHORT)(-1 - SDL_GameControllerGetAxis(c, SDL_CONTROLLER_AXIS_RIGHTY));
      SDL_UnlockJoysticks();
  
 +    pad_remap(&pState->Gamepad);
++    if (dwPort == 0 && s_capture)      /* its buttons are going to a settings page */
++        memset(&pState->Gamepad, 0, sizeof pState->Gamepad);
      if (dwPort == 0)
          keyboard_merge(pState);
      return ERROR_SUCCESS;
-@@ -368,8 +481,8 @@ DWORD xbox_InputSetState(DWORD dwPort, const XBOX_VIBRATION *pVibration)
+@@ -368,8 +482,8 @@ DWORD xbox_InputSetState(DWORD dwPort, const XBOX_VIBRATION *pVibration)
  
      /* SDL rumble needs a duration; refresh for ~1s on each call (the game
       * polls vibration continuously). */

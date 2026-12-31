@@ -4,6 +4,8 @@
 
 - Start **Vexx** from the Ports menu. Hold **Select + Start** for a second to
   quit.
+- Click **both sticks** together for the settings menu (picture quality,
+  resolution, aspect, volume and more).
 - Settings: `conf/vexx_settings.ini` (appears after the first run). Try
   `quality=speed` if the game is slow.
 - Saves: `saves/`. They are kept when you build again.

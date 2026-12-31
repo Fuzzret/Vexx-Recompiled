@@ -140,7 +140,8 @@ the mouse is only captured while it does. The same bindings can be set with
 environment variables, e.g. `RECOMP_KEY_A="Space"`, which win over the ini at start (a
 change made in the F10 menu replaces them for that run).
 The Linux build reads the same `[keys]` section of its ini, and `language=` in
-`[game]`; it has no menu for them, so edit the file.
+`[game]`. Its settings menu (both sticks clicked, or F10) does not rebind
+controls, so edit the file for those.
 
 ## If something goes wrong (Windows)
 
