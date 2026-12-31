@@ -119,12 +119,14 @@ follows it now; `tests/nv2a_pb_walk` covers both ways and the ring wrap.
   step (`sub_00056330`). Its watcher (class `0x0020F2A8`, `sub_0013FDA0`) reads
   it once, on the event 0x1D that `sub_000AE790` sends a queued screen about
   five frames later. If the frames take less than 10 ms together, the watcher
-  reads first, nothing asks again, and the main menu is never queued. The
-  OpenGL ES renderer now never goes above 240 fps. The Windows renderer has no
-  ceiling (its default cap is 60): VSync off with no cap, or a display above
-  some 400 Hz, should hit the same thing there; not tried. It may or may not be
-  the VSync-off freeze above. Other screens with the same pattern were not
-  looked for.
+  reads first, nothing asks again, and the main menu is never queued. Fixed
+  in `recomp_manual.c` (both renderers): on the memory card screens a step due
+  within one 60 fps frame runs on the next frame, as at 60 fps. With no frame
+  ceiling, 8 of 8 runs at about 740 fps then reached the menu; new game and
+  load also worked (the in-level save screen was not tried). The OpenGL ES
+  renderer still never goes above 240 fps, for other screens that may have the
+  same pattern. Not tried on Windows. It may or may not be the VSync-off freeze
+  above.
 - **Not modelled:** dot-product texture modes and cube maps (sampled as 2D);
   no level uses either in the first seconds after loading. Bump-env, shadow
   maps and the game's own mip levels are done.

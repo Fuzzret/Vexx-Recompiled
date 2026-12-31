@@ -493,17 +493,26 @@ void sub_0001A880(void)
  * or to go to sleep (+0x312: it stays loaded, as the pause screen does), a
  * step on its last run and due within one 60 fps frame runs now, exactly as
  * it does at 60 fps.
+ *
+ * The memory card screens need the same for a second reason. The space check
+ * after the title screen sets a variable to -1 from a 10 ms step, and its
+ * watcher reads it once, about five frames after the screen opens (event 0x1D
+ * from sub_000AE790). Above some 400 frames a second the watcher read first,
+ * nothing asked again and the screen stayed black.
  */
+static int guest_str_has(uint32_t str, const char *what);
+
 void sub_00056330_enter(void)
 {
     uint32_t level = vexx_guest_rd32(g_esp + 8);
     float dt = vexx_rdf(g_esp + 4), left;
     if (!vexx_is_ptr(level) || !vexx_is_ptr(g_esi)
-        || !(vexx_guest_rd32(level + 0x310) & 0x00FFFF00u)
         || vexx_guest_rd32(g_esi + 0x14) != 1)
         return;
     left = vexx_rdf(g_esi + 4);
-    if (left > dt && left <= 1.0f / 60.0f)
+    if (left > dt && left <= 1.0f / 60.0f
+        && ((vexx_guest_rd32(level + 0x310) & 0x00FFFF00u)
+            || guest_str_has(vexx_guest_rd32(level + 0x2C), "\\memorycard\\")))
         vexx_wrf(g_esi + 4, dt);
 }
 
