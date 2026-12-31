@@ -107,9 +107,11 @@ typedef struct {
 
 /* Handheld defaults: native 640x480, fullscreen. A desktop can raise the
  * scale in the ini. */
-/* Never faster than this: at some hundreds of frames a second (VSync off or
- * not there) the game often stayed black after the title screen. 144, 240
- * and 360 passed; above 400 nearly every run failed. */
+/* Never faster than this (VSync off or not there). A screen of the game's
+ * menus sets a variable 10 ms after it opens, and its watcher looks at that
+ * variable once, about five frames after it opens. Above some 400 frames a
+ * second the watcher looks first and the screen stays black: the space check
+ * after the title screen, in 10 of 11 runs. */
 #define FPS_CEILING 240
 
 static Settings s_set = { 1, QUAL_BALANCED, FILT_BILINEAR, 1, 0, 1, 2, ASPECT_4_3 };

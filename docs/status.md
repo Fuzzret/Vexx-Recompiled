@@ -114,10 +114,17 @@ follows it now; `tests/nv2a_pb_walk` covers both ways and the ring wrap.
 - **Black screen after the title at very high frame rates** (Linux, found
   2026-12-31 under a virtual X server, which has no VSync): pressing Start left
   the screen black, the game flipping 500 to 900 times a second, in 10 of 11
-  runs above about 400 fps; 8 of 8 at 144 to 360 passed. The cause is not
-  known. The OpenGL ES renderer now never goes above 240 fps. It may be the
-  VSync-off freeze above; the Windows renderer has no such ceiling (its default
-  cap is 60).
+  runs above about 400 fps; 8 of 8 at 144 to 360 passed. Cause: the space
+  check screen (`initialspacecheck`) sets a variable to -1 from a 10 ms script
+  step (`sub_00056330`). Its watcher (class `0x0020F2A8`, `sub_0013FDA0`) reads
+  it once, on the event 0x1D that `sub_000AE790` sends a queued screen about
+  five frames later. If the frames take less than 10 ms together, the watcher
+  reads first, nothing asks again, and the main menu is never queued. The
+  OpenGL ES renderer now never goes above 240 fps. The Windows renderer has no
+  ceiling (its default cap is 60): VSync off with no cap, or a display above
+  some 400 Hz, should hit the same thing there; not tried. It may or may not be
+  the VSync-off freeze above. Other screens with the same pattern were not
+  looked for.
 - **Not modelled:** dot-product texture modes and cube maps (sampled as 2D);
   no level uses either in the first seconds after loading. Bump-env, shadow
   maps and the game's own mip levels are done.
