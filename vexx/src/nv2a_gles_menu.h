@@ -15,17 +15,24 @@
 extern void xbox_InputPadCapture(int on);    /* xboxrecomp src/input */
 extern void xa2_set_volume(float volume);    /* xboxrecomp src/apu */
 
+#include "vexx_levels.h"
+
+
 enum { M_RESUME, M_QUALITY, M_SCALE, M_ASPECT, M_FILTER, M_VSYNC, M_CAP,
-       M_FULLSCREEN, M_VOLUME, M_LANGUAGE, M_QUIT, M_COUNT };
+       M_FULLSCREEN, M_VOLUME, M_LANGUAGE, M_LEVELS, M_QUIT, M_COUNT };
 
 #define MENU_W    248
 #define MENU_ROW  12
 #define MENU_H    (34 + M_COUNT * MENU_ROW + 30)
+#define LV_ROWS   M_COUNT     /* the level list fills the same space */
 
 static struct {
     int      open, sel, dirty;
     int      release;            /* closed: waiting for the buttons to be let go */
     int      quit_armed;
+    int      levels;             /* the level list is showing */
+    int      level, top;         /* chosen row (s_lv_count: back), first shown */
+    int      level_state;        /* vexx_level_state() as last drawn */
     int      new_targets;        /* the render scale changed */
     uint32_t held;               /* controller buttons down, by SDL number */
     int      stick_x, stick_y;   /* -1, 0, 1: the left stick as a d-pad */
@@ -106,21 +113,43 @@ static void menu_label(int item, char *name, char *value, size_t n)
                      snprintf(value, n, "%d%%", s_volume); break;
     case M_LANGUAGE: snprintf(name, n, "Language (next start)");
                      snprintf(value, n, "%s", s_language); break;
+    case M_LEVELS:   snprintf(name, n, "Level select..."); break;
     default:         snprintf(name, n, "%s", s_menu.quit_armed ? "Press again to quit" : "Quit the game"); break;
     }
 }
 
+static void menu_bar(int row)
+{
+    int x, y;
+    for (y = row - 2; y < row + MENU_ROW - 2; y++)
+        for (x = 4; x < MENU_W - 4; x++) s_menu.px[y * MENU_W + x] = MENU_BAR;
+}
+
+static void menu_render_levels(void)
+{
+    static const char *const status[] = { "", "Load or start a game first", "Unpause the game first",
+                                          "The game is changing level" };
+    int i, st = s_menu.level_state;
+    menu_text(10, 10, "LEVEL SELECT", MENU_HEAD);
+    for (i = 0; i < LV_ROWS && s_menu.top + i <= s_lv_count; i++) {
+        int item = s_menu.top + i, row = 26 + i * MENU_ROW;
+        if (item == s_menu.level) menu_bar(row);
+        menu_text(10, row, item < s_lv_count ? s_lv[item].name : "Back", MENU_TEXT);
+    }
+    menu_text(10, MENU_H - 27, st > 0 && st < 4 ? status[st] : "A: go there   Left/right: a page", MENU_DIM);
+    menu_text(10, MENU_H - 15, "B or Esc: back", MENU_DIM);
+}
+
 static void menu_render(void)
 {
-    int i, x, y;
+    int i;
     for (i = 0; i < MENU_W * MENU_H; i++) s_menu.px[i] = MENU_BACK;
+    if (s_menu.levels) { menu_render_levels(); return; }
     menu_text(10, 10, "SETTINGS", MENU_HEAD);
     for (i = 0; i < M_COUNT; i++) {
         char name[48], value[48];
         int row = 26 + i * MENU_ROW;
-        if (i == s_menu.sel)
-            for (y = row - 2; y < row + MENU_ROW - 2; y++)
-                for (x = 4; x < MENU_W - 4; x++) s_menu.px[y * MENU_W + x] = MENU_BAR;
+        if (i == s_menu.sel) menu_bar(row);
         menu_label(i, name, value, sizeof name);
         menu_text(10, row, name, MENU_TEXT);
         menu_text(MENU_W - 10 - 6 * (int)strlen(value), row, value, MENU_TEXT);
@@ -134,6 +163,7 @@ static void menu_open(int open)
     s_menu.open = open;
     s_menu.dirty = 1;
     s_menu.quit_armed = 0;
+    s_menu.levels = 0;
     s_menu.sel = M_RESUME;
     xbox_InputKeysClear();
     if (open) {
@@ -146,6 +176,35 @@ static void menu_open(int open)
 
 static int menu_step(int v, int dir, int count) { return (v + count + dir) % count; }
 
+/* Keep the chosen level in view. */
+static void levels_show(int item)
+{
+    s_menu.level = item;
+    if (item < s_menu.top) s_menu.top = item;
+    if (item >= s_menu.top + LV_ROWS) s_menu.top = item - LV_ROWS + 1;
+    s_menu.dirty = 1;
+}
+
+static void levels_change(int dir)
+{
+    if (dir) {                   /* a page, without going round */
+        levels_show(clampi(s_menu.level + dir * LV_ROWS, 0, s_lv_count));
+    } else if (s_menu.level >= s_lv_count) {
+        s_menu.levels = 0;
+        s_menu.dirty = 1;
+    } else if (vexx_level_request(s_lv[s_menu.level].path)) {
+        menu_open(0);
+    }
+}
+
+/* B or Escape. */
+static void menu_back(void)
+{
+    if (!s_menu.levels) { menu_open(0); return; }
+    s_menu.levels = 0;
+    s_menu.dirty = 1;
+}
+
 /* Left/right (dir -1, 1) or A (dir 0) on the chosen row. */
 static void menu_change(int dir)
 {
@@ -154,8 +213,17 @@ static void menu_change(int dir)
     uint32_t scale = scale_halves();
     int d = dir ? dir : 1, i;
 
+    if (s_menu.levels) { levels_change(dir); return; }
     switch (s_menu.sel) {
     case M_RESUME: if (!dir) menu_open(0); return;
+    case M_LEVELS:
+        if (dir) return;
+        levels_load();
+        s_menu.levels = 1;
+        s_menu.quit_armed = 0;
+        s_menu.top = 0;
+        levels_show(s_menu.level < s_lv_count ? s_menu.level : 0);
+        return;
     case M_QUIT:
         if (dir) return;
         if (s_menu.quit_armed) vexx_quit_clean("quit from the menu");
@@ -203,6 +271,7 @@ static void menu_change(int dir)
 
 static void menu_move(int dir)
 {
+    if (s_menu.levels) { levels_show(menu_step(s_menu.level, dir, s_lv_count + 1)); return; }
     s_menu.sel = menu_step(s_menu.sel, dir, M_COUNT);
     s_menu.quit_armed = 0;
     s_menu.dirty = 1;
@@ -227,7 +296,7 @@ static int menu_event(const SDL_Event *ev)
         case SDL_CONTROLLER_BUTTON_DPAD_LEFT:  menu_change(-1); break;
         case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: menu_change(1); break;
         case SDL_CONTROLLER_BUTTON_A:          menu_change(0); break;
-        case SDL_CONTROLLER_BUTTON_B:          menu_open(0); break;
+        case SDL_CONTROLLER_BUTTON_B:          menu_back(); break;
         }
         return 0;                  /* the quit combo sees buttons too */
     }
@@ -270,7 +339,7 @@ static int menu_event(const SDL_Event *ev)
         case SDLK_RETURN:
         case SDLK_SPACE:     if (!ev->key.repeat) menu_change(0); break;
         case SDLK_ESCAPE:
-        case SDLK_BACKSPACE: menu_open(0); break;
+        case SDLK_BACKSPACE: menu_back(); break;
         }
         return 1;
     case SDL_KEYUP:
@@ -285,6 +354,11 @@ static int menu_event(const SDL_Event *ev)
 /* After the events: give the game its controller back. */
 static void menu_poll(void)
 {
+    /* The level list's status line follows the game. */
+    if (s_menu.open && s_menu.levels && vexx_level_state() != s_menu.level_state) {
+        s_menu.level_state = vexx_level_state();
+        s_menu.dirty = 1;
+    }
     if (s_menu.release && !s_menu.held) {
         s_menu.release = 0;
         xbox_InputPadCapture(0);

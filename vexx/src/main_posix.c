@@ -112,6 +112,9 @@ found:
     return true;
 }
 
+/* for the level list in the settings menu */
+const char *vexx_game_dir(void) { return s_game_dir; }
+
 static void init_logging(void)
 {
     char log_path[PATH_MAX + 32];
