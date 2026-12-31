@@ -132,8 +132,9 @@ follows it now; `tests/nv2a_pb_walk` covers both ways and the ring wrap.
   ceiling, 8 of 8 runs at about 740 fps then reached the menu; new game and
   load also worked (the in-level save screen was not tried). The OpenGL ES
   renderer still never goes above 240 fps, for other screens that may have the
-  same pattern. Not tried on Windows. It may or may not be the VSync-off freeze
-  above.
+  same pattern. On Windows the fixed build does new game, save and load; the
+  test PC holds at 144 fps with VSync off, so the freeze itself was not seen
+  there. It may or may not be the VSync-off freeze above.
 - **Not modelled:** dot-product texture modes and cube maps (sampled as 2D);
   no level uses either in the first seconds after loading. Bump-env, shadow
   maps and the game's own mip levels are done.
