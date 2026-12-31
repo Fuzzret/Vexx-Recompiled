@@ -7,6 +7,7 @@ Runs from the unpacked payload on the bundled Python (see header.sh).
 import argparse
 import ctypes
 import os
+import shlex
 import shutil
 import signal
 import subprocess
@@ -36,6 +37,20 @@ class Cancelled(Exception):
 
 
 # ---- talking to the player -------------------------------------------------
+
+def typed_path(s):
+    """What was typed or dragged in. A terminal pastes a dragged file quoted or
+    escaped as the shell would want it."""
+    s = s.strip()
+    if s and not os.path.exists(os.path.expanduser(s)):
+        try:
+            words = shlex.split(s)
+        except ValueError:                      # a lone apostrophe in the name
+            words = []
+        if len(words) == 1:
+            s = words[0]
+    return os.path.expanduser(s)
+
 
 class UI:
     """A terminal when there is one; desktop dialogs when there is a desktop
@@ -72,16 +87,12 @@ class UI:
         if self.tty:
             print("Your own Vexx Xbox disc image (.iso) is needed. You can drag the file here.")
             try:
-                s = input("Disc image: ").strip()
+                s = typed_path(input("Disc image: "))
             except EOFError:
                 raise Cancelled
-            if len(s) > 1 and s[0] == s[-1] and s[0] in "'\"":
-                s = s[1:-1]
-            else:
-                s = s.replace("\\ ", " ")
             if not s:
                 raise Cancelled
-            return os.path.expanduser(s)
+            return s
         raise Problem("Say which disc image to use:  sh VexxSetup-Linux.run /path/to/vexx.iso")
 
     def progress(self, percent, text):
@@ -216,7 +227,7 @@ rm -f "$here/vexx-game" "$here/vexx.sh" "$here/updater.py" "$here/VERSION" "$her
       "$here/vexx_log.txt" "$here/vexx_log_previous.txt" "$here/xbox_kernel.log" \\
       "$here/vexx_shaders.bin" "$here/.last-update-check"
 entry=${XDG_DATA_HOME:-$HOME/.local/share}/applications/vexx-recompiled.desktop
-grep -qsF "$here/vexx.sh" "$entry" && rm -f "$entry"
+grep -qsxF "Icon=$here/icon.svg" "$entry" && rm -f "$entry"
 rm -f "$here/uninstall.sh"
 echo "Removed. Your saved games and settings are still in $here"
 """
@@ -249,7 +260,8 @@ def exec_quote(path):
 def has_menu_entry(dest):
     try:
         with open(os.path.join(DATA, "applications", APP + ".desktop"), encoding="utf-8") as fh:
-            return os.path.join(dest, "vexx.sh") in fh.read()
+            # The Icon line holds the folder as it is; Exec's is escaped.
+            return "Icon=%s\n" % os.path.join(dest, "icon.svg") in fh.read()
     except OSError:
         return False
 
@@ -271,10 +283,13 @@ def finish(dest, shortcuts):
     os.makedirs(os.path.join(dest, "saves"), exist_ok=True)
     if shortcuts:
         apps = os.path.join(DATA, "applications")
+        launcher = os.path.join(dest, "vexx.sh")
+        # GLib looks for the program before it turns %% back into %.
+        command = ("/bin/sh " if "%" in launcher else "") + exec_quote(launcher)
         write(os.path.join(apps, APP + ".desktop"),
               "[Desktop Entry]\nType=Application\nName=Vexx\nComment=Vexx - Recompiled\n"
               "Exec=%s\nIcon=%s\nTerminal=false\nCategories=Game;\n"
-              % (exec_quote(os.path.join(dest, "vexx.sh")), os.path.join(dest, "icon.svg")), 0o755)
+              % (command, os.path.join(dest, "icon.svg")), 0o755)
         if shutil.which("update-desktop-database"):
             subprocess.run(["update-desktop-database", "-q", apps], stderr=subprocess.DEVNULL)
 
@@ -309,7 +324,14 @@ def build(ui, args, log):
         raise Problem(error or "Building the game failed.")
 
 
+def interrupted(signum, frame):
+    raise KeyboardInterrupt
+
+
 def main():
+    # The terminal closed, or asked to stop: as Ctrl+C, so the compilers stop too.
+    for s in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(s, interrupted)
     ap = argparse.ArgumentParser(prog="VexxSetup-Linux.run", description="Installs Vexx - Recompiled from your "
                                  "own Vexx Xbox disc image.")
     ap.add_argument("image", nargs="?", help="the .iso; asked for when not given")
@@ -325,7 +347,8 @@ def main():
         version = fh.read().strip()
     ui = UI(opts.silent)
     log_path = os.path.join(CACHE, APP + "-setup.log")
-    print("%s %s" % (TITLE, version))
+    print("%s %s" % (TITLE, version), flush=True)
+    logged = False
 
     existing = installed(dest)
     # Run again over an installed copy with no image: an update.
@@ -358,6 +381,7 @@ def main():
         os.makedirs(dest, exist_ok=True)
         try:
             with open(log_path, "w", encoding="utf-8") as log:
+                logged = True
                 log.write("%s %s %s\n" % (TITLE, version, " ".join(sys.argv[1:])))
                 build(ui, ["--update", dest] if update else [image, dest], log)
         except BaseException:
@@ -374,7 +398,7 @@ def main():
         print("\nCancelled.")
         return 130
     except Problem as e:
-        detail = "\n\nDetails are in %s" % log_path if os.path.exists(log_path) else ""
+        detail = "\n\nDetails are in %s" % log_path if logged else ""
         ui.message(str(e) + detail, error=True)
         return 2
     except OSError as e:
