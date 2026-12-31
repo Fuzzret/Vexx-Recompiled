@@ -434,6 +434,10 @@ static GLuint link_program(const char *vs, const char *fs)
     glAttachShader(p, v);
     glAttachShader(p, f);
     glLinkProgram(p);
+    /* Detached, or the driver keeps each shader's source and compiled form for
+     * as long as the program: megabytes a level. */
+    glDetachShader(p, v);
+    glDetachShader(p, f);
     glDeleteShader(v);
     glDeleteShader(f);
     glGetProgramiv(p, GL_LINK_STATUS, &ok);
