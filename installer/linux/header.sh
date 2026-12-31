@@ -27,8 +27,9 @@ trap 'rm -rf "$work"' EXIT
 trap 'exit 130' INT TERM HUP
 
 echo "Unpacking the installer..."
-if ! tail -n +@SKIP@ "$0" | tar -xJf - -C "$work"; then
-    say "The installer could not be unpacked. The download may be incomplete, or the disk full."
+# tar says the same thing for each of thousands of files: one message instead.
+if ! tail -n +@SKIP@ "$0" | tar -xJf - -C "$work" 2>/dev/null; then
+    say "The installer could not be unpacked into $cache. The download may be incomplete, or there is less than 1 GB free there."
     exit 1
 fi
 "$work/python/bin/python3" -I "$work/setup.py" "$@"

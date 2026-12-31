@@ -369,6 +369,11 @@ def main():
         need = 1.0 if update else 3.5
         if free_gb(dest) < need:
             raise Problem("Not enough free space in %s: %.1f GB are needed." % (dest, need))
+        # HERE is in the cache folder, often on the same drive but not always.
+        if free_gb(HERE) < 1.0:
+            raise Problem("Not enough free space in %s: the build needs 1 GB there while it runs.\n\n"
+                          "Point XDG_CACHE_HOME at a folder with more room and run the installer again."
+                          % os.path.dirname(HERE))
         image = None
         if not update:
             image = os.path.abspath(opts.image or ui.ask_image())
