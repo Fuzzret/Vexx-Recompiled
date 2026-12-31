@@ -259,6 +259,9 @@ static int menu_event(const SDL_Event *ev)
             return 1;
         }
         if (!s_menu.open) return 0;
+        if (ev->key.keysym.sym == SDLK_F11          /* fullscreen, as ever */
+            || (ev->key.keysym.sym == SDLK_RETURN && (ev->key.keysym.mod & KMOD_ALT)))
+            return 0;
         switch (ev->key.keysym.sym) {
         case SDLK_UP:        menu_move(-1); break;
         case SDLK_DOWN:      menu_move(1); break;

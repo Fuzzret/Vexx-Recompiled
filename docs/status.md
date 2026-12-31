@@ -12,8 +12,9 @@ an installed copy, title screen, new game into the first level, save, load, quit
 with Back+Start; on a bare Debian 11 root (glibc 2.31): the missing-library
 message, install, and start with software rendering; and, after beta 8, on a
 bare Arch root (glibc 2.44, SDL2 through `sdl2-compat` on SDL3): install,
-update, menus with software rendering. Not checked: a real Linux desktop or Steam Deck, a real pad,
-the keyboard, sound by ear, anything past the first level. The first level
+update, menus with software rendering. Keys sent through a virtual X server
+move and choose in the game's menus and the settings menu. Not checked: a real
+Linux desktop or Steam Deck, a real pad or keyboard, sound by ear, anything past the first level. The first level
 runs at 60 to 67 frames a second there on an RTX 3080 (most of the CPU time is
 WSL's graphics driver); not measured on real Linux.
 
