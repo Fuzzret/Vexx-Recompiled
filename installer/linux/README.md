@@ -5,7 +5,8 @@ It needs no root and no development packages.
 
 **This is new.** Under Windows' WSL (Fedora) the game starts, reads a
 controller, starts a new game, saves and loads; on a bare Debian 11 system it
-installs and starts. It has not been played through, or tried on a Steam Deck
+installs and starts; on a bare Arch system (software rendering) it reaches the
+menus. It has not been played through, or tried on a Steam Deck
 or a real Linux desktop. Please report what happens.
 
 ## What you need
