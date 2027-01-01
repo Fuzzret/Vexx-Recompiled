@@ -4,8 +4,10 @@
 a Windows PC and writes the finished game to the handheld's SD card. You do not
 need to type any commands or install anything else.
 
-**Nobody has played this on a real R36S yet.** It builds correctly, but it may
-run slowly or not start. If you try it, please report how it goes (see
+This is early. One tester reports that it is playable on a real R36S, with long
+streaks coming from the characters
+([issue #19](https://github.com/Fuzzret/Vexx-Recompiled/issues/19)). If you try
+it, please report how it goes (see
 [If something goes wrong](#if-something-goes-wrong)).
 
 ## What you need
@@ -60,7 +62,11 @@ appears after the game has run once.
 | `quality=speed` | Lower resolution, faster. `balanced` is the default, `quality` is sharper |
 | `aspect=4:3` | Or `16:9`, or `stretch` |
 | `language=english` | Or `french`, `german`, `spanish`, `italian` (text and menus; cutscenes too with the European disc) |
-| `remap=a=b,b=a` | Swap buttons |
+| `swap_ab=1`, `swap_xy=1` | Swap A with B, or X with Y (also in the settings menu) |
+| `swap_shoulders=1` | Swap L1 with L2 and R1 with R2 (also in the settings menu) |
+| `remap=a=b,b=a` | Any other button layout |
+| `vertex_upload=safe` | Try this if models are drawn with long streaks (also in the menu) |
+| `run_ahead=0` | Try this next, if the streaks stay. Slower; read at the next start |
 | `invert=right_y` | Flip a stick direction |
 
 ## If something goes wrong

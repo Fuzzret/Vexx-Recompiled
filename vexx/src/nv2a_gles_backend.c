@@ -151,6 +151,14 @@ static char     s_language[16] = "english";    /* [game] language */
 static int      s_smoke_bright  = 55;
 static int      s_smoke_opacity = 35;
 static int      s_volume = 100;          /* [audio] volume, percent */
+/* [controls] swap_ab, swap_xy, swap_shoulders: for pads whose labels sit the
+ * other way round. Applied over remap=, which wins where both name a button. */
+static int      s_swap_ab, s_swap_xy, s_swap_sh;
+/* [graphics] vertex_upload and run_ahead: things to try when a handheld's
+ * driver draws wrongly (issue #19). */
+static int      s_safe_upload;
+static int      s_run_ahead = 1;
+extern void     xbox_InputPadReload(void);   /* xboxrecomp src/input */
 /* [game] background, the Direct3D back end's key: "play" keeps the sound while
  * another window has the focus; "mute" (and its "pause") turns it off. */
 static char     s_background[8] = "mute";
@@ -231,6 +239,8 @@ static void settings_load(void)
             else if (!strcmp(k, "texture_filter")) s_set.filter = !strcmp(v, "point") ? FILT_POINT : FILT_BILINEAR;
             else if (!strcmp(k, "vsync")) s_set.vsync = atoi(v) ? 1 : 0;
             else if (!strcmp(k, "fps_cap")) s_set.fps_cap = clampi(atoi(v), 0, 1000);
+            else if (!strcmp(k, "vertex_upload")) s_safe_upload = !strcmp(v, "safe");
+            else if (!strcmp(k, "run_ahead")) s_run_ahead = atoi(v) ? 1 : 0;
         } else if (!strcmp(sect, "display")) {
             if (!strcmp(k, "fullscreen")) s_set.fullscreen = atoi(v) ? 1 : 0;
             else if (!strcmp(k, "window_scale")) s_set.window_scale = clampi(atoi(v), 1, 4);
@@ -243,6 +253,9 @@ static void settings_load(void)
         } else if (!strcmp(sect, "controls")) {
             if (!strcmp(k, "remap")) snprintf(s_pad_remap, sizeof s_pad_remap, "%s", v);
             else if (!strcmp(k, "invert")) snprintf(s_pad_invert, sizeof s_pad_invert, "%s", v);
+            else if (!strcmp(k, "swap_ab")) s_swap_ab = atoi(v) ? 1 : 0;
+            else if (!strcmp(k, "swap_xy")) s_swap_xy = atoi(v) ? 1 : 0;
+            else if (!strcmp(k, "swap_shoulders")) s_swap_sh = atoi(v) ? 1 : 0;
         } else if (!strcmp(sect, "game")) {
             if (!strcmp(k, "language")) snprintf(s_language, sizeof s_language, "%s", v);
             else if (!strcmp(k, "background")) snprintf(s_background, sizeof s_background, "%s", v);
@@ -279,11 +292,32 @@ static void keys_apply_env(void)
     }
 }
 
+/* RECOMP_PAD_REMAP for the input code: the swaps, then remap= (the later
+ * entry wins there). A value from the shell is left alone until a swap is
+ * turned on or off. */
+static void pad_apply(int changed)
+{
+    char map[512];
+
+    if (!changed && (getenv("RECOMP_PAD_REMAP")
+                     || !(s_swap_ab || s_swap_xy || s_swap_sh || s_pad_remap[0])))
+        return;
+    snprintf(map, sizeof map, "%s%s%s%s",
+             s_swap_ab ? "a=b, b=a, " : "",
+             s_swap_xy ? "x=y, y=x, " : "",
+             s_swap_sh ? "black=left_trigger, left_trigger=black, "
+                         "white=right_trigger, right_trigger=white, " : "",
+             s_pad_remap);
+    setenv("RECOMP_PAD_REMAP", map, 1);
+    xbox_InputPadReload();
+}
+
 static void settings_apply_env(void)
 {
     const char *q = getenv("VEXX_QUALITY");
     if (q && *q) s_set.quality = quality_from_name(q);
-    if (s_pad_remap[0])  setenv("RECOMP_PAD_REMAP", s_pad_remap, 0);
+    pad_apply(0);
+    if (!s_run_ahead)    setenv("VEXX_AHEAD", "0", 0);
     if (s_pad_invert[0]) setenv("RECOMP_PAD_INVERT", s_pad_invert, 0);
     /* A 4:3 picture should not be drawn for a 16:9 screen: tell the game
      * the TV is widescreen only when it will be shown that way. */
@@ -305,6 +339,10 @@ static void settings_save(void)
     fprintf(f, "texture_filter=%s\n", s_set.filter == FILT_POINT ? "point" : "bilinear");
     fprintf(f, "vsync=%d\n", s_set.vsync);
     fprintf(f, "fps_cap=%d\n", s_set.fps_cap);
+    fprintf(f, "; if models are drawn with long streaks, try vertex_upload=safe, then\n");
+    fprintf(f, ";   run_ahead=0 (both are slower)\n");
+    fprintf(f, "vertex_upload=%s\n", s_safe_upload ? "safe" : "fast");
+    fprintf(f, "run_ahead=%d\n", s_run_ahead);
     fprintf(f, "[display]\n");
     fprintf(f, "fullscreen=%d\n", s_set.fullscreen);
     fprintf(f, "window_scale=%d\n", s_set.window_scale);
@@ -320,6 +358,8 @@ static void settings_save(void)
     fprintf(f, ";   left_trigger right_trigger start back dpad_up dpad_down dpad_left\n");
     fprintf(f, ";   dpad_right left_thumb right_thumb\n");
     fprintf(f, "remap=%s\n", s_pad_remap);
+    fprintf(f, "; swaps: 1 = on. Shoulders: L1 with L2 and R1 with R2\n");
+    fprintf(f, "swap_ab=%d\nswap_xy=%d\nswap_shoulders=%d\n", s_swap_ab, s_swap_xy, s_swap_sh);
     fprintf(f, "; invert: any of left_x left_y right_x right_y\n");
     fprintf(f, "invert=%s\n", s_pad_invert);
     fprintf(f, "[game]\n");
@@ -2110,9 +2150,15 @@ static Prog *prog_for(const ProgKey *key, const Nv2aCombiner *rc, const Nv2aProg
 /* ---- vertex and index memory ----------------------------------------------
  * Two buffers written front to back. A full one is orphaned, so the driver
  * never waits for draws that still read the earlier part. */
-typedef struct { GLuint buf; GLenum target; size_t cap, pos; } Ring;
-static Ring s_vring = { 0, GL_ARRAY_BUFFER, 0, 0 };
-static Ring s_iring = { 0, GL_ELEMENT_ARRAY_BUFFER, 0, 0 };
+typedef struct {
+    GLuint   buf;
+    GLenum   target;
+    size_t   cap, pos;
+    uint8_t *copy;               /* vertex_upload=safe: filled here, then */
+    size_t   copy_cap, pending;  /* handed to GL whole */
+} Ring;
+static Ring s_vring = { 0, GL_ARRAY_BUFFER, 0, 0, NULL, 0, 0 };
+static Ring s_iring = { 0, GL_ELEMENT_ARRAY_BUFFER, 0, 0, NULL, 0, 0 };
 
 static int rings_init(void)
 {
@@ -2130,6 +2176,19 @@ static int rings_init(void)
 static void *ring_map(Ring *r, size_t n, size_t *at)
 {
     n = (n + 15) & ~(size_t)15;
+    if (s_safe_upload) {
+        if (n > r->copy_cap) {
+            uint8_t *p = realloc(r->copy, n);
+            if (!p) return NULL;
+            r->copy = p;
+            r->copy_cap = n;
+        }
+        r->pending = n;
+        r->pos = r->cap;         /* back to fast: starts a new buffer */
+        *at = 0;
+        return r->copy;
+    }
+    r->pending = 0;
     if (r->pos + n > r->cap) {
         if (n > r->cap) r->cap = n + n / 2;
         glBufferData(r->target, (GLsizeiptr)r->cap, NULL, GL_STREAM_DRAW);
@@ -2139,6 +2198,14 @@ static void *ring_map(Ring *r, size_t n, size_t *at)
     r->pos += n;
     return glMapBufferRange(r->target, (GLintptr)*at, (GLsizeiptr)n,
                             GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_RANGE_BIT | GL_MAP_UNSYNCHRONIZED_BIT);
+}
+
+/* After writing what ring_map returned. */
+static void ring_unmap(Ring *r)
+{
+    if (r->pending) glBufferData(r->target, (GLsizeiptr)r->pending, r->copy, GL_STREAM_DRAW);
+    else glUnmapBuffer(r->target);
+    r->pending = 0;
 }
 
 /* ---- attributes ------------------------------------------------------------ */
@@ -2430,13 +2497,13 @@ static void be_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     m = ring_map(&s_vring, (size_t)nv * sizeof(Nv2aVertex), &at);
     if (!m) return;
     memcpy(m, b->vertices, (size_t)nv * sizeof(Nv2aVertex));
-    glUnmapBuffer(GL_ARRAY_BUFFER);
+    ring_unmap(&s_vring);
     if (b->indices) {
         m = ring_map(&s_iring, (size_t)b->count * (nv <= 65536 ? 2 : 4), &iat);
         if (!m) return;
         if (nv <= 65536) for (i = 0; i < b->count; i++) ((uint16_t *)m)[i] = (uint16_t)b->indices[i];
         else memcpy(m, b->indices, (size_t)b->count * 4);
-        glUnmapBuffer(GL_ELEMENT_ARRAY_BUFFER);
+        ring_unmap(&s_iring);
     }
 #define VX(a, n, ty, norm, f) \
     glVertexAttribPointer(a, n, ty, norm, sizeof(Nv2aVertex), (void *)(at + offsetof(Nv2aVertex, f)))
@@ -2559,7 +2626,7 @@ static int be_draw_program(const Nv2aSurface *s, const Nv2aProgramBatch *pb)
             m = (uint8_t *)ring_map(&s_vring, total, &at);
             if (!m) return 1;
             for (i = 0; i < ngroup; i++) memcpy(m + goff[i], g_lo[i], bytes[i]);
-            glUnmapBuffer(GL_ARRAY_BUFFER);
+            ring_unmap(&s_vring);
         }
     }
     attr_arrays(used, arrays);
@@ -2624,7 +2691,7 @@ static int be_draw_program(const Nv2aSurface *s, const Nv2aProgramBatch *pb)
             } else {
                 for (i = 0; i < count; i++) ((uint16_t *)im)[i] = (uint16_t)(pb->idx[i] - pb->min_index);
             }
-            glUnmapBuffer(GL_ELEMENT_ARRAY_BUFFER);
+            ring_unmap(&s_iring);
             glDrawElements(mode, (GLsizei)count, wide ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT, (void *)iat);
         } else {
             glDrawArrays(mode, 0, (GLsizei)count);

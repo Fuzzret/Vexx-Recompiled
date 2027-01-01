@@ -64,7 +64,21 @@ scenery. Not compared with Windows or an Xbox.
 Fixed on the way: no controller reached the game on Linux or the R36S (issue
 #14), x86-64 crashed at start, and saving said the disk was full.
 
-## Resume here (2026-12-29)
+## Resume here (2027-01-01)
+
+v0.1.0-beta.9 is published and PR #18 is merged. The R36S runs on a real device
+(issue #19, from the tester of #14), with long streaks coming from the
+characters.
+
+On the branch `r36s-streaks-buttons`, not released: button swaps and two things
+for the tester to try, `vertex_upload=safe` and `run_ahead=0`. Neither is known
+to fix the streaks. The cause is not known. The ARM build was run under
+qemu-aarch64 with Mesa's software renderer (scripts in `local-tools/arm/`): the
+character in the main menu draws without streaks, also with the drawing thread
+delayed. No level was reached there, and the attract movie is a video, so it
+shows nothing about the renderer.
+
+## Earlier: after beta 7 (2026-12-29)
 
 v0.1.0-beta.7 is out, tagged on the `europe-release` branch, merged to `main`. What was done overnight on 2026-12-27 and how it was checked: [overnight-2026-12-27.md](overnight-2026-12-27.md).
 
