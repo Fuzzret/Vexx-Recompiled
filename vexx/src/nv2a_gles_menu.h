@@ -19,10 +19,11 @@ extern void xa2_set_volume(float volume);    /* xboxrecomp src/apu */
 
 
 enum { M_RESUME, M_QUALITY, M_SCALE, M_ASPECT, M_FILTER, M_VSYNC, M_CAP,
-       M_FULLSCREEN, M_VOLUME, M_BACKGROUND, M_LANGUAGE, M_LEVELS, M_QUIT, M_COUNT };
+       M_FULLSCREEN, M_VOLUME, M_BACKGROUND, M_LANGUAGE, M_SWAP_AB, M_SWAP_XY,
+       M_SWAP_SH, M_UPLOAD, M_LEVELS, M_QUIT, M_COUNT };
 
 #define MENU_W    248
-#define MENU_ROW  12
+#define MENU_ROW  10          /* all of it must fit 240 lines, doubled */
 #define MENU_H    (34 + M_COUNT * MENU_ROW + 30)
 #define LV_ROWS   M_COUNT     /* the level list fills the same space */
 
@@ -115,6 +116,14 @@ static void menu_label(int item, char *name, char *value, size_t n)
                      snprintf(value, n, "%s", strcmp(s_background, "play") ? "off" : "on"); break;
     case M_LANGUAGE: snprintf(name, n, "Language (next start)");
                      snprintf(value, n, "%s", s_language); break;
+    case M_SWAP_AB:  snprintf(name, n, "Swap A and B");
+                     snprintf(value, n, "%s", s_swap_ab ? "on" : "off"); break;
+    case M_SWAP_XY:  snprintf(name, n, "Swap X and Y");
+                     snprintf(value, n, "%s", s_swap_xy ? "on" : "off"); break;
+    case M_SWAP_SH:  snprintf(name, n, "Swap L1/L2 and R1/R2");
+                     snprintf(value, n, "%s", s_swap_sh ? "on" : "off"); break;
+    case M_UPLOAD:   snprintf(name, n, "Vertex upload");
+                     snprintf(value, n, "%s", s_safe_upload ? "safe" : "fast"); break;
     case M_LEVELS:   snprintf(name, n, "Level select..."); break;
     default:         snprintf(name, n, "%s", s_menu.quit_armed ? "Press again to quit" : "Quit the game"); break;
     }
@@ -267,6 +276,10 @@ static void menu_change(int dir)
         for (i = 0; i < 5 && strcmp(langs[i], s_language); i++) {}
         snprintf(s_language, sizeof s_language, "%s", langs[menu_step(i < 5 ? i : 0, d, 5)]);
         break;
+    case M_SWAP_AB: s_swap_ab = !s_swap_ab; pad_apply(1); break;
+    case M_SWAP_XY: s_swap_xy = !s_swap_xy; pad_apply(1); break;
+    case M_SWAP_SH: s_swap_sh = !s_swap_sh; pad_apply(1); break;
+    case M_UPLOAD:  s_safe_upload = !s_safe_upload; break;
     }
     if (scale_halves() != scale) s_menu.new_targets = 1;
     s_menu.quit_armed = 0;
@@ -300,8 +313,12 @@ static int menu_event(const SDL_Event *ev)
         case SDL_CONTROLLER_BUTTON_DPAD_DOWN:  menu_move(1); break;
         case SDL_CONTROLLER_BUTTON_DPAD_LEFT:  menu_change(-1); break;
         case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: menu_change(1); break;
-        case SDL_CONTROLLER_BUTTON_A:          menu_change(0); break;
-        case SDL_CONTROLLER_BUTTON_B:          menu_back(); break;
+        case SDL_CONTROLLER_BUTTON_A:
+            if (s_swap_ab) menu_back(); else menu_change(0);
+            break;
+        case SDL_CONTROLLER_BUTTON_B:
+            if (s_swap_ab) menu_change(0); else menu_back();
+            break;
         }
         return 0;                  /* the quit combo sees buttons too */
     }
