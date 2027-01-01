@@ -958,7 +958,7 @@ index 664efad..6162ab6 100644
   * window, so the mouse keeps working normally in other apps.
   */
 diff --git a/src/input/xinput_device.c b/src/input/xinput_device.c
-index 5175387..9230b12 100644
+index 5175387..6f7513e 100644
 --- a/src/input/xinput_device.c
 +++ b/src/input/xinput_device.c
 @@ -13,6 +13,8 @@
@@ -970,7 +970,7 @@ index 5175387..9230b12 100644
  #include <stdlib.h>
  #include <string.h>
  
-@@ -48,6 +50,93 @@ static void keyboard_merge(XBOX_INPUT_STATE *pState)
+@@ -48,6 +50,94 @@ static void keyboard_merge(XBOX_INPUT_STATE *pState)
      pState->dwPacketNumber = kb.dwPacketNumber;
  }
  
@@ -1060,11 +1060,12 @@ index 5175387..9230b12 100644
 +
 +void xbox_InputPadReload(void) { s_remap_ready = 0; }
 +void xbox_InputPadRumbleEnable(int on) { s_rumble_off = !on; }
++void xbox_InputPadCapture(int on) { s_capture = on; }
 +
  /* ======================================================================== */
  #if defined(_WIN32)
  /* ====================  XInput backend  ================================== */
-@@ -123,6 +212,9 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
+@@ -123,6 +213,9 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
      pState->Gamepad.sThumbRX = xi_state.Gamepad.sThumbRX;
      pState->Gamepad.sThumbRY = xi_state.Gamepad.sThumbRY;
  
@@ -1074,7 +1075,7 @@ index 5175387..9230b12 100644
      if (dwPort == 0)
          keyboard_merge(pState);
  
-@@ -141,11 +233,31 @@ DWORD xbox_InputSetState(DWORD dwPort, const XBOX_VIBRATION *pVibration)
+@@ -141,11 +234,29 @@ DWORD xbox_InputSetState(DWORD dwPort, const XBOX_VIBRATION *pVibration)
      if (dwPort >= XBOX_MAX_CONTROLLERS || !pVibration)
          return ERROR_DEVICE_NOT_CONNECTED;
  
@@ -1085,8 +1086,6 @@ index 5175387..9230b12 100644
      return XInputSetState(dwPort, &xi_vib);
  }
  
-+void xbox_InputPadCapture(int on) { s_capture = on; }
-+
 +int xbox_InputPadHeld(void)
 +{
 +    XINPUT_STATE st;
@@ -1108,15 +1107,17 @@ index 5175387..9230b12 100644
  BOOL xbox_InputIsConnected(DWORD dwPort)
  {
      if (dwPort >= XBOX_MAX_CONTROLLERS) return FALSE;
-@@ -348,6 +460,7 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
+@@ -348,6 +459,9 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
          (SHORT)(-1 - SDL_GameControllerGetAxis(c, SDL_CONTROLLER_AXIS_RIGHTY));
      SDL_UnlockJoysticks();
  
 +    pad_remap(&pState->Gamepad);
++    if (dwPort == 0 && s_capture)      /* its buttons are going to a settings page */
++        memset(&pState->Gamepad, 0, sizeof pState->Gamepad);
      if (dwPort == 0)
          keyboard_merge(pState);
      return ERROR_SUCCESS;
-@@ -368,8 +481,8 @@ DWORD xbox_InputSetState(DWORD dwPort, const XBOX_VIBRATION *pVibration)
+@@ -368,8 +482,8 @@ DWORD xbox_InputSetState(DWORD dwPort, const XBOX_VIBRATION *pVibration)
  
      /* SDL rumble needs a duration; refresh for ~1s on each call (the game
       * polls vibration continuously). */
@@ -1460,7 +1461,7 @@ index 38aeeaf..163d11f 100644
      {
          uint64_t ticks = (uint64_t)(now.QuadPart - origin.QuadPart);
 diff --git a/src/kernel/kernel_path.c b/src/kernel/kernel_path.c
-index b23dcb9..b7120ef 100644
+index b23dcb9..fed2d61 100644
 --- a/src/kernel/kernel_path.c
 +++ b/src/kernel/kernel_path.c
 @@ -38,6 +38,19 @@ static int match_prefix(const char* path, const char* prefix)
@@ -1509,7 +1510,19 @@ index b23dcb9..b7120ef 100644
      {
          WCHAR remainder_wide[MAX_PATH];
          MultiByteToWideChar(CP_ACP, 0, remainder, -1, remainder_wide, MAX_PATH);
-@@ -912,8 +929,10 @@ BOOL xbox_translate_path(const char* xbox_path, xbox_host_char* host_path_buf, D
+@@ -775,6 +792,11 @@ static void fold_case(char *path, size_t keep)
+         if (!(exact || folded) || !end)
+             return;
+         comp = end + 1;
++        /* "UDATA//41430005" is how the save paths come out: without this the
++         * empty component ends the folding, and the game, which names a save
++         * folder in the other case, cannot write its save. */
++        while (*comp == '/')
++            comp++;
+     }
+ }
+ void xbox_path_init(const char* game_dir, const char* save_dir)
+@@ -912,8 +934,10 @@ BOOL xbox_translate_path(const char* xbox_path, xbox_host_char* host_path_buf, D
          if (digit) {
              snprintf(host_path_buf, buf_size, "%s/Partition%c.img",
                       s_save_dir, digit);
@@ -4092,7 +4105,7 @@ index 0b2d723..e747e93 100644
  /* A run that recurses produces trace lines without limit, and the useful
   * window is rarely the first few thousand. The budget stops a diagnostic from
 diff --git a/src/kernel/xbox_memory_layout.c b/src/kernel/xbox_memory_layout.c
-index 36739a1..b7b82ce 100644
+index 36739a1..8624aeb 100644
 --- a/src/kernel/xbox_memory_layout.c
 +++ b/src/kernel/xbox_memory_layout.c
 @@ -588,6 +588,7 @@ static const struct { uint32_t offset; uint32_t idle_mask; } NV2A_IDLE[] = {
@@ -4140,11 +4153,17 @@ index 36739a1..b7b82ce 100644
      /* One trap at a time. The page is open process-wide while the store is
       * emulated, so a second thread trapping in that window would have its
       * page closed under it by the first thread's mprotect and fault inside
-@@ -752,6 +767,28 @@ static void ac97_arm_write_trap(void)
+@@ -747,11 +762,33 @@ static void ac97_arm_write_trap(void)
+     return;
+ #endif
+     g_ac97_page = (char *)g_mcpx_memory + AC97_NABM_OFFSET;
+-#if !defined(_WIN32) && defined(__aarch64__)
++#if !defined(_WIN32)        /* arm64, or x86-64 Linux: see above */
+     (void)old;
      g_ac97_hsize = (size_t)sysconf(_SC_PAGESIZE);
      if (g_ac97_hsize < AC97_TRAP_BYTES)
          g_ac97_hsize = AC97_TRAP_BYTES;
-+#if defined(__linux__) && defined(SYS_memfd_create)
++#if defined(__aarch64__) && defined(__linux__) && defined(SYS_memfd_create)
 +    {
 +        /* The page mapped twice, read-only where the title sees it and
 +         * writable elsewhere, so that servicing a write does not have to open
@@ -4380,7 +4399,20 @@ index 36739a1..b7b82ce 100644
      h = CreateThread(NULL, 0, xbox_watchdog_thread, NULL, 0, NULL);
      if (h)
          CloseHandle(h);
-@@ -2911,7 +3067,19 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
+@@ -2907,11 +3063,31 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
+          * instead. Each fixed window is carved out of the span as it is
+          * mapped, and guest_vmem's range is handed over just before
+          * guest_vmem_init. Off by default; the stock span is unchanged. */
+-        if (ext_vma_span(g_span_size)) {
++        /* A span that reaches the contiguous window needs the whole of it held
++         * too: on x86-64 Linux a library or the C heap's own mappings sit just
++         * above a fresh 2 GB span, exactly where 0x80000000 has to go. A build
++         * with a fixed address has that room free anyway. */
++        if (ext_vma_span(g_span_size)
++#ifndef RECOMP_FIXED_BASE
++            || (sizeof(void *) == 8 && g_span_size == XBOX_CONTIG_BASE)
++#endif
++            ) {
              g_span_size = (size_t)1 << 32;
              g_span_whole_window = 1;
          }
@@ -4400,7 +4432,7 @@ index 36739a1..b7b82ce 100644
          if (g_span_base) {
              VirtualFree(g_span_base, g_memory_size, MEM_RELEASE);
              g_memory_base = MapViewOfFileEx(g_mapping_handle,
-@@ -2950,6 +3118,10 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
+@@ -2950,6 +3126,10 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
          }
      }
  
@@ -4411,7 +4443,7 @@ index 36739a1..b7b82ce 100644
      if (!g_memory_base) {
          fprintf(stderr, "xbox_MemoryLayoutInit: failed to map base view (%zu KB)\n",
                  g_memory_size / 1024);
-@@ -4035,6 +4207,7 @@ void xbox_MemoryLayoutShutdown(void)
+@@ -4035,6 +4215,7 @@ void xbox_MemoryLayoutShutdown(void)
   * a real allocator; none has yet.
   */
  static uint32_t g_reserve_next;
@@ -4419,7 +4451,7 @@ index 36739a1..b7b82ce 100644
  
  uint32_t xbox_ReserveAlloc(uint32_t size, uint32_t align)
  {
-@@ -4047,6 +4220,11 @@ uint32_t xbox_ReserveAlloc(uint32_t size, uint32_t align)
+@@ -4047,6 +4228,11 @@ uint32_t xbox_ReserveAlloc(uint32_t size, uint32_t align)
      if (!g_reserve_next)
          g_reserve_next = (uint32_t)g_xbox_total_ram;
  
@@ -4431,7 +4463,7 @@ index 36739a1..b7b82ce 100644
      base = (g_reserve_next + align - 1) & ~(align - 1);
      if ((size_t)base + size > g_memory_size)
          return 0;
-@@ -4114,8 +4292,10 @@ static SRWLOCK g_heap_lock = SRWLOCK_INIT;
+@@ -4114,8 +4300,10 @@ static SRWLOCK g_heap_lock = SRWLOCK_INIT;
  int xbox_HeapReclaimEnabled(void)
  {
      static int on = -1;
@@ -4444,7 +4476,7 @@ index 36739a1..b7b82ce 100644
      return on;
  }
  
-@@ -4382,11 +4562,21 @@ void xbox_FreeThreadStack(uint32_t stack_top)
+@@ -4382,11 +4570,21 @@ void xbox_FreeThreadStack(uint32_t stack_top)
  
  static uint8_t  g_contig_used[CONTIG_PAGES] = { CONTIG_RESERVED };
                                                 /* 1 = page belongs to a block */
@@ -4466,7 +4498,7 @@ index 36739a1..b7b82ce 100644
  static uint32_t g_contig_peak_pages;
  static DWORD    g_contig_t0;
  static volatile LONG g_contig_lock;
-@@ -4430,6 +4620,11 @@ static void contig_take(uint32_t first, uint32_t n)
+@@ -4430,6 +4628,11 @@ static void contig_take(uint32_t first, uint32_t n)
  {
      uint32_t end = (first + n) * CONTIG_PAGE;
  
@@ -4478,7 +4510,7 @@ index 36739a1..b7b82ce 100644
      memset(&g_contig_used[first], 1, n);
      g_contig_len[first] = n;
      g_contig_pages_in_use += n;
-@@ -4438,7 +4633,7 @@ static void contig_take(uint32_t first, uint32_t n)
+@@ -4438,7 +4641,7 @@ static void contig_take(uint32_t first, uint32_t n)
      if (end > g_contig_high)
          g_contig_high = end;
      while (g_contig_first_free < CONTIG_PAGES
@@ -4487,7 +4519,7 @@ index 36739a1..b7b82ce 100644
          g_contig_first_free++;
  }
  
-@@ -4467,9 +4662,39 @@ static int contig_avoid_image(void)
+@@ -4467,9 +4670,39 @@ static int contig_avoid_image(void)
      return on;
  }
  
@@ -4529,7 +4561,7 @@ index 36739a1..b7b82ce 100644
          return 0;
      return !(avoid_image && g_xbox_image_hi
               && q >= g_xbox_image_lo / CONTIG_PAGE
-@@ -4480,6 +4705,7 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
+@@ -4480,6 +4713,7 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
                                  uint32_t phys_lo, uint32_t phys_hi)
  {
      uint32_t n, align_pages, lo_page, limit, p, q, pass, result = 0;
@@ -4537,7 +4569,7 @@ index 36739a1..b7b82ce 100644
  
      if (alignment < CONTIG_PAGE) alignment = CONTIG_PAGE;
      if (alignment & (alignment - 1)) {            /* round up to a power of 2 */
-@@ -4498,8 +4724,12 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
+@@ -4498,8 +4732,12 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
  
      contig_lock();
      if (lo_page < g_contig_first_free) lo_page = g_contig_first_free;
@@ -4552,7 +4584,7 @@ index 36739a1..b7b82ce 100644
          p = (lo_page + align_pages - 1) & ~(align_pages - 1);
          while ((uint64_t)p + n <= limit) {
              /* A request free to go above 16 MB steps over the low reserve. */
-@@ -4508,7 +4738,7 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
+@@ -4508,7 +4746,7 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
                  p = (CONTIG_LOW_RESERVE_END + align_pages - 1) & ~(align_pages - 1);
                  continue;
              }
@@ -4561,7 +4593,7 @@ index 36739a1..b7b82ce 100644
                  ;
              if (q == p + n) {
                  contig_take(p, n);
-@@ -4516,7 +4746,7 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
+@@ -4516,7 +4754,7 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
                  break;
              }
              /* Skip the run that stopped us, then realign. */
@@ -4570,7 +4602,7 @@ index 36739a1..b7b82ce 100644
              p = (q + align_pages - 1) & ~(align_pages - 1);
          }
      }
-@@ -4526,7 +4756,7 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
+@@ -4526,7 +4764,7 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
      } else {
          uint32_t best = 0, run = 0;
          for (q = 0; q < CONTIG_USABLE; q++) {
@@ -4579,7 +4611,7 @@ index 36739a1..b7b82ce 100644
              if (run > best) best = run;
          }
          fprintf(stderr, "  [CONTIG] arena exhausted (%u requested, align %u, "
-@@ -4575,8 +4805,8 @@ void xbox_ContiguousClaim(uint32_t va, uint32_t size)
+@@ -4575,8 +4813,8 @@ void xbox_ContiguousClaim(uint32_t va, uint32_t size)
          return;
      contig_lock();
      for (q = first; q < first + n; q += run) {
@@ -4590,7 +4622,7 @@ index 36739a1..b7b82ce 100644
              ;
          contig_take(q, run);
          g_contig_allocs++;
-@@ -4585,7 +4815,7 @@ void xbox_ContiguousClaim(uint32_t va, uint32_t size)
+@@ -4585,7 +4823,7 @@ void xbox_ContiguousClaim(uint32_t va, uint32_t size)
      contig_unlock();
  }
  
@@ -4599,7 +4631,7 @@ index 36739a1..b7b82ce 100644
   * window, 0 if this arena never handed it out -- the caller decides whether
   * that is someone else's. */
  int xbox_ContiguousFree(uint32_t va)
-@@ -4596,9 +4826,9 @@ int xbox_ContiguousFree(uint32_t va)
+@@ -4596,9 +4834,9 @@ int xbox_ContiguousFree(uint32_t va)
      if (va < XBOX_CONTIG_BASE
              || (uint64_t)va >= (uint64_t)XBOX_CONTIG_BASE + XBOX_CONTIG_SIZE)
          return 0;
@@ -4611,7 +4643,7 @@ index 36739a1..b7b82ce 100644
          return 1;
      first = (va - XBOX_CONTIG_BASE) / CONTIG_PAGE;
  
-@@ -4613,7 +4843,14 @@ int xbox_ContiguousFree(uint32_t va)
+@@ -4613,7 +4851,14 @@ int xbox_ContiguousFree(uint32_t va)
          }
          return 0;
      }
@@ -4627,7 +4659,7 @@ index 36739a1..b7b82ce 100644
      g_contig_len[first] = 0;
      g_contig_pages_in_use -= n;
      if (first < g_contig_first_free)
-@@ -4636,7 +4873,7 @@ uint32_t xbox_ContiguousBlockSize(uint32_t va)
+@@ -4636,7 +4881,7 @@ uint32_t xbox_ContiguousBlockSize(uint32_t va)
          return 0;
      page = (va - XBOX_CONTIG_BASE) / CONTIG_PAGE;
      contig_lock();
@@ -4636,7 +4668,7 @@ index 36739a1..b7b82ce 100644
          first = page;
          while (first > 0 && !g_contig_len[first])
              first--;
-@@ -4647,6 +4884,31 @@ uint32_t xbox_ContiguousBlockSize(uint32_t va)
+@@ -4647,6 +4892,31 @@ uint32_t xbox_ContiguousBlockSize(uint32_t va)
      return result;
  }
  
@@ -4668,7 +4700,7 @@ index 36739a1..b7b82ce 100644
  /* High-water mark of the window: everything below it was, at some point,
   * memory a MmAllocateContiguousMemory call returned.
   *
-@@ -4742,6 +5004,12 @@ void xbox_PhysNoteRamName(uint32_t va)
+@@ -4742,6 +5012,12 @@ void xbox_PhysNoteRamName(uint32_t va)
      }
  }
  
@@ -4695,6 +4727,138 @@ index 60f52db..8648606 100644
  /* High-water mark (never decreases) and current usage, in bytes. */
  uint32_t xbox_ContiguousAllocatedBytes(void);
  /* One byte per 4 KB page of the window, nonzero while the page is allocated
+diff --git a/src/platform/mmio_decode_x86_64.h b/src/platform/mmio_decode_x86_64.h
+index 1f9836e..595c7f2 100644
+--- a/src/platform/mmio_decode_x86_64.h
++++ b/src/platform/mmio_decode_x86_64.h
+@@ -15,7 +15,10 @@
+  * decoded with its disp32, so its length is right too.
+  *
+  * Covered forms: MOV 88/89 8A/8B, MOV moffs A0-A3, MOVZX 0F B6/B7, MOVSX
+- * 0F BE/BF, MOV r/m,imm C6/C7, MOVD/MOVQ 0F 6E/7E between XMM and r/m, and
++ * 0F BE/BF, MOV r/m,imm C6/C7, the two-operand ALU forms in both directions
++ * for ADD/OR/AND/SUB/XOR/CMP, group 1 with an immediate (80/81/83, not
++ * ADC/SBB), TEST (84/85, F6/F7 /0 and /1) -- clang folds a register read into
++ * these -- MOVD/MOVQ 0F 6E/7E between XMM and r/m, and
+  * MOVUPS/MOVAPS 0F 10/11 (four dword accesses). Anything else returns 0 and
+  * logs the faulting RIP plus the first eight opcode bytes once per unique
+  * opcode -- stepping an instruction that was not understood corrupts the
+@@ -203,6 +206,41 @@ static inline uint64_t mmio_x86_imm(const uint8_t *p, int size, int *len)
+                                       | ((uint32_t)p[3] << 24));
+ }
+ 
++/* a OP b at the given width, with the flags a following jcc reads: ZF, SF, CF
++ * and OF. op is numbered as bits 5:3 of the two-operand opcodes: 0 ADD, 1 OR,
++ * 4 AND (and TEST), 5 SUB, 6 XOR, 7 CMP. As mmio_decode.h's, for Windows. */
++static inline uint64_t mmio_x86_alu(mmio_ctx_t *uc, int op, uint64_t a,
++                                    uint64_t b, int size)
++{
++    uint64_t m = mmio_x86_size_mask(size), sign = 1ULL << (size * 8 - 1), r;
++    int cf = 0, of = 0;
++    greg_t f = uc->uc_mcontext.gregs[REG_EFL];
++
++    a &= m; b &= m;
++    switch (op) {
++    case 0:
++        r  = (a + b) & m;
++        cf = r < a;
++        of = ((~(a ^ b) & (a ^ r)) & sign) != 0;
++        break;
++    case 5: case 7:
++        r  = (a - b) & m;
++        cf = a < b;
++        of = (((a ^ b) & (a ^ r)) & sign) != 0;
++        break;
++    case 1:  r = a | b; break;
++    case 6:  r = a ^ b; break;
++    default: r = a & b; break;
++    }
++    f &= ~(greg_t)(0x0001 | 0x0040 | 0x0080 | 0x0800);
++    if (cf)       f |= 0x0001;                              /* CF */
++    if (r == 0)   f |= 0x0040;                              /* ZF */
++    if (r & sign) f |= 0x0080;                              /* SF */
++    if (of)       f |= 0x0800;                              /* OF */
++    uc->uc_mcontext.gregs[REG_EFL] = f;
++    return r;
++}
++
+ /* One-shot diagnostic: one line per unique opcode prefix, not per fault. A
+  * title can take thousands of faults on a form that is not decoded, and a
+  * line per fault both floods the log and hides the other forms. */
+@@ -286,7 +324,73 @@ static inline int mmio_emulate_x86_64(mmio_ctx_t *uc, uint32_t off, void *dev,
+     op = ip + prefix;
+     size = rex_w ? 8 : (has66 ? 2 : 4);
+ 
++    /* Two-operand ALU: bit 0 clear is the byte form; bit 1 set makes the
++     * register the destination. 10-1B (ADC/SBB) are not decoded. */
++    if (op[0] < 0x40 && (op[0] & 7) < 4 && (op[0] >> 3) != 2 && (op[0] >> 3) != 3) {
++        int alu = op[0] >> 3;
++
++        if (!(op[0] & 1))
++            size = 1;
++        mlen = mmio_x86_modrm(op + 1, rex_r, rex_b,
++                              &mod, &reg, &rm, &rip_rel);
++        if (mod == 3)
++            goto undecoded;
++        v = rd(dev, off, size);
++        if (op[0] & 2) {                        /* op r, r/m */
++            v = mmio_x86_alu(uc, alu, mmio_x86_read_operand_reg(uc, reg, size, has_rex),
++                             v, size);
++            if (alu != 7)
++                mmio_x86_write_operand_reg(uc, reg, v, size, has_rex);
++        } else {                                /* op r/m, r */
++            v = mmio_x86_alu(uc, alu, v,
++                             mmio_x86_read_operand_reg(uc, reg, size, has_rex), size);
++            if (alu != 7)
++                wr(dev, off, v, size);
++        }
++        MMIO_CTX_SET_PC(uc, MMIO_CTX_PC(uc) + prefix + 1 + mlen);
++        return 1;
++    }
++
+     switch (op[0]) {
++    case 0x84:                                  /* TEST r/m8, r8 */
++    case 0x85: {                                /* TEST r/m, r   */
++        if (op[0] == 0x84)
++            size = 1;
++        mlen = mmio_x86_modrm(op + 1, rex_r, rex_b,
++                              &mod, &reg, &rm, &rip_rel);
++        if (mod == 3)
++            goto undecoded;
++        mmio_x86_alu(uc, 4, rd(dev, off, size),
++                     mmio_x86_read_operand_reg(uc, reg, size, has_rex), size);
++        MMIO_CTX_SET_PC(uc, MMIO_CTX_PC(uc) + prefix + 1 + mlen);
++        return 1;
++    }
++
++    case 0x80: case 0x81: case 0x83:            /* group 1 r/m, imm */
++    case 0xF6: case 0xF7: {                     /* TEST r/m, imm    */
++        int test = op[0] >= 0xF6;
++        int alu;
++
++        mlen = mmio_x86_modrm(op + 1, rex_r, rex_b,
++                              &mod, &reg, &rm, &rip_rel);
++        alu = (op[1] >> 3) & 7;
++        if (mod == 3 || (test ? alu > 1 : alu == 2 || alu == 3))
++            goto undecoded;
++        if (op[0] == 0x80 || op[0] == 0xF6)
++            size = 1;
++        if (op[0] == 0x83) {                    /* imm8, sign-extended */
++            imm = (uint64_t)(int64_t)(int8_t)op[1 + mlen];
++            ilen = 1;
++        } else {
++            imm = mmio_x86_imm(op + 1 + mlen, size, &ilen);
++        }
++        v = mmio_x86_alu(uc, test ? 4 : alu, rd(dev, off, size), imm, size);
++        if (!test && alu != 7)
++            wr(dev, off, v, size);
++        MMIO_CTX_SET_PC(uc, MMIO_CTX_PC(uc) + prefix + 1 + mlen + ilen);
++        return 1;
++    }
++
+     case 0x88:                                  /* MOV r/m8, r8   (store) */
+     case 0x89: {                                /* MOV r/m, r     (store) */
+         if (op[0] == 0x88)
 diff --git a/src/platform/win32_compat.c b/src/platform/win32_compat.c
 index deeb2c2..3781bc9 100644
 --- a/src/platform/win32_compat.c
@@ -4901,6 +5065,85 @@ index c79aeff..ff53f02 100644
      if (ext)
          set_env("RECOMP_EXT_VMA", "1");
      if (avoid)
+diff --git a/tests/mmio_decode_x86_64/CMakeLists.txt b/tests/mmio_decode_x86_64/CMakeLists.txt
+new file mode 100644
+index 0000000..ca4aea8
+--- /dev/null
++++ b/tests/mmio_decode_x86_64/CMakeLists.txt
+@@ -0,0 +1,9 @@
++cmake_minimum_required(VERSION 3.20)
++project(mmio_decode_x86_64_test C)
++set(CMAKE_C_STANDARD 11)
++# Header-only decoder: no runtime to build, just the include path.
++add_executable(mmio_decode_x86_64_test test_main.c)
++target_include_directories(mmio_decode_x86_64_test PRIVATE ../../src/platform)
++enable_testing()
++add_test(NAME mmio_decode_x86_64 COMMAND mmio_decode_x86_64_test)
++set_tests_properties(mmio_decode_x86_64 PROPERTIES SKIP_RETURN_CODE 77)
+diff --git a/tests/mmio_decode_x86_64/test_main.c b/tests/mmio_decode_x86_64/test_main.c
+new file mode 100644
+index 0000000..1360a5d
+--- /dev/null
++++ b/tests/mmio_decode_x86_64/test_main.c
+@@ -0,0 +1,58 @@
++/* The x86-64 Linux trapped-MMIO decoder, ALU and TEST forms: each instruction
++ * runs on ordinary memory and again on a PROT_NONE page serviced by the
++ * decoder; register, memory and CF/ZF/SF/OF must come out the same. */
++#if defined(__x86_64__) && defined(__linux__)
++#define _GNU_SOURCE
++#include <signal.h>
++#include <stdlib.h>
++#include <sys/mman.h>
++#include <unistd.h>
++#include "mmio_decode_x86_64.h"
++
++static uint8_t *page, back[4096];
++static uint64_t rd(void *d, uint32_t off, int n) { uint64_t v = 0; memcpy(&v, back + off, n); return v; }
++static void wr(void *d, uint32_t off, uint64_t v, int n) { memcpy(back + off, &v, n); }
++static void segv(int s, siginfo_t *si, void *u)
++{
++    if (!mmio_emulate_x86_64(u, (uint32_t)((uint8_t *)si->si_addr - page), 0, rd, wr)) _exit(3);
++}
++/* RAX = register operand, RCX = address; returns RAX and flags after. */
++#define OP(name, ins) \
++    static void name(void *p, uint64_t *a, uint64_t *f) { \
++        uint64_t ra = *a, fl; \
++        __asm__ volatile("clc\n\t" ins "\n\tpushfq\n\tpopq %1" : "+a"(ra), "=r"(fl) : "c"(p) : "cc", "memory"); \
++        *a = ra; *f = fl & 0x8C1; }
++#define ALU(n) OP(n##_rm32, #n "l (%%rcx), %%eax") OP(n##_mr32, #n "l %%eax, (%%rcx)") \
++    OP(n##_rm8h, #n "b (%%rcx), %%ah") OP(n##_mr16, #n "w %%ax, (%%rcx)") OP(n##_rm64, #n "q (%%rcx), %%rax") \
++    OP(n##_i8, #n "l $-3, (%%rcx)") OP(n##_i32, #n "l $0x12345678, (%%rcx)") OP(n##_b, #n "b $0x81, (%%rcx)")
++ALU(add) ALU(or) ALU(and) ALU(sub) ALU(xor) ALU(cmp)
++OP(t_r, "testl %%eax, (%%rcx)") OP(t_b, "testb %%ah, (%%rcx)") OP(t_i, "testl $0x80000001, (%%rcx)") OP(t_bi, "testb $0x80, (%%rcx)")
++#define E(n) n##_rm32, n##_mr32, n##_rm8h, n##_mr16, n##_rm64, n##_i8, n##_i32, n##_b
++static void (*ops[])(void *, uint64_t *, uint64_t *) = { E(add), E(or), E(and), E(sub), E(xor), E(cmp), t_r, t_b, t_i, t_bi };
++
++int main(void)
++{
++    static const uint64_t vals[] = { 0, 1, 0x7F, 0x80, 0xFF, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF, 0x12345678, 0x8000000000000000ull, ~0ull, 0xDEADBEEF00FF8001ull };
++    struct sigaction sa = { .sa_sigaction = segv, .sa_flags = SA_SIGINFO };
++    unsigned o, i, j, n = sizeof vals / 8, bad = 0, total = 0;
++    static uint64_t plain[2];
++    sigaction(SIGSEGV, &sa, 0);
++    page = mmap(0, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++    for (o = 0; o < sizeof ops / sizeof *ops; o++)
++        for (i = 0; i < n; i++)
++            for (j = 0; j < n; j++, total++) {
++                uint64_t a = vals[i], fa, b = vals[i], fb;
++                plain[0] = vals[j]; memcpy(back + 0x34, &vals[j], 8);
++                ops[o](plain, &a, &fa);
++                ops[o](page + 0x34, &b, &fb);
++                if (a != b || fa != fb || memcmp(back + 0x34, plain, 8)) {
++                    if (bad++ < 5) printf("op %u: %llx %llx: reg %llx/%llx flags %llx/%llx\n", o, (unsigned long long)vals[i], (unsigned long long)vals[j], (unsigned long long)a, (unsigned long long)b, (unsigned long long)fa, (unsigned long long)fb);
++                }
++            }
++    printf("%u cases, %u differ\n", total, bad);
++    return bad != 0;
++}
++#else
++#include <stdio.h>
++int main(void) { printf("mmio_decode_x86_64: x86-64 Linux only, skipped\n"); return 77; }
++#endif
 diff --git a/tests/nv2a_pb_segment/nv2a_pb_segment_test.c b/tests/nv2a_pb_segment/nv2a_pb_segment_test.c
 index 543f7fb..6d7d15f 100644
 --- a/tests/nv2a_pb_segment/nv2a_pb_segment_test.c

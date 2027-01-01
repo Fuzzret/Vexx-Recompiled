@@ -5,7 +5,8 @@ A static recompilation port of the original Xbox game **Vexx** (Acclaim, 2003), 
 > **No game assets or binaries are included.** You must supply your own legally obtained copy of the game (`default.xbe` and data files).
 
 Two releases are supported: the North American and the European Xbox disc.
-`VexxSetup.exe` and `VexxR36SBuilder.exe` tell them apart themselves. The
+The installers (`VexxSetup.exe`, `VexxSetup-Linux.run` and
+`VexxR36SBuilder.exe`) tell them apart themselves. The
 European one has French, German, Spanish and Italian cutscenes, which follow the
 language setting. The PlayStation 2 and GameCube versions will not work.
 
@@ -14,7 +15,7 @@ language setting. The PlayStation 2 and GameCube versions will not work.
 | Path | Purpose |
 |------|---------|
 | `vexx/` | The game project: CMake build, `main.c` (Windows) and `main_posix.c` (Linux), hand-written recompiled functions (`recomp_manual.c`), NV2A renderers for Direct3D 11 (Windows) and OpenGL ES 3.0 (Linux) |
-| `installer/` | `VexxSetup.exe`: installs the game on Windows from a disc image alone |
+| `installer/` | `VexxSetup.exe` and `VexxSetup-Linux.run`: install the game on Windows or Linux from a disc image alone |
 | `r36s/` | R36S / PortMaster build: Docker cross-build image, build script, launcher |
 | `patches/` | Local changes to XboxRecomp (apply to the upstream commit noted below) |
 | `01`–`04 *.ps1` | Setup, disassemble/recompile, build, and run scripts |
@@ -27,6 +28,13 @@ language setting. The PlayStation 2 and GameCube versions will not work.
 `VexxSetup.exe` needs only your own disc image: choose the `.iso`, press
 Install, and it builds the game on your PC. See
 [installer/README.md](installer/README.md), also for how to build the setup.
+
+## Installing on Linux and the Steam Deck
+
+`VexxSetup-Linux.run` does the same on x86-64 Linux: `sh VexxSetup-Linux.run`,
+choose the `.iso`, and start **Vexx** from your applications menu. It looks for
+newer versions when the game starts and asks before installing one. It is new
+and little tested: see [installer/linux/README.md](installer/linux/README.md).
 
 ## Building
 
@@ -132,7 +140,8 @@ the mouse is only captured while it does. The same bindings can be set with
 environment variables, e.g. `RECOMP_KEY_A="Space"`, which win over the ini at start (a
 change made in the F10 menu replaces them for that run).
 The Linux build reads the same `[keys]` section of its ini, and `language=` in
-`[game]`; it has no menu for them, so edit the file.
+`[game]`. Its settings menu (both sticks clicked, or F10) does not rebind
+controls, so edit the file for those.
 
 ## If something goes wrong (Windows)
 
@@ -157,7 +166,8 @@ screenshot and frame times for each level. It uses its own save folders. See
 ## Linux and the R36S (work in progress)
 
 The same generated code builds for Linux, rendering through OpenGL ES 3.0 on
-SDL2 (`vexx/src/nv2a_gles_backend.c`). On a Linux PC:
+SDL2 (`vexx/src/nv2a_gles_backend.c`). Players need only the installer above;
+to build from a repository on a Linux PC:
 
 ```
 cmake -S vexx -B vexx/build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -185,9 +195,10 @@ Tagging a version (`v0.1.0`) builds a draft release with the R36S
 PortMaster kit: launcher, readmes and the libraries some firmware lacks.
 It never holds game files or the game program, because the program is made
 from code generated from the game. `VexxSetup.exe` (Windows) and
-`VexxR36SBuilder.exe` (R36S) make it on the player's PC from their own disc.
-Both are built with `installer/build_installer.py` and added to the draft by
-hand; they hold no game code either.
+`VexxSetup-Linux.run` (Linux) and `VexxR36SBuilder.exe` (R36S) make it on the
+player's PC from their own disc. The `.exe` files are built with
+`installer/build_installer.py`, the `.run` with `installer/build_linux.py`, and
+all are added to the draft by hand; they hold no game code either.
 
 ### Widescreen
 
@@ -196,7 +207,8 @@ game itself only draws 4:3. For the other two its cameras are widened, so you
 see more of the level at the sides, and flat things (menus, HUD, text,
 movies) are kept in shape in the middle. `stretch` fits the window, up to
 twice as wide as 4:3. It can be changed while playing, in the F10
-menu. Windows only for now.
+menu (Linux and R36S: the settings menu, both stick clicks or F10). Not tried
+on the handheld itself.
 
 ### R36S status
 

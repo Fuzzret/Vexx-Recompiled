@@ -3,6 +3,7 @@
 
     python recompile.py GAME.iso DEST_DIR            the PC game
     python recompile.py --r36s GAME.iso PORTS_DIR    the R36S port
+    python recompile.py --update DEST_DIR            Linux: rebuild an installed copy
 
 Runs from the unpacked payload (see build_installer.py for its layout), with
 the payload folder as the working directory, on the bundled Python and clang.
@@ -10,6 +11,8 @@ Writes DEST_DIR/Vexx/ (the disc's files), DEST_DIR/Vexx.exe and Vexx.pdb.
 With --r36s the payload holds a cross compiler instead, and PORTS_DIR (the
 "ports" folder of the handheld's card) gets Vexx.sh and vexx/: the program
 (vexx.aarch64), the disc's files and the launcher's readme. Settings and saves there are left.
+On Linux (installer/build_linux.py's payload, with Zig as the compiler) the
+program is DEST_DIR/vexx-game; --update takes the disc's files from DEST_DIR.
 
 For the setup window it prints
     @@P <percent> <text>    progress
@@ -28,6 +31,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+LINUX = sys.platform.startswith("linux")
 TRANSLATOR = os.path.join(HERE, "translator")
 sys.path.insert(0, TRANSLATOR)
 
@@ -65,6 +69,12 @@ R36S_LINK = ["-Lsysroot/usr/lib/aarch64-linux-gnu", "-Lsysroot/lib/aarch64-linux
              "-Wl,-rpath-link,sysroot/lib/aarch64-linux-gnu",
              "-Wl,--allow-shlib-undefined", "-Wl,--as-needed", "-fno-use-linker-plugin", "-pie"]
 R36S_LIBS = "SDL2 GLESv2 crypto m pthread".split()
+# For an old glibc, whatever this PC has (build_linux.py compiles the runtime
+# for the same one). Zig's clang checks for undefined behaviour unless told not to.
+LINUX_TARGET = ["-target", "x86_64-linux-gnu.2.28"]
+LINUX_CFLAGS = ["-O2", "-DNDEBUG", "-std=gnu11", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX",
+                "-fno-math-errno", "-fno-trapping-math", "-ftls-model=local-exec",
+                "-fno-sanitize=undefined", "-w"]
 SYSLIBS = ("d3d11 dxgi dxguid d3dcompiler xinput1_4 winmm dbghelp bcrypt xaudio2_8 "
            "mfplat mfreadwrite mfuuid mf ole32 oleaut32 uuid shell32 advapi32 gdi32 "
            "user32 kernel32 m").split()
@@ -138,14 +148,7 @@ def copy_disc(iso_path, game_dir):
         xbe = iso.find("default.xbe")
         if xbe is None:
             raise Problem("There is no game in this disc image. The file may be incomplete.")
-        digest = hashlib.sha256(iso.read(xbe)).hexdigest()
-        print("default.xbe %d bytes, sha256 %s" % (xbe.size, digest))
-        known = known_releases()
-        if digest not in known:
-            raise Problem("This disc image is not the Vexx release this port was made for. "
-                          "It may be another game, another region, or a modified copy.\n\n"
-                          "default.xbe: %s" % digest)
-        print("release: %s" % known[digest][0])
+        release = release_of(iso.read(xbe))
         files = []
         for d, e in iso.walk():
             parts = (d.split("/") if d else []) + [e.name]
@@ -176,10 +179,29 @@ def copy_disc(iso_path, game_dir):
             done += e.size
         progress("copy", 1, "Copying the game files")
         print("copied %d files, %d bytes" % (len(files), total))
-        return known[digest][1]
+        return release
+
+
+def release_of(xbe):
+    """The folder of the release this default.xbe is, or Problem."""
+    digest = hashlib.sha256(xbe).hexdigest()
+    print("default.xbe %d bytes, sha256 %s" % (len(xbe), digest))
+    known = known_releases()
+    if digest not in known:
+        raise Problem("This disc image is not the Vexx release this port was made for. "
+                      "It may be another game, another region, or a modified copy.\n\n"
+                      "default.xbe: %s" % digest)
+    print("release: %s" % known[digest][0])
+    return known[digest][1]
 
 
 def memory_gb():
+    if LINUX:
+        with open("/proc/meminfo") as fh:
+            for line in fh:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) / 2.0 ** 20
+        return 4.0
     import ctypes
 
     class MEM(ctypes.Structure):
@@ -195,6 +217,8 @@ def cc(args, r36s):
     # Relative paths, from HERE: nothing depends on what the folder is called.
     if r36s:
         head = [os.path.join(HERE, "toolchain", "bin", "aarch64-none-linux-gnu-gcc.exe")] + R36S_TARGET
+    elif LINUX:
+        head = [os.path.join(HERE, "toolchain", "zig"), "cc"] + LINUX_TARGET
     else:
         head = [os.path.join(HERE, "toolchain", "bin", "clang.exe"), "--target=x86_64-w64-mingw32"]
     return subprocess.run(head + args, cwd=HERE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -208,7 +232,7 @@ def build(dest, r36s, release):
     # One compiler takes up to about half a gigabyte on the largest files.
     jobs = max(1, min(os.cpu_count() or 2, int(memory_gb() / 0.6)))
     text = "Building the game for the R36S" if r36s else "Building the game for this PC"
-    cflags = R36S_CFLAGS if r36s else CFLAGS
+    cflags = R36S_CFLAGS if r36s else LINUX_CFLAGS if LINUX else CFLAGS
     print("--- compile: %d files, %d at a time" % (len(sources), jobs))
     progress("compile", 0, text)
     t0 = time.time()
@@ -237,18 +261,26 @@ def build(dest, r36s, release):
     lines += [(own.replace(os.sep, "/") if f in mine else "runtime") + "/" + f
               for f in rt if f.endswith((".o", ".obj"))]
     lines += ["-Wl,--start-group"] + ["runtime/" + f for f in rt if f.endswith(".a")]
-    lines += ["-Wl,--end-group"] + ["-l" + l for l in (R36S_LIBS if r36s else SYSLIBS)]
+    if LINUX and not r36s:
+        # Zig's linker reads archives in any order, and knows no groups.
+        lines = [l for l in lines if not l.startswith("-Wl,--")]
+        lines += ["stubs/libSDL2.so", "stubs/libGLESv2.so", "-lm", "-lpthread"]
+    else:
+        lines += ["-Wl,--end-group"] + ["-l" + l for l in (R36S_LIBS if r36s else SYSLIBS)]
     with open(os.path.join(HERE, "link.rsp"), "w", encoding="utf-8") as fh:
         fh.write("\n".join(lines))
     if r36s:
         p = cc(R36S_LINK + ["@link.rsp", "-o", "vexx.aarch64"], r36s)
+    elif LINUX:
+        p = cc(["-Wl,--as-needed", "@link.rsp", "-o", "vexx-game"], r36s)
     else:
         # The PDB lets the game's crash log name functions.
         p = cc(["-mwindows", "-Wl,--pdb=Vexx.pdb", "@link.rsp", "-o", "Vexx.exe"], r36s)
     print("--- link: exit %d\n%s" % (p.returncode, p.stdout.decode("utf-8", "replace")[-4000:]))
     if p.returncode:
         raise Problem("Building the game failed (link).")
-    for f in ("vexx.aarch64",) if r36s else ("Vexx.exe", "Vexx.pdb"):
+    outputs = ("vexx.aarch64",) if r36s else ("vexx-game",) if LINUX else ("Vexx.exe", "Vexx.pdb")
+    for f in outputs:
         try:
             put(os.path.join(HERE, f), os.path.join(dest, f))
         except PermissionError:
@@ -260,20 +292,30 @@ def build(dest, r36s, release):
 def put(src, dst):
     """Copy a file into place, all or nothing: dst may be on another drive."""
     os.makedirs(os.path.dirname(dst), exist_ok=True)
-    shutil.copyfile(src, dst + ".part")
-    os.replace(dst + ".part", dst)
+    try:
+        shutil.copyfile(src, dst + ".part")
+        shutil.copymode(src, dst + ".part")     # Linux: a program stays one
+        os.replace(dst + ".part", dst)
+    finally:
+        if os.path.exists(dst + ".part"):       # disk full, or in use
+            os.remove(dst + ".part")
 
 
 def main():
     args = sys.argv[1:]
     r36s = args[0] == "--r36s"
-    if r36s:
+    update = args[0] == "--update"
+    if r36s or update:
         args = args[1:]
-    iso, dest = args[0], os.path.abspath(args[1])
+    iso, dest = None if update else args[0], os.path.abspath(args[-1])
     if r36s:
         ports, dest = dest, os.path.join(dest, "vexx")
     game = os.path.join(dest, "Vexx")
-    release = copy_disc(iso, game)
+    if update:
+        with open(os.path.join(game, "default.xbe"), "rb") as fh:
+            release = release_of(fh.read())
+    else:
+        release = copy_disc(iso, game)
     files = os.path.join(HERE, release)
 
     # The tools name their output after the folder they run in.

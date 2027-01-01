@@ -3,10 +3,70 @@
 Notes from the graphics and performance work on the Windows build
 (December 2026). Test machine: ThinkPad with an NVS 5400M, 8 logical CPUs.
 
+## Linux (2026-12-31)
+
+`installer/build_linux.py` makes `VexxSetup-Linux.run` (see
+[installer/linux/README.md](../installer/linux/README.md)). Checked on one
+system, Fedora 44 under WSL 2 with a virtual controller: install, update from
+an installed copy, title screen, new game into the first level, save, load, quit
+with Back+Start; on a bare Debian 11 root (glibc 2.31): the missing-library
+message, install, and start with software rendering; and, after beta 8, on a
+bare Arch root (glibc 2.44, SDL2 through `sdl2-compat` on SDL3): install,
+update, menus with software rendering. Keys sent through a virtual X server
+move and choose in the game's menus and the settings menu. Not checked: a real
+Linux desktop or Steam Deck, a real pad or keyboard, sound by ear, playing past the first level. The first level
+runs at 60 to 67 frames a second there on an RTX 3080 (most of the CPU time is
+WSL's graphics driver); not measured on real Linux.
+
+After beta 8, on the branch: a settings menu (both sticks, or F10), video
+frames converted a row at a time (NEON on ARM; the menus' film was most of each
+frame on the R36S), installer fixes (dragged paths, stopping it, folders with %
+or $, a full drive), a download bar in the updater and the black screen below.
+
+v0.1.0-beta.9 is a **draft** release (built from 9bda4df; `VexxSetup.exe` is
+beta 8's file), waiting to be published. Its Linux installer was run as built:
+new install, title to first level with the settings menu, and an update of a
+beta 8 install through a local copy of the release list, which kept the save
+and the settings. `aspect=16:9` on Linux keeps the title, menus, cutscenes, HUD
+and pause screen in shape.
+
+Also after beta 8: level select in the settings menu, silence while another
+window has the focus (`background=play` keeps the sound), and the window class
+and mixer name set so the desktop recognises the game. `VEXX_TOUR` now works on
+Linux: all 65 levels loaded and drew in one run under a virtual X server, 8 s
+each with no input, with no crash; start a new game first, there is no
+`VEXX_BOOT_LEVEL` there. A second sweep with random walking, jumping and
+attacking also had no crash. Two things about such sweeps: a player who runs
+out of lives leaves every later level on "Game Over" (run them in groups of
+about 12), and a script's late Start presses pause the first level.
+
+Also checked on the branch: the Windows installer built from it installs and
+plays with both discs (new game, level select), and its beta 9 Linux installer
+with the European one.
+
+**Open on Linux (and probably the R36S):**
+
+- **Memory grows with each new level**, in anonymous memory, in 64 MB glibc
+  heaps of the thread that draws. Windows stays near 300 MB. Detaching shaders
+  after linking took 40 levels from 870 to 605 MB; the rest is not explained.
+  About 400 programs are built over that many levels; the blocks are mostly
+  32 KB, the size of Mesa's compiler slabs. Not measured on the handheld.
+- **One segfault** entering `block_puzzle` on the GPU (WSL d3d12), with all
+  guest registers zero (not the game's thread) at a page-aligned host address.
+  Not seen again in three runs of the same levels under gdb. One in roughly
+  700 level changes. `handle SIGSEGV nostop` and `break raise if $rdi == 11`
+  get a backtrace; the runtime traps device registers with SIGSEGV.
+
+Seen once, not explained: in `lighthouse`, while falling into the canyon, a
+flat pale shape behind the HUD with straight, jagged edges, like a gap in the
+scenery. Not compared with Windows or an Xbox.
+
+Fixed on the way: no controller reached the game on Linux or the R36S (issue
+#14), x86-64 crashed at start, and saving said the disk was full.
+
 ## Resume here (2026-12-29)
 
-v0.1.0-beta.7 is out, tagged on the `europe-release` branch, whose pull request
-is to be merged. What was done overnight on 2026-12-27 and how it was checked: [overnight-2026-12-27.md](overnight-2026-12-27.md).
+v0.1.0-beta.7 is out, tagged on the `europe-release` branch, merged to `main`. What was done overnight on 2026-12-27 and how it was checked: [overnight-2026-12-27.md](overnight-2026-12-27.md).
 
 Since then (2026-12-29): `VexxR36SBuilder.exe` (`installer/build_installer.py
 --r36s`) builds the R36S port on a Windows PC from a disc image. Run on the
@@ -89,6 +149,23 @@ follows it now; `tests/nv2a_pb_walk` covers both ways and the ring wrap.
   gate, then 0 in a sweep of 104 levels. Not yet tried over hours of play.
 - **A freeze with VSync off**, cause unknown, and one crash in the game's
   sound code in the same mode. Keep `vsync=1`.
+- **Black screen after the title at very high frame rates** (Linux, found
+  2026-12-31 under a virtual X server, which has no VSync): pressing Start left
+  the screen black, the game flipping 500 to 900 times a second, in 10 of 11
+  runs above about 400 fps; 8 of 8 at 144 to 360 passed. Cause: the space
+  check screen (`initialspacecheck`) sets a variable to -1 from a 10 ms script
+  step (`sub_00056330`). Its watcher (class `0x0020F2A8`, `sub_0013FDA0`) reads
+  it once, on the event 0x1D that `sub_000AE790` sends a queued screen about
+  five frames later. If the frames take less than 10 ms together, the watcher
+  reads first, nothing asks again, and the main menu is never queued. Fixed
+  in `recomp_manual.c` (both renderers): on the memory card screens a step due
+  within one 60 fps frame runs on the next frame, as at 60 fps. With no frame
+  ceiling, 8 of 8 runs at about 740 fps then reached the menu; new game and
+  load also worked (the in-level save screen was not tried). The OpenGL ES
+  renderer still never goes above 240 fps, for other screens that may have the
+  same pattern. On Windows the fixed build does new game, save and load; the
+  test PC holds at 144 fps with VSync off, so the freeze itself was not seen
+  there. It may or may not be the VSync-off freeze above.
 - **Not modelled:** dot-product texture modes and cube maps (sampled as 2D);
   no level uses either in the first seconds after loading. Bump-env, shadow
   maps and the game's own mip levels are done.

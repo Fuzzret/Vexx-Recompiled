@@ -27,9 +27,10 @@
  *   - Textures are decoded on the CPU into 0xAARRGGBB words (B,G,R,A bytes),
  *     uploaded as RGBA with red and blue swapped by the texture's swizzle.
  *     Mali has no S3TC, so DXT is decoded on the CPU too, once per change.
- *   - No settings overlay: vexx_settings.ini beside the executable holds
- *     resolution scale, a speed/quality preset, filtering, vsync, frame
- *     cap, fullscreen, aspect and the pad layout.
+ *   - vexx_settings.ini beside the executable holds resolution scale, a
+ *     speed/quality preset, filtering, vsync, frame cap, fullscreen, aspect,
+ *     volume and the pad layout; clicking both sticks or F10 opens a menu
+ *     for most of it (nv2a_gles_menu.h).
  *   - Holding Select+Start (Back+Start) for a second quits cleanly: the
  *     save files are flushed to the SD card before the process ends.
  *   - The window and the GL context live on the NV2A poll thread, which
@@ -106,6 +107,12 @@ typedef struct {
 
 /* Handheld defaults: native 640x480, fullscreen. A desktop can raise the
  * scale in the ini. */
+/* Never faster than this (VSync off or not there). The game's script counts
+ * on frames as long as the console's: above some 400 a second the space check
+ * screen stayed black (fixed for the memory card screens in recomp_manual.c;
+ * others may do the same). */
+#define FPS_CEILING 240
+
 static Settings s_set = { 1, QUAL_BALANCED, FILT_BILINEAR, 1, 0, 1, 2, ASPECT_4_3 };
 static char     s_ini[PATH_MAX + 32];
 static char     s_pad_remap[256];        /* [controls] remap, "a=b, b=a" */
@@ -143,6 +150,10 @@ static uint32_t scale_halves(void)
 static char     s_language[16] = "english";    /* [game] language */
 static int      s_smoke_bright  = 55;
 static int      s_smoke_opacity = 35;
+static int      s_volume = 100;          /* [audio] volume, percent */
+/* [game] background, the Direct3D back end's key: "play" keeps the sound while
+ * another window has the focus; "mute" (and its "pause") turns it off. */
+static char     s_background[8] = "mute";
 
 /* The combiners dim the smoke here, so its texture is read as the hardware
  * reads it (nv2a_texel.h). */
@@ -224,6 +235,8 @@ static void settings_load(void)
             if (!strcmp(k, "fullscreen")) s_set.fullscreen = atoi(v) ? 1 : 0;
             else if (!strcmp(k, "window_scale")) s_set.window_scale = clampi(atoi(v), 1, 4);
             else if (!strcmp(k, "aspect")) s_set.aspect = aspect_from_name(v);
+        } else if (!strcmp(sect, "audio")) {
+            if (!strcmp(k, "volume")) s_volume = clampi(atoi(v), 0, 100);
         } else if (!strcmp(sect, "effects")) {
             if (!strcmp(k, "smoke_brightness")) s_smoke_bright = clampi(atoi(v), 0, 100);
             else if (!strcmp(k, "smoke_opacity")) s_smoke_opacity = clampi(atoi(v), 0, 100);
@@ -232,6 +245,7 @@ static void settings_load(void)
             else if (!strcmp(k, "invert")) snprintf(s_pad_invert, sizeof s_pad_invert, "%s", v);
         } else if (!strcmp(sect, "game")) {
             if (!strcmp(k, "language")) snprintf(s_language, sizeof s_language, "%s", v);
+            else if (!strcmp(k, "background")) snprintf(s_background, sizeof s_background, "%s", v);
         }
     }
     fclose(f);
@@ -296,6 +310,8 @@ static void settings_save(void)
     fprintf(f, "window_scale=%d\n", s_set.window_scale);
     fprintf(f, "; aspect: 4:3, 16:9 (the game is told the screen is widescreen), stretch\n");
     fprintf(f, "aspect=%s\n", aspect_name(s_set.aspect));
+    fprintf(f, "[audio]\n");
+    fprintf(f, "volume=%d\n", s_volume);
     fprintf(f, "[effects]\n");
     fprintf(f, "smoke_brightness=%d\n", s_smoke_bright);
     fprintf(f, "smoke_opacity=%d\n", s_smoke_opacity);
@@ -309,6 +325,8 @@ static void settings_save(void)
     fprintf(f, "[game]\n");
     fprintf(f, "; language of the text and menus: english, french, german, spanish or italian\n");
     fprintf(f, "language=%s\n", s_language);
+    fprintf(f, "; in the background: mute or play\n");
+    fprintf(f, "background=%s\n", s_background);
     fprintf(f, "[keys]\n");
     if (s_keys_text[0]) {
         fputs(s_keys_text, f);
@@ -416,6 +434,10 @@ static GLuint link_program(const char *vs, const char *fs)
     glAttachShader(p, v);
     glAttachShader(p, f);
     glLinkProgram(p);
+    /* Detached, or the driver keeps each shader's source and compiled form for
+     * as long as the program: megabytes a level. */
+    glDetachShader(p, v);
+    glDetachShader(p, f);
     glDeleteShader(v);
     glDeleteShader(f);
     glGetProgramiv(p, GL_LINK_STATUS, &ok);
@@ -502,7 +524,9 @@ static int device_setup(void)
                     dm.w, dm.h, dm.refresh_rate, SDL_GetCurrentVideoDriver());
         SDL_GL_GetDrawableSize(s_win, &dw, &dh);
         fprintf(stderr, "[GLES] drawable %dx%d\n", dw, dh);
-        /* The pad has to be an SDL game controller to reach the game. */
+        /* The pad has to be an SDL game controller to reach the game. The
+         * subsystem stays up: the input layer opens the pads but never starts
+         * SDL itself, and pump() is what updates them. */
         if (SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER) == 0) {
             n = SDL_NumJoysticks();
             fprintf(stderr, "[INPUT] %d joystick(s)\n", n);
@@ -511,7 +535,8 @@ static int device_setup(void)
                         SDL_JoystickNameForIndex(i) ? SDL_JoystickNameForIndex(i) : "?",
                         SDL_IsGameController(i) ? "(game controller: used)"
                                                 : "(no controller mapping: ignored)");
-            SDL_QuitSubSystem(SDL_INIT_GAMECONTROLLER);
+        } else {
+            fprintf(stderr, "[INPUT] SDL controllers unavailable: %s\n", SDL_GetError());
         }
     }
 
@@ -1088,6 +1113,11 @@ static int tex_decode_fast(const Nv2aTexture *t, const uint8_t *src)
     }
     for (y = 0; y < h; y++) {
         const uint8_t *row = src + (size_t)y * t->pitch;
+        if (t->color == 0x24 || t->color == 0x25) {
+            yuv_row(t->color, row, out, w);
+            out += w;
+            continue;
+        }
         for (x = 0; x < w; x++)
             *out++ = texel(t->color, row, x);
     }
@@ -1601,18 +1631,25 @@ static void quit_combo_check(void)
         vexx_quit_clean("Select+Start held");
 }
 
+#include "nv2a_gles_menu.h"
+
 static void pump(void)
 {
     SDL_Event ev;
     while (SDL_PollEvent(&ev)) {
         quit_combo_event(&ev);
+        if (menu_event(&ev)) continue;
         switch (ev.type) {
         case SDL_QUIT:
             vexx_quit_clean("window closed");
             break;
         case SDL_WINDOWEVENT:
-            if (ev.window.event == SDL_WINDOWEVENT_FOCUS_LOST)
+            if (ev.window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
                 xbox_InputKeysClear();
+                if (strcmp(s_background, "play")) xa2_set_volume(0.0f);
+            } else if (ev.window.event == SDL_WINDOWEVENT_FOCUS_GAINED) {
+                xa2_set_volume(s_volume / 100.0f);
+            }
             break;
         case SDL_KEYDOWN:
             if (ev.key.keysym.sym == SDLK_F11
@@ -1631,6 +1668,7 @@ static void pump(void)
             break;
         }
     }
+    menu_poll();
     quit_combo_check();
 }
 
@@ -1677,8 +1715,8 @@ static void frame_cap(void)
 {
     static double next;
     double now, period;
-    if (s_set.fps_cap <= 0) return;
-    period = 1000.0 / s_set.fps_cap;
+    period = 1000.0 / (s_set.fps_cap > 0 && s_set.fps_cap < FPS_CEILING ? s_set.fps_cap
+                                                                        : FPS_CEILING);
     now = now_ms();
     if (!next || now - next > period * 4) {    /* far too late: do not wait on top of it */
         next = now;
@@ -1797,8 +1835,10 @@ static void present(void)
         glBindVertexArray(s_blit_vao);
         glDrawArrays(GL_TRIANGLES, 0, 3);
     }
+    menu_draw(dw, dh);
     shot_maybe(dw, dh);
     SDL_GL_SwapWindow(s_win);
+    menu_apply();
     s_rs.valid = 0;               /* the blit changed state behind the cache */
     s_cur_prog = NULL;
     frame_cap();
@@ -2596,6 +2636,8 @@ static int be_draw_program(const Nv2aSurface *s, const Nv2aProgramBatch *pb)
 
 #if defined(_WIN32)
 volatile LONG vexx_flip_count;           /* main.c's stall reporter */
+#else
+volatile long vexx_flip_count;           /* the level tour's frame rates */
 #endif
 
 static void be_flip(void)
@@ -2604,6 +2646,8 @@ static void be_flip(void)
 
 #if defined(_WIN32)
     InterlockedIncrement(&vexx_flip_count);
+#else
+    vexx_flip_count++;                   /* this thread only */
 #endif
     if (!s_ready) return;
     pump();
@@ -2647,6 +2691,7 @@ void vexx_gpu_backend_install(void)
         else settings_save();            /* first run: write the defaults */
     }
     settings_apply_env();
+    xa2_set_volume(s_volume / 100.0f);
     nv2a_backend_register(&k_backend);
     fprintf(stderr, "[GLES] OpenGL ES 3.0 back end registered (VEXX_GPU=cpu to disable)\n");
 }

@@ -15,6 +15,9 @@
 #include <string.h>
 
 #include "../../xboxrecomp/src/d3d/d3d8_swizzle.h"   /* d3d8_expand_channel */
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 /* Equality hash for "did these guest bytes change since last frame".
  *
@@ -159,6 +162,69 @@ static inline uint32_t texel(uint32_t lf, const uint8_t *p, uint32_t i)
     }
     default: return 0xFFFF00FFu;
     }
+}
+
+#if defined(__aarch64__)
+/* One channel of eight pixels: (298 c + chroma) >> 8, clamped. */
+static inline uint8x8_t yuv_channel(int16x8_t c, int32x4_t lo, int32x4_t hi)
+{
+    lo = vmlal_n_s16(lo, vget_low_s16(c), 298);
+    hi = vmlal_high_n_s16(hi, c, 298);
+    return vqmovn_u16(vcombine_u16(vqshrun_n_s32(lo, 8), vqshrun_n_s32(hi, 8)));
+}
+#endif
+
+/* A whole row of video (0x24 YUY2, 0x25 UYVY). The same pixels as texel(), which
+ * is far too slow for it: the menus play a 640x480 film, and on the R36S that
+ * was most of every frame. */
+static void yuv_row(uint32_t lf, const uint8_t *p, uint32_t *out, uint32_t w)
+{
+    uint32_t yo = (lf == 0x24) ? 0u : 1u, x = 0;
+
+#if defined(__aarch64__)
+    for (; x + 16 <= w; x += 16, p += 32, out += 16) {
+        uint8x8x4_t q = vld4_u8(p);               /* Y0 U Y1 V, or U Y0 V Y1 */
+        int16x8_t d = vreinterpretq_s16_u16(vsubl_u8(q.val[1 - yo], vdup_n_u8(128)));
+        int16x8_t e = vreinterpretq_s16_u16(vsubl_u8(q.val[3 - yo], vdup_n_u8(128)));
+        int32x4_t half = vdupq_n_s32(128);
+        int32x4_t rl = vmlal_n_s16(half, vget_low_s16(e), 409), rh = vmlal_high_n_s16(half, e, 409);
+        int32x4_t gl = vmlal_n_s16(vmlal_n_s16(half, vget_low_s16(d), -100), vget_low_s16(e), -208);
+        int32x4_t gh = vmlal_high_n_s16(vmlal_high_n_s16(half, d, -100), e, -208);
+        int32x4_t bl = vmlal_n_s16(half, vget_low_s16(d), 516), bh = vmlal_high_n_s16(half, d, 516);
+        uint8x8_t r[2], g[2], b[2];
+        uint8x8x2_t rz, gz, bz;
+        uint8x8x4_t o;
+        int i;
+        for (i = 0; i < 2; i++) {                 /* the even pixels, then the odd */
+            int16x8_t c = vreinterpretq_s16_u16(vsubl_u8(q.val[i * 2 + yo], vdup_n_u8(16)));
+            r[i] = yuv_channel(c, rl, rh);
+            g[i] = yuv_channel(c, gl, gh);
+            b[i] = yuv_channel(c, bl, bh);
+        }
+        rz = vzip_u8(r[0], r[1]);
+        gz = vzip_u8(g[0], g[1]);
+        bz = vzip_u8(b[0], b[1]);
+        o.val[3] = vdup_n_u8(255);
+        for (i = 0; i < 2; i++) {
+            o.val[0] = bz.val[i]; o.val[1] = gz.val[i]; o.val[2] = rz.val[i];
+            vst4_u8((uint8_t *)(out + i * 8), o);
+        }
+    }
+#endif
+    for (; x + 2 <= w; x += 2, p += 4, out += 2) {
+        int d = p[1 - yo] - 128, e = p[3 - yo] - 128;
+        int rc = 409 * e + 128, gc = -100 * d - 208 * e + 128, bc = 516 * d + 128, i;
+        for (i = 0; i < 2; i++) {
+            int c = 298 * (p[i * 2 + yo] - 16);
+            int r = (c + rc) >> 8, g = (c + gc) >> 8, b = (c + bc) >> 8;
+            r = r < 0 ? 0 : r > 255 ? 255 : r;
+            g = g < 0 ? 0 : g > 255 ? 255 : g;
+            b = b < 0 ? 0 : b > 255 ? 255 : b;
+            out[i] = 0xFF000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+        }
+    }
+    if (x < w)
+        *out = yuv_px(p[yo], p[1 - yo], p[3 - yo]);
 }
 
 #endif /* VEXX_NV2A_TEXEL_H */

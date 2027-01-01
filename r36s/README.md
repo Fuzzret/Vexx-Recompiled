@@ -51,7 +51,8 @@ the card are kept.
 
 ## Settings
 
-Edit `ports/vexx/conf/vexx_settings.ini` on the card with Notepad. The file
+In the game, click **both sticks** together for the settings menu (picture
+quality, resolution, aspect, volume, level select and more). Or edit `ports/vexx/conf/vexx_settings.ini` on the card with Notepad. The file
 appears after the game has run once.
 
 | Line | What it does |

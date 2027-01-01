@@ -9,4 +9,5 @@ r36s/dist/
 translator-v0.16/
 installer/cache/
 installer/build/
+installer/build-linux/
 installer/dist/
